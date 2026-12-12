@@ -1,0 +1,36 @@
+[package]
+name = "sharezone-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sharezone-proto = { path = "../sharezone-proto" }
+anyhow = "1"
+thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower-http = { version = "0.7", features = ["trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+# Crypto: pinned to the stable, widely-deployed RustCrypto/dalek lines (upgrade deliberately, see docs).
+argon2 = "0.5"
+ed25519-dalek = "2.1"
+p256 = { version = "0.13", features = ["ecdh"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
+tempfile = "3"
+tokio-tungstenite = "0.30"

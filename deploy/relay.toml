@@ -1,0 +1,4 @@
+enable_relay = true
+http_bind_addr = "[::]:3340"
+enable_quic_addr_discovery = false
+enable_metrics = false

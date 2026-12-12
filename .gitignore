@@ -1,0 +1,9 @@
+target/
+**/build/
+.gradle/
+local.properties
+spikes/.bin-*
+spikes/.endpoint.json
+spikes/android/app/src/main/jniLibs/
+spikes/android/app/src/main/java/uniffi/
+*.apk

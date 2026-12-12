@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/sharezone-proto", "crates/sharezone-server"]
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Argon2 / curve arithmetic are painfully slow unoptimized; keep dev builds usable.
+[profile.dev.package."*"]
+opt-level = 2

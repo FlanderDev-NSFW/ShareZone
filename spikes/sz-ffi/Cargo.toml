@@ -1,0 +1,28 @@
+[package]
+name = "sz-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "sz_ffi"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+uniffi = { version = "=0.33.0", features = ["tokio", "cli"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
+iroh = "=1.7.0"
+thiserror = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

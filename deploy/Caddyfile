@@ -1,0 +1,14 @@
+# One public hostname (Cloudflare tunnel -> 127.0.0.1:62549): API under /api, everything else is the iroh relay.
+{
+	auto_https off
+	admin off
+}
+
+:80 {
+	handle /api/* {
+		reverse_proxy server:8080
+	}
+	handle {
+		reverse_proxy relay:3340
+	}
+}

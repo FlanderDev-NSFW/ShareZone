@@ -1,0 +1,53 @@
+# ShareZone on the Pi. Public entry points (Cloudflare tunnel):
+#   https://sharezone.flander.dev -> 127.0.0.1:62549 (caddy: /api -> server, rest -> iroh relay)
+#   https://push.flander.dev      -> 127.0.0.1:62550 (ntfy, UnifiedPush topics only)
+name: sharezone
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    ports: ["127.0.0.1:62549:80"]
+    depends_on: [server, relay]
+    restart: unless-stopped
+
+  server:
+    build: .
+    image: sharezone-server:local
+    environment:
+      SZ_LOG: "info,tower_http=warn"
+      # Post wake-ups over the Docker network instead of out through Cloudflare and back.
+      SZ_PUSH_REWRITE: "https://push.flander.dev=http://ntfy:80"
+      SZ_ACK_TIMEOUT_MS: "15000"
+    volumes: ["server-data:/data"]
+    restart: unless-stopped
+
+  relay:
+    image: n0computer/iroh-relay:latest
+    command: ["--dev", "--config-path", "/relay.toml"]
+    volumes: ["./relay.toml:/relay.toml:ro"]
+    restart: unless-stopped
+
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    command: ["serve"]
+    environment:
+      NTFY_BASE_URL: "https://push.flander.dev"
+      NTFY_LISTEN_HTTP: ":80"
+      NTFY_BEHIND_PROXY: "true"
+      NTFY_CACHE_FILE: "/var/lib/ntfy/cache.db"
+      NTFY_AUTH_FILE: "/var/lib/ntfy/auth.db"
+      # Nothing is allowed by default; anyone may use UnifiedPush topics (up*), whose random
+      # names act as capabilities and whose payloads are end-to-end encrypted (RFC 8291).
+      NTFY_AUTH_DEFAULT_ACCESS: "deny-all"
+      NTFY_AUTH_ACCESS: "*:up*:rw"
+      NTFY_ENABLE_SIGNUP: "false"
+      NTFY_ENABLE_LOGIN: "false"
+      NTFY_WEB_ROOT: "disable"
+    volumes: ["ntfy-data:/var/lib/ntfy"]
+    ports: ["127.0.0.1:62550:80"]
+    restart: unless-stopped
+
+volumes:
+  server-data:
+  ntfy-data:
