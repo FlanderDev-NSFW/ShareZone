@@ -65,10 +65,14 @@ class MainActivity : ComponentActivity() {
         contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer)
         contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, observer)
         vm.access.value = MediaScanner.access(this)
-        if (vm.screen.value != Screen.Setup && vm.screen.value != Screen.Pending) vm.refresh()
+        if (vm.screen.value != Screen.Setup && vm.screen.value != Screen.Pending) {
+            vm.refresh()
+            vm.onVisible()
+        }
     }
 
     override fun onPause() {
+        vm.onHidden()
         contentResolver.unregisterContentObserver(observer)
         handler.removeCallbacks(refreshSoon)
         super.onPause()

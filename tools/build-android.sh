@@ -21,6 +21,9 @@ done
 
 echo "== Rust: libsharezone_ffi.so (arm64-v8a, release)"
 cargo ndk -t arm64-v8a --platform 29 -o "$APP/jniLibs" build -p sharezone-ffi --release
+# cargo-ndk also copies the cdylibs of dependencies (iroh's libiroh.so, libiroh_relay.so);
+# only our library is loaded.
+find "$APP/jniLibs/arm64-v8a" -name '*.so' ! -name 'libsharezone_ffi.so' -delete
 ls -la "$APP/jniLibs/arm64-v8a/"
 
 echo "== UniFFI Kotlin bindings"
@@ -35,7 +38,14 @@ TASK="assemble${VARIANT^}"
 echo "== Gradle $TASK"
 cd "$REPO/android"
 echo "sdk.dir=$ANDROID_HOME" > local.properties
-gradle --console=plain -q "$TASK" 2>&1 | grep -vE "^w: |warning:" || true
+set +e
+gradle --console=plain -q "$TASK" 2>&1 | grep -vE "^w: |warning:"
+status=${PIPESTATUS[0]}
+set -e
+if [[ $status != 0 ]]; then
+  echo "Gradle $TASK failed" >&2
+  exit 1
+fi
 APK="$REPO/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
 if [[ ! -f "$APK" ]]; then
   echo "no signed APK at $APK (release needs ~/.android-keys/sharezone-release.properties)" >&2

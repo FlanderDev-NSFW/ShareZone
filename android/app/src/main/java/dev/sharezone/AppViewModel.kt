@@ -15,8 +15,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.sharezone_ffi.DeviceRecord
 import uniffi.sharezone_ffi.EntryRecord
+import uniffi.sharezone_ffi.EventListener
 import uniffi.sharezone_ffi.ShareZone
 import uniffi.sharezone_ffi.SzException
+import uniffi.sharezone_ffi.TransferPrefsRecord
+import uniffi.sharezone_ffi.TransferRecord
 import uniffi.sharezone_ffi.ZoneRecord
 
 sealed interface Screen {
@@ -39,7 +42,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val publish = MutableStateFlow(true)
     val devices = MutableStateFlow<List<DeviceRecord>>(emptyList())
     val access = MutableStateFlow(MediaScanner.access(app))
+    val transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
+    val prefs = MutableStateFlow<TransferPrefsRecord?>(null)
+    val pushStatus = MutableStateFlow("")
     private var pendingPoll: Job? = null
+    private var transferWatch: Job? = null
+    private var syncSoon: Job? = null
 
     private fun describe(e: Throwable): String = when (e) {
         is SzException.Server -> e.msg
@@ -75,6 +83,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "active" -> {
                     if (_screen.value == Screen.Setup || _screen.value == Screen.Pending) _screen.value = Screen.Home
                     refresh()
+                    Transfers.registerPush(ctx)
+                    onVisible()
                 }
                 "pending" -> showPending()
                 else -> {
@@ -106,9 +116,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun afterLogin(state: String) {
         Work.armAll(ctx)
+        Transfers.registerPush(ctx)
         if (state == "pending") showPending() else {
             _screen.value = Screen.Home
             refresh()
+            onVisible()
         }
     }
 
@@ -158,13 +170,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (st == "active") {
                     _screen.value = Screen.Home
                     refresh()
+                    onVisible()
                 }
             }
         }
     }
 
     fun signOut() {
+        onHidden()
+        Transfers.unregisterPush(ctx)
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { Core.get()?.clearPushEndpoint() }
             runCatching { Core.get()?.logout() }
             Core.reset()
             zones.value = emptyList()
@@ -232,9 +248,110 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------------ live updates and transfers (M4)
+
+    private val listener = object : EventListener {
+        override fun onConnected(resync: Boolean) {
+            if (resync) refresh()
+        }
+
+        override fun onEvent(kind: String, zoneId: String?, serve: String?) {
+            serve?.let { Transfers.serve(ctx, it) }
+            when (kind) {
+                "entry_added", "entry_deleted", "keys_updated", "roster_changed", "zone_updated" -> syncLater()
+                "device_changed" -> if (_screen.value == Screen.Devices) loadDevices()
+            }
+        }
+
+        override fun onDisconnected(reason: String) {}
+    }
+
+    /** The app is in front: live events, open requests, transfer progress. */
+    fun onVisible() {
+        val sz = Core.get() ?: return
+        if (!sz.isSignedIn() || _screen.value == Screen.Setup || _screen.value == Screen.Pending) return
+        viewModelScope.launch(Dispatchers.IO) {
+            sz.startEvents(listener)
+            // Requests that arrived while no push could reach this phone.
+            runCatching { sz.incomingRequests() }.getOrDefault(emptyList()).forEach { Transfers.serve(ctx, it) }
+        }
+        transferWatch?.cancel()
+        transferWatch = viewModelScope.launch(Dispatchers.IO) {
+            val failedSeen = mutableSetOf<String>()
+            var doneSeen = 0
+            while (isActive) {
+                val list = sz.transfers()
+                transfers.value = list
+                list.filter { it.phase == "failed" && it.direction == "receive" && failedSeen.add(it.requestId) }
+                    .forEach { message.value = "Couldn't get ${it.name}: ${it.detail}" }
+                val done = list.count { it.phase == "done" }
+                if (done != doneSeen) {
+                    doneSeen = done
+                    (screen.value as? Screen.Zone)?.let { z -> entries.value = runCatching { sz.entries(z.id) }.getOrDefault(entries.value) }
+                }
+                if (sz.waitTransfersChanged(5000uL)) delay(200) // at most ~5 redraws a second
+            }
+        }
+    }
+
+    fun onHidden() {
+        Core.get()?.stopEvents()
+        transferWatch?.cancel()
+        transferWatch = null
+    }
+
+    private fun syncLater() {
+        syncSoon?.cancel()
+        syncSoon = viewModelScope.launch {
+            delay(1500)
+            val sz = Core.get() ?: return@launch
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val z = (screen.value as? Screen.Zone)?.id
+                    if (z != null) {
+                        sz.syncZone(z)
+                        entries.value = sz.entries(z)
+                    } else {
+                        sz.syncAll()
+                    }
+                    zones.value = sz.zones()
+                }
+            }
+        }
+    }
+
+    fun download(e: EntryRecord) = Transfers.download(ctx, e.zoneId, e.id, e.mime)
+
+    fun cancelTransfer(id: String) = Transfers.cancel(ctx, id)
+
+    fun decide(id: String, accept: Boolean) = Transfers.decide(ctx, id, accept)
+
+    fun open(e: EntryRecord) {
+        val uri = e.downloaded ?: return
+        try {
+            Transfers.open(ctx, uri, e.mime)
+        } catch (ex: Exception) {
+            message.value = "Can't open it (was it deleted?)"
+        }
+    }
+
+    fun setPrefs(p: TransferPrefsRecord) {
+        Core.get()?.let { runCatching { it.setTransferPrefs(p) } }
+        prefs.value = p
+    }
+
+    fun setUpPush() {
+        Transfers.registerPush(ctx)
+        pushStatus.value = Transfers.pushStatus(ctx)
+    }
+
     // ------------------------------------------------------------ devices
 
-    fun loadDevices() = task { devices.value = it.ownDevices() }
+    fun loadDevices() = task {
+        prefs.value = runCatching { it.transferPrefs() }.getOrNull()
+        pushStatus.value = Transfers.pushStatus(ctx)
+        devices.value = it.ownDevices()
+    }
 
     fun approve(deviceOrQr: String, name: String) = task {
         it.approveDevice(deviceOrQr, name)

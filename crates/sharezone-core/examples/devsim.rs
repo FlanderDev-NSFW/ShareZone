@@ -14,14 +14,23 @@
 //!   publish <zone> <file> [thumb]        publish a local file to one zone (thumb: a small WebP)
 //!   sync                                 sync every zone
 //!   list <zone>                          entries of a zone
+//!   download <zone> <entry> <dir>        request a file and save it in <dir> (M4)
+//!   serve <seconds>                      answer requests for files this device published
+//!   policy <own_auto|always_ask|always_auto> [wifi_only]
+//!
+//! Transfers here are direct only (no relay): the other device must be on the same network.
 //!
 //! Never point this at production: it creates accounts and zones.
 //! Entry names are printed only for files named `sz-test*`, so a test run against a real phone
 //! never prints the names of that person's own files.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc, time::Duration};
 
-use sharezone_core::{Core, DetectOutcome, DetectedFile, EntryKind, store::now_ms};
+use sharezone_core::{
+    Conditions, Core, DetectOutcome, DetectedFile, EntryKind, PathOpener, RequestPolicy, TransferConfig, TransferPrefs, Transfers,
+    events::{self, StreamEvent},
+    store::now_ms,
+};
 use sharezone_proto::{CreateInviteReq, GlobalRole, Platform, ZoneRole};
 use uuid::Uuid;
 
@@ -44,7 +53,8 @@ fn shown(name: &str) -> &str {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (server, db, cmd) = (arg(&a, 0, "server")?, arg(&a, 1, "state db")?, arg(&a, 2, "command")?);
-    let c = Core::open(Some(Path::new(&db)), &server)?;
+    let c = Arc::new(Core::open(Some(Path::new(&db)), &server)?);
+    let transfers = |dir: &str| Transfers::new(c.clone(), TransferConfig { relay_url: None, download_dir: dir.into() }, Arc::new(PathOpener));
     let zone = |i: usize| -> Result<Uuid, Box<dyn std::error::Error>> { Ok(Uuid::parse_str(&arg(&a, i, "zone id")?)?) };
     match cmd.as_str() {
         "redeem" => println!("user {}", c.redeem_invite(&arg(&a, 3, "token")?, &arg(&a, 4, "user")?, &arg(&a, 5, "password")?).await?),
@@ -131,6 +141,47 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (_, p) => println!("{} problem: {:?}", e.entry_id, p),
                 }
             }
+        }
+        "download" => {
+            let (z, entry, dir) = (zone(3)?, Uuid::parse_str(&arg(&a, 4, "entry id")?)?, arg(&a, 5, "folder")?);
+            c.sync_zone(&z).await?;
+            let t = transfers(&dir);
+            let started = std::time::Instant::now();
+            let path = t.download(&z, &entry).await?;
+            let size = std::fs::metadata(&path)?.len();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            println!("saved {} ({size} B) in {:.1} s", shown(&name), started.elapsed().as_secs_f64());
+        }
+        "serve" => {
+            let secs: u64 = arg(&a, 3, "seconds")?.parse()?;
+            let t = transfers("/nonexistent");
+            t.go_online().await?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(events::run(c.clone(), tx));
+            for id in t.incoming_requests().await? {
+                println!("open request {id}: {:?}", t.serve(&id, Conditions::default()).await);
+            }
+            let deadline = tokio::time::sleep(Duration::from_secs(secs));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    ev = rx.recv() => match ev {
+                        Some(StreamEvent::Event(e)) => if let Some(id) = t.on_event(&e) {
+                            let t = t.clone();
+                            tokio::spawn(async move { println!("request {id}: {:?}", t.serve(&id, Conditions::default()).await) });
+                        },
+                        Some(other) => println!("events: {other:?}"),
+                        None => break,
+                    },
+                }
+            }
+        }
+        "policy" => {
+            let policy = RequestPolicy::parse(&arg(&a, 3, "policy")?).ok_or("unknown policy")?;
+            let t = transfers("/nonexistent");
+            t.set_prefs(TransferPrefs { policy, wifi_only: a.get(4).is_some_and(|x| x == "wifi_only"), ..TransferPrefs::default() })?;
+            println!("{:?}", t.prefs()?);
         }
         _ => return Err(format!("unknown command {cmd}").into()),
     }

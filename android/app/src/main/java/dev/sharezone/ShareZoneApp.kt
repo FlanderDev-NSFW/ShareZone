@@ -10,6 +10,7 @@ import java.io.File
 class ShareZoneApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        Transfers.channels(this)
         Core.init(this)
         if (Core.get() != null) Work.armAll(this)
     }
@@ -45,6 +46,8 @@ object Core {
         }
         instance?.let { return it }
         val sz = ShareZone.open(db.path, url, KeystoreSeedWrapper())
+        // Received files wait here until they are moved into Download/ShareZone (Transfers.kt).
+        sz.startTransfers(File(app.filesDir, "incoming").path, Transfers.opener(app))
         prefs.edit().putString("server", url).apply()
         instance = sz
         return sz
@@ -58,6 +61,7 @@ object Core {
         val db = File(app.filesDir, "state.db")
         listOf("", "-wal", "-shm").forEach { File(db.path + it).delete() }
         File(app.filesDir, "shared").deleteRecursively()
+        File(app.filesDir, "incoming").deleteRecursively()
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 }

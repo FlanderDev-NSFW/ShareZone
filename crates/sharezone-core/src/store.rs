@@ -71,6 +71,14 @@ const MIGRATIONS: &[&str] = &[r#"
         problem TEXT,
         PRIMARY KEY(zone_id, entry_id)
     );
+"#, r#"
+    -- M4: files this device received, so lists can offer "open" instead of "download".
+    CREATE TABLE downloads(
+        entry_id TEXT PRIMARY KEY,
+        zone_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
 "#];
 
 /// Volume name for files handed to ShareZone through the share sheet. They are published only to
@@ -551,11 +559,53 @@ impl Store {
         .collect()
     }
 
+    /// One cached entry, even if deleted or expired (a transfer may still be finishing).
+    pub fn remote_entry(&self, zone: &ZoneId, entry: &EntryId) -> StoreResult<Option<CachedEntry>> {
+        self.c()
+            .query_row(
+                "SELECT zone_id, entry_id, source_device, meta, thumb, created_at, expires_at, problem FROM remote_entries
+                 WHERE zone_id = ?1 AND entry_id = ?2",
+                params![zone.to_string(), entry.to_string()],
+                |r| {
+                    Ok(CachedEntry {
+                        zone_id: uuid(r.get(0)?)?,
+                        entry_id: uuid(r.get(1)?)?,
+                        source_device: r.get(2)?,
+                        meta: r.get::<_, Option<String>>(3)?.and_then(|m| serde_json::from_str(&m).ok()),
+                        thumb: r.get(4)?,
+                        created_at: r.get(5)?,
+                        expires_at: r.get(6)?,
+                        problem: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    // ------------------------------------------------------------ downloads
+
+    pub fn record_download(&self, zone: &ZoneId, entry: &EntryId, path: &str) -> StoreResult<()> {
+        self.c()
+            .execute(
+                "INSERT INTO downloads(entry_id, zone_id, path, at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(entry_id) DO UPDATE SET path = excluded.path, at = excluded.at",
+                params![entry.to_string(), zone.to_string(), path, now_ms()],
+            )
+            .map(|_| ())
+    }
+
+    /// Where a received entry was saved, if it was.
+    pub fn download_path(&self, entry: &EntryId) -> StoreResult<Option<String>> {
+        self.c().query_row("SELECT path FROM downloads WHERE entry_id = ?1", [entry.to_string()], |r| r.get(0)).optional()
+    }
+
     /// Drop expired cache rows and forgotten deleted files' publications.
     pub fn prune(&self) -> StoreResult<()> {
         let c = self.c();
         c.execute("DELETE FROM remote_entries WHERE expires_at <= ?1 OR deleted = 1", [now_ms()])?;
         c.execute("DELETE FROM publications WHERE state = 'deleted'", [])?;
+        // Remember received files for a month; after that the entry is long gone anyway.
+        c.execute("DELETE FROM downloads WHERE at <= ?1", [now_ms() - 30 * 24 * 3600 * 1000])?;
         Ok(())
     }
 }

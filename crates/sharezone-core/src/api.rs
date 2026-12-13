@@ -35,7 +35,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// C crypto library to the APK. Entry contents are end-to-end encrypted regardless; revisit when
 /// moving to PQ TLS (DESIGN.md §11).
 #[allow(deprecated)]
-fn tls_config() -> rustls::ClientConfig {
+pub(crate) fn tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -63,6 +63,21 @@ impl Api {
             .build()
             .map_err(|e| ApiError::Transport(e.to_string()))?;
         Ok(Self { base: format!("{}{API_PREFIX}", server.trim_end_matches('/')), http, token: Default::default() })
+    }
+
+    /// `wss://…/api/v1/events` (or `ws://` for a plain-HTTP test server), after `since` if given.
+    pub fn events_url(&self, since: Option<i64>) -> String {
+        let base = if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.base.clone()
+        };
+        match since {
+            Some(c) => format!("{base}/events?since={c}"),
+            None => format!("{base}/events"),
+        }
     }
 
     pub fn set_token(&self, token: Option<String>) {

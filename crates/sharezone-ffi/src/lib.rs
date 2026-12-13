@@ -19,6 +19,9 @@ use sharezone_crypto::{CryptoError, hash};
 use sharezone_proto::{CreateInviteReq, GlobalRole, Platform, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
 use uuid::Uuid;
 
+mod transfers;
+pub use transfers::*;
+
 uniffi::setup_scaffolding!();
 
 // ---------------------------------------------------------------- errors
@@ -158,6 +161,8 @@ pub struct EntryRecord {
     pub expires_at: i64,
     /// Why the entry can't be shown (no key yet, untrusted source…); `None` when it's fine.
     pub problem: Option<String>,
+    /// Where this device saved the file, if it downloaded it (M4).
+    pub downloaded: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -217,7 +222,10 @@ fn count(n: usize) -> u32 {
 
 #[derive(uniffi::Object)]
 pub struct ShareZone {
-    core: Core,
+    core: Arc<Core>,
+    server: String,
+    transfers: std::sync::Mutex<Option<Arc<sharezone_core::Transfers>>>,
+    events: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -227,7 +235,12 @@ impl ShareZone {
     pub fn open(db_path: String, server: String, wrapper: Option<Arc<dyn SeedWrapper>>) -> Result<Arc<Self>, SzError> {
         let w = wrapper.map(Wrap);
         let core = Core::open_with(Some(Path::new(&db_path)), &server, w.as_ref().map(|w| w as &dyn KeyWrapper))?;
-        Ok(Arc::new(Self { core }))
+        Ok(Arc::new(Self {
+            core: Arc::new(core),
+            server: server.trim().trim_end_matches('/').to_string(),
+            transfers: Default::default(),
+            events: Default::default(),
+        }))
     }
 
     pub fn device_id(&self) -> String {
@@ -410,6 +423,7 @@ impl ShareZone {
                 thumb: e.thumb,
                 created_at: e.created_at,
                 expires_at: e.expires_at,
+                downloaded: self.core.store().download_path(&e.entry_id).ok().flatten(),
                 problem: e.problem,
             })
             .collect())

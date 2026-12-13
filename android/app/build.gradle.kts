@@ -21,8 +21,8 @@ android {
         applicationId = "dev.sharezone"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.3.1"
+        versionCode = 3
+        versionName = "0.4.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         buildConfigField("String", "DEFAULT_SERVER", "\"https://sharezone.flander.dev\"")
     }
@@ -39,7 +39,12 @@ android {
         }
     }
     buildTypes {
-        debug { isMinifyEnabled = false }
+        debug {
+            isMinifyEnabled = false
+            // Installs next to the release app, so testing never touches its data.
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -72,6 +77,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     // UniFFI's Kotlin bindings call into libsharezone_ffi.so through JNA.
     implementation("net.java.dev.jna:jna:5.19.1@aar")
+    // UnifiedPush: wake-ups through the self-hosted ntfy (DESIGN.md §2, §7.2).
+    implementation("org.unifiedpush.android:connector:3.3.6")
     // QR codes for device linking (show and scan).
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

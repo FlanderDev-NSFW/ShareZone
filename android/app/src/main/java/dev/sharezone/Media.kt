@@ -49,7 +49,9 @@ object MediaScanner {
     private fun scope(allFiles: Boolean): String {
         val media = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN ($TYPE_IMAGE, $TYPE_VIDEO)"
         val base = if (allFiles) "($media OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE 'Download/%')" else media
-        return "$base AND ${MediaStore.MediaColumns.IS_PENDING} = 0" +
+        // Files received from other devices (Transfers.kt) are theirs, not new files of this one.
+        val notReceived = "${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '${Transfers.RECEIVED_DIR}/%'"
+        return "$base AND $notReceived AND ${MediaStore.MediaColumns.IS_PENDING} = 0" +
             if (Build.VERSION.SDK_INT >= 30) " AND ${MediaStore.MediaColumns.IS_TRASHED} = 0" else ""
     }
 

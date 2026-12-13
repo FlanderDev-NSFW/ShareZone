@@ -75,6 +75,8 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
 import uniffi.sharezone_ffi.EntryRecord
+import uniffi.sharezone_ffi.TransferPrefsRecord
+import uniffi.sharezone_ffi.TransferRecord
 import uniffi.sharezone_ffi.ZoneRecord
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -199,6 +201,7 @@ fun HomeScreen(vm: AppViewModel, onRequestAccess: () -> Unit) {
                 }
             }
         }
+        item { AskCards(vm) }
         items(zones, key = { it.id }) { z -> ZoneCard(z) { vm.navigate(Screen.Zone(z.id)) } }
         if (zones.isEmpty()) item {
             Text("No zones yet. Create one, or ask someone to invite you to theirs.", Modifier.padding(vertical = 24.dp))
@@ -239,6 +242,7 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
     val zones by vm.zones.collectAsStateWithLifecycle()
     val entries by vm.entries.collectAsStateWithLifecycle()
     val publish by vm.publish.collectAsStateWithLifecycle()
+    val transfers by vm.transfers.collectAsStateWithLifecycle()
     val zone = zones.firstOrNull { it.id == zoneId }
     val owner = zone?.myRole == "owner"
     var showSettings by remember { mutableStateOf(false) }
@@ -247,6 +251,7 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AskCards(vm)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Share new files from this device", Modifier.weight(1f))
                     Switch(publish, { vm.setPublish(zoneId, it) })
@@ -273,7 +278,18 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
                     Modifier.padding(vertical = 24.dp))
             }
         }
-        items(visible, key = { it.id }) { e -> EntryTile(e) }
+        items(visible, key = { it.id }) { e ->
+            // The latest transfer of this entry to this device, if any.
+            val t = transfers.firstOrNull { it.entryId == e.id && it.direction == "receive" }
+            EntryTile(e, t, onClick = {
+                when {
+                    e.mine -> {}
+                    t != null && !t.isFinal() -> vm.cancelTransfer(t.requestId)
+                    e.downloaded != null -> vm.open(e)
+                    else -> vm.download(e)
+                }
+            })
+        }
     }
     if (showSettings && zone != null) {
         AlertDialog(
@@ -294,11 +310,32 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
     }
 }
 
+fun TransferRecord.isFinal() = phase == "done" || phase == "failed"
+
+/** Requests from other users waiting for this user's answer. */
 @Composable
-fun EntryTile(e: EntryRecord) {
+fun AskCards(vm: AppViewModel) {
+    val transfers by vm.transfers.collectAsStateWithLifecycle()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        transfers.filter { it.phase == "ask" }.forEach { t ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${t.peer.ifBlank { "Someone" }} wants ${t.name}", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.decide(t.requestId, true) }) { Text("Send") }
+                        OutlinedButton(onClick = { vm.decide(t.requestId, false) }) { Text("Decline") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun EntryTile(e: EntryRecord, t: TransferRecord?, onClick: () -> Unit) {
     val ctx = LocalContext.current
     val bmp = remember(e.id) { e.thumb?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    Column {
+    Column(Modifier.clickable(enabled = !e.mine, onClick = onClick)) {
         Surface(Modifier.fillMaxWidth().aspectRatio(1f), color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
             if (bmp != null) Image(bmp, e.name, contentScale = ContentScale.Crop)
             else Box(contentAlignment = Alignment.Center) { Text((e.kind ?: "file").replace('_', ' '), style = MaterialTheme.typography.labelMedium) }
@@ -306,6 +343,20 @@ fun EntryTile(e: EntryRecord) {
         Text(e.name ?: "?", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
         val who = if (e.mine) "this device" else Formatter.formatShortFileSize(ctx, e.size.toLong())
         Text("${DateUtils.getRelativeTimeSpanString(e.createdAt)} · $who", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+        when {
+            e.mine -> {}
+            t != null && t.phase == "transferring" && t.total > 0uL -> {
+                LinearProgressIndicator(progress = { (t.done.toDouble() / t.total.toDouble()).toFloat() }, modifier = Modifier.fillMaxWidth())
+                Text("Receiving · tap to stop", style = MaterialTheme.typography.labelSmall)
+            }
+            t != null && !t.isFinal() -> {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(t.detail ?: "Asking…", maxLines = 2, style = MaterialTheme.typography.labelSmall)
+            }
+            e.downloaded != null -> Text("On this phone · tap to open", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            t != null && t.phase == "failed" -> Text("Failed · tap to retry", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+            else -> Text("Tap to download", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
     }
 }
 
@@ -316,7 +367,10 @@ fun DevicesScreen(vm: AppViewModel) {
     val devices by vm.devices.collectAsStateWithLifecycle()
     val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { vm.approve(it, "New device") } }
     var confirm by remember { mutableStateOf<String?>(null) }
+    val prefs by vm.prefs.collectAsStateWithLifecycle()
+    val push by vm.pushStatus.collectAsStateWithLifecycle()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        prefs?.let { p -> item { SendingCard(p, push, vm) } }
         item {
             Button(onClick = {
                 scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan the code on the new device").setBeepEnabled(false))
@@ -347,5 +401,37 @@ fun DevicesScreen(vm: AppViewModel) {
             confirmButton = { TextButton(onClick = { confirm = null; vm.approve(id, d?.name ?: "Device") }) { Text("Approve") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SendingCard(p: TransferPrefsRecord, push: String, vm: AppViewModel) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Sending files from this phone", style = MaterialTheme.typography.titleMedium)
+            Text("When another device asks for a file:", style = MaterialTheme.typography.bodySmall)
+            val options = listOf("own_auto" to "Ask others", "always_ask" to "Always ask", "always_auto" to "Never ask")
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                options.forEachIndexed { i, (key, label) ->
+                    SegmentedButton(
+                        selected = p.policy == key,
+                        onClick = { vm.setPrefs(p.copy(policy = key)) },
+                        shape = SegmentedButtonDefaults.itemShape(i, options.size),
+                    ) { Text(label, maxLines = 1) }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Only on Wi-Fi", Modifier.weight(1f))
+                Switch(p.wifiOnly, { vm.setPrefs(p.copy(wifiOnly = it)) })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Not when the battery is low", Modifier.weight(1f))
+                Switch(p.pauseOnLowBattery, { vm.setPrefs(p.copy(pauseOnLowBattery = it)) })
+            }
+            HorizontalDivider()
+            Text(push, style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = vm::setUpPush) { Text("Set up wake-ups again") }
+        }
     }
 }

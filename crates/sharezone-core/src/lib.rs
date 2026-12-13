@@ -5,12 +5,17 @@
 //! - [`store`]: local SQLite state: identity, verified trust, the local file index, the entry cache.
 //! - [`meta`]: plaintext entry metadata.
 //! - [`client`]: the engine tying them together ([`Core`]).
+//! - [`events`]: the WebSocket event stream (M4).
+//! - [`transfer`]: iroh transfers and the request flow (M4).
 
 pub mod api;
 pub mod client;
+pub mod events;
 pub mod meta;
 pub mod store;
+pub mod transfer;
 
 pub use client::{Core, CoreError, CoreResult, KeyWrapper, OwnDevice, PeerDevice, SyncReport, ZoneView};
 pub use meta::{EntryKind, EntryMeta};
 pub use store::{CachedEntry, DetectOutcome, DetectedFile};
+pub use transfer::{Conditions, FileOpener, PathOpener, RequestPolicy, ServeOutcome, Transfer, TransferConfig, TransferPrefs, Transfers};
