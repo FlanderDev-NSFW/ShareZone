@@ -1,0 +1,161 @@
+//! `sharezone`: the Linux desktop app (DESIGN.md §12). One process: window, tray, engine.
+//!
+//!     sharezone                 open the window (or bring the running one to the front)
+//!     sharezone --background    start in the tray (autostart)
+//!     sharezone --share FILE…   share files (asks which zone); bare FILE arguments too
+//!     sharezone --no-keyring    keep the device key without the Secret Service
+//!
+//! `SHAREZONE_HOME=<dir>` keeps all state under one folder (a second profile, tests).
+
+mod ui;
+
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{App, AppContext, QuitMode};
+use gpui_platform::application;
+use sharezone_desktop::engine::{Engine, KeySource, Paths};
+use sharezone_desktop::platform::{self, Request};
+use tokio::sync::{mpsc, watch};
+use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+use ui::{Root, UiMsg, tray};
+
+struct Args {
+    background: bool,
+    no_keyring: bool,
+    share: Vec<PathBuf>,
+}
+
+fn args() -> Args {
+    let mut a = Args { background: false, no_keyring: false, share: Vec::new() };
+    let mut sharing = false;
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("--background") => a.background = true,
+            Some("--no-keyring") => a.no_keyring = true,
+            Some("--share") => sharing = true,
+            Some("--help" | "-h") => {
+                println!("usage: sharezone [--background] [--no-keyring] [--share FILE…]");
+                std::process::exit(0);
+            }
+            // Files from a launcher ("Open with ShareZone", %F) are shared like --share.
+            _ if sharing || !arg.to_string_lossy().starts_with('-') => {
+                a.share.push(std::path::absolute(PathBuf::from(&arg)).unwrap_or_else(|_| PathBuf::from(&arg)))
+            }
+            _ => {
+                eprintln!("unknown argument: {}", arg.to_string_lossy());
+                std::process::exit(2);
+            }
+        }
+    }
+    a
+}
+
+fn init_logging(paths: &Paths) {
+    let log = paths.log();
+    // One previous log is kept.
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 5 << 20) {
+        let _ = std::fs::rename(&log, log.with_extension("log.1"));
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_env("SHAREZONE_LOG").unwrap_or_else(|_| "info,gpui=warn,wgpu=warn,naga=warn,zbus=warn".into());
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).map(std::sync::Mutex::new);
+    let builder = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false);
+    match file {
+        Ok(f) if std::io::stderr().is_terminal() => builder.with_writer(f.and(std::io::stderr)).init(),
+        Ok(f) => builder.with_writer(f).init(),
+        Err(_) => builder.with_writer(std::io::stderr).init(),
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = args();
+    let paths = std::env::var_os("SHAREZONE_HOME").map(|h| Paths::under(Path::new(&h))).unwrap_or_else(Paths::xdg);
+    paths.create()?;
+    init_logging(&paths);
+
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiMsg>();
+    let request = if args.share.is_empty() { Request::Show } else { Request::Share(args.share.clone()) };
+    let from_others = ui_tx.clone();
+    let Some(_instance) = platform::single_instance(&paths.socket(), &request, move |r| {
+        let _ = from_others.send(match r {
+            Request::Show => UiMsg::Show,
+            Request::Share(p) => UiMsg::Share(p),
+        });
+    })?
+    else {
+        // Handed over to the running instance.
+        return Ok(());
+    };
+    tracing::info!("starting (version {})", env!("CARGO_PKG_VERSION"));
+
+    let keys = if args.no_keyring { KeySource::Plain } else { KeySource::Keyring };
+    // Without a database there is nothing to open yet: the keyring is first used at sign-in.
+    let saved = Engine::saved_server(&paths).filter(|_| Engine::has_state(&paths));
+    let (engine, startup_error): (Option<Arc<Engine>>, Option<String>) = match saved {
+        None => (None, None),
+        Some(server) => match Engine::open(paths.clone(), &server, keys) {
+            Ok(e) => (Some(e), None),
+            Err(e) => {
+                tracing::error!("opening the device state failed: {e}");
+                (None, Some(format!("Couldn't open this computer's ShareZone data: {e}. If the keyring is locked, unlock it and start ShareZone again.")))
+            }
+        },
+    };
+    let signed_in = engine.as_ref().is_some_and(|e| e.core.is_signed_in());
+    if let Some(e) = &engine
+        && paths.media_root.is_none()
+    {
+        // Keep the autostart entry in line with the setting (and the binary's current path).
+        // Only for the real profile: a SHAREZONE_HOME profile must not touch it.
+        let _ = platform::set_autostart(e.settings().autostart);
+    }
+
+    let (tray_tx, tray_rx) = watch::channel(tray::TrayState::default());
+    let tray_ok = tray::spawn(ui_tx.clone(), tray_rx);
+    let background = args.background && signed_in && tray_ok;
+    let initial_share = (!args.share.is_empty()).then_some(args.share);
+    let socket = paths.socket();
+
+    application().run(move |cx: &mut App| {
+        cx.set_quit_mode(QuitMode::Explicit);
+        ui::input::bind_keys(cx);
+        let root = cx.new(|cx| Root::new(cx, paths, keys, engine, tray_ok, tray_tx, startup_error));
+        root.update(cx, |r, cx| {
+            r.start(cx);
+            r.start_ticking(cx);
+            if let Some(p) = initial_share {
+                r.handle(UiMsg::Share(p), cx);
+            }
+        });
+        if !background {
+            ui::show_window(&root, cx);
+        }
+        cx.on_window_closed(move |cx, _| {
+            if !tray_ok {
+                cx.quit();
+            }
+        })
+        .detach();
+        let r = root.clone();
+        cx.spawn(async move |cx| {
+            while let Some(m) = ui_rx.recv().await {
+                cx.update(|cx| match m {
+                    UiMsg::Show => ui::show_window(&r, cx),
+                    UiMsg::Quit => {
+                        let _ = std::fs::remove_file(&socket);
+                        cx.quit();
+                    }
+                    m @ UiMsg::Share(_) => {
+                        r.update(cx, |r, cx| r.handle(m, cx));
+                        ui::show_window(&r, cx);
+                    }
+                    m => r.update(cx, |r, cx| r.handle(m, cx)),
+                });
+            }
+        })
+        .detach();
+    });
+    Ok(())
+}

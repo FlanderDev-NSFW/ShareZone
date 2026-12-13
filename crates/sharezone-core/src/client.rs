@@ -70,6 +70,8 @@ pub struct OwnDevice {
     pub trusted: bool,
     /// For pending devices: the code they display, to compare before approving.
     pub link_code: String,
+    /// See [`link::fingerprint`]: compared when approving without the QR code.
+    pub fingerprint: String,
 }
 
 /// A device in a zone, as this client judges it.
@@ -175,6 +177,10 @@ impl Core {
 
     pub fn link_code(&self) -> String {
         link::link_code(&self.key.id()).expect("own id is valid")
+    }
+
+    pub fn fingerprint(&self) -> String {
+        link::fingerprint(&self.key.id()).expect("own id is valid")
     }
 
     pub fn link_qr_payload(&self) -> String {
@@ -290,6 +296,7 @@ impl Core {
                 is_this_device: info.id == self.key.id(),
                 trusted: trust.trusted.contains(&info.id),
                 link_code: link::link_code(&info.id).unwrap_or_default(),
+                fingerprint: link::fingerprint(&info.id).unwrap_or_default(),
                 info,
             })
             .collect())

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=ShareZone
+GenericName=File sharing
+Comment=Share new photos, screenshots and downloads with your zones
+Exec=@BIN@ %F
+Icon=dev.sharezone.ShareZone
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=dev.sharezone.ShareZone
+Actions=share;
+
+[Desktop Action share]
+Name=Share files…
+Exec=@BIN@ --share %F

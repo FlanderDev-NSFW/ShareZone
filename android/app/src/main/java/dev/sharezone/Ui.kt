@@ -174,6 +174,8 @@ fun PendingScreen(vm: AppViewModel) {
             Image(qr, "Device QR code", Modifier.size(260.dp))
         }
         Text(sz.linkCode().chunked(3).joinToString(" "), fontFamily = FontFamily.Monospace, fontSize = 34.sp)
+        // Compared on devices that can't scan (the desktop app): far harder to forge than the code.
+        Text("Fingerprint ${sz.fingerprint()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
         Text("Waiting for approval…", style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = vm::signOut) { Text("Cancel and sign out") }
     }
@@ -327,6 +329,7 @@ fun DevicesScreen(vm: AppViewModel) {
                     Text("${d.platform} · ${d.state}" + if (d.state == "active" && !d.trusted) " · unverified" else "", style = MaterialTheme.typography.bodySmall)
                     if (d.state == "pending") {
                         Text("Code: ${d.linkCode.chunked(3).joinToString(" ")}", fontFamily = FontFamily.Monospace)
+                        Text("Fingerprint: ${d.fingerprint}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                         Button(onClick = { confirm = d.id }) { Text("Approve after comparing the code") }
                     } else if (!d.isThisDevice && d.state == "active") {
                         TextButton(onClick = { vm.revoke(d.id) }) { Text("Revoke") }
@@ -340,7 +343,7 @@ fun DevicesScreen(vm: AppViewModel) {
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text("Approve ${d?.name}?") },
-            text = { Text("Only approve if the new device shows exactly ${d?.linkCode?.chunked(3)?.joinToString(" ")}. Scanning its QR code is safer.") },
+            text = { Text("Only approve if the new device shows exactly ${d?.linkCode?.chunked(3)?.joinToString(" ")} and the fingerprint ${d?.fingerprint}. Scanning its QR code is safer.") },
             confirmButton = { TextButton(onClick = { confirm = null; vm.approve(id, d?.name ?: "Device") }) { Text("Approve") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
         )

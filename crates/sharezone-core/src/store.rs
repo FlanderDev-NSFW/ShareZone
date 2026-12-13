@@ -331,6 +331,9 @@ impl Store {
             .query_row("SELECT id FROM local_files WHERE volume = ?1 AND media_id = ?2", params![f.volume, f.media_id], |r| r.get(0))
             .optional()?;
         if let Some(id) = existing {
+            // Renamed or moved (desktop identities survive that, §12.2): follow the file so it
+            // can still be hashed and served. The published name stays: renames are ignored.
+            c.execute("UPDATE local_files SET uri = ?2 WHERE id = ?1 AND uri != ?2", params![id, f.uri])?;
             return Ok(DetectOutcome::Known(id));
         }
         c.execute(
@@ -339,6 +342,23 @@ impl Store {
             params![f.volume, f.media_id, f.uri, f.name, f.size as i64, f.mime, f.kind.as_str(), f.taken_at, f.added_at],
         )?;
         Ok(DetectOutcome::New(c.last_insert_rowid()))
+    }
+
+    /// Live indexed files of a volume as `(media_id, uri)`, for reconciling against the disk.
+    pub fn live_files(&self, volume: &str) -> StoreResult<Vec<(i64, String)>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT media_id, uri FROM local_files WHERE volume = ?1 AND deleted = 0")?;
+        q.query_map([volume], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Update the path of a file that is already indexed, without indexing it if it isn't
+    /// (catch-up walks see old files too). Returns whether it was known.
+    pub fn follow_known(&self, volume: &str, media_id: i64, uri: &str) -> StoreResult<bool> {
+        let n = self.c().execute(
+            "UPDATE local_files SET uri = ?3 WHERE volume = ?1 AND media_id = ?2 AND deleted = 0",
+            params![volume, media_id, uri],
+        )?;
+        Ok(n > 0)
     }
 
     /// Indexed, live files that still need hashing: `(local id, uri)`.
@@ -566,6 +586,14 @@ mod tests {
 
         let DetectOutcome::New(a) = s.record_detected(&file(1, 2000)).unwrap() else { panic!() };
         assert_eq!(s.record_detected(&file(1, 2000)).unwrap(), DetectOutcome::Known(a), "re-detect is a no-op");
+        let mut moved = file(1, 2000);
+        moved.uri = "/home/u/Pictures/renamed.jpg".into();
+        assert_eq!(s.record_detected(&moved).unwrap(), DetectOutcome::Known(a), "a rename keeps the file");
+        assert_eq!(s.local_file(a).unwrap().unwrap().file.uri, moved.uri, "and follows its path");
+        assert_eq!(s.local_file(a).unwrap().unwrap().file.name, "IMG_1.jpg", "the name stays");
+        assert!(s.follow_known("external_primary", 1, "/home/u/Pictures/again.jpg").unwrap());
+        assert!(!s.follow_known("external_primary", 99, "/x").unwrap(), "unknown files aren't indexed");
+        assert!(s.live_files("external_primary").unwrap().contains(&(1, "/home/u/Pictures/again.jpg".into())));
         let DetectOutcome::New(b) = s.record_detected(&file(2, 2000)).unwrap() else { panic!() };
         let DetectOutcome::New(old) = s.record_detected(&file(3, 500)).unwrap() else { panic!() };
         assert_eq!(s.files_needing_hash(10).unwrap().len(), 3);

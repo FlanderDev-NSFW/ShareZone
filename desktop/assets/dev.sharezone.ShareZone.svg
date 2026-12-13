@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Same drawing as the tray icon (desktop/src/ui/tray.rs): a disc with three linked nodes. -->
+  <circle cx="64" cy="64" r="61.4" fill="#2e7d6b"/>
+  <g stroke="#fff" stroke-width="9" stroke-linecap="round">
+    <line x1="41" y1="64" x2="84.5" y2="35.8"/>
+    <line x1="41" y1="64" x2="84.5" y2="92.2"/>
+  </g>
+  <g fill="#fff">
+    <circle cx="84.5" cy="35.8" r="12.8"/>
+    <circle cx="41" cy="64" r="12.8"/>
+    <circle cx="84.5" cy="92.2" r="12.8"/>
+  </g>
+</svg>

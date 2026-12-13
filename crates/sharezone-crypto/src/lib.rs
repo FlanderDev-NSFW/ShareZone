@@ -35,6 +35,8 @@ pub mod ctx {
     pub const ENTRY_THUMB_AAD: &[u8] = b"sharezone/v1/entry-thumb\0";
     /// Hash input for the device-link confirmation code.
     pub const LINK_CODE: &[u8] = b"sharezone/v1/link-code\0";
+    /// Hash input for the longer device fingerprint (approval without a camera, §12.1).
+    pub const LINK_FINGERPRINT: &[u8] = b"sharezone/v1/link-fingerprint\0";
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

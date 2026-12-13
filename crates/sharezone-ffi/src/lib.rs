@@ -100,6 +100,7 @@ pub struct DeviceRecord {
     pub is_this_device: bool,
     pub trusted: bool,
     pub link_code: String,
+    pub fingerprint: String,
     pub created_at: i64,
     pub last_seen: i64,
 }
@@ -237,6 +238,10 @@ impl ShareZone {
         self.core.link_code()
     }
 
+    pub fn fingerprint(&self) -> String {
+        self.core.fingerprint()
+    }
+
     pub fn link_qr_payload(&self) -> String {
         self.core.link_qr_payload()
     }
@@ -284,6 +289,7 @@ impl ShareZone {
                 is_this_device: d.is_this_device,
                 trusted: d.trusted,
                 link_code: d.link_code,
+                fingerprint: d.fingerprint,
                 created_at: d.info.created_at,
                 last_seen: d.info.last_seen,
             })

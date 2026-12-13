@@ -15,6 +15,16 @@ pub fn link_code(device_id: &str) -> Result<String> {
     Ok(format!("{n:06}"))
 }
 
+/// 64-bit fingerprint, shown as `abcd-ef01-2345-6789`, for approving a device without
+/// scanning its QR code (desktop, DESIGN.md §12.1). Grinding a key to match it costs ~2^64
+/// tries, unlike the 6-digit code.
+pub fn fingerprint(device_id: &str) -> Result<String> {
+    let raw = keys::device_id_bytes(device_id)?;
+    let h = Sha256::digest([ctx::LINK_FINGERPRINT, &raw].concat());
+    let hex = hex::encode(&h[..8]);
+    Ok(format!("{}-{}-{}-{}", &hex[0..4], &hex[4..8], &hex[8..12], &hex[12..16]))
+}
+
 /// Content of the QR code a pending device shows.
 pub fn link_qr_payload(device_id: &str) -> String {
     format!("sharezone:link:{device_id}")
@@ -39,5 +49,9 @@ mod tests {
         assert_eq!(c, link_code(&id).unwrap());
         assert_eq!(parse_link_qr(&link_qr_payload(&id)).as_deref(), Some(id.as_str()));
         assert_eq!(parse_link_qr("sharezone:link:nothex"), None);
+        let f = fingerprint(&id).unwrap();
+        assert_eq!(f.len(), 19);
+        assert_eq!(f, fingerprint(&id).unwrap());
+        assert_ne!(f, fingerprint(&DeviceKey::generate().id()).unwrap());
     }
 }

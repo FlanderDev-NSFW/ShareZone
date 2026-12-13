@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the ShareZone Android app (debug or release APK): sharezone-ffi for arm64 via cargo-ndk, UniFFI
-# Kotlin bindings, then Gradle. Needs ~/.sharezone-env (see docs/DESIGN.md §9 / README).
+# Kotlin bindings, then Gradle. Needs ~/.sharezone-env (see "Build environment" in docs/DESIGN.md §9).
 # Usage: tools/build-android.sh [--release] [--install]
 #   --release: minified release APK signed with ~/.android-keys/sharezone-release.properties
 #   --install: adb install -r on the connected phone
