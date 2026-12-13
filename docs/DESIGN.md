@@ -1,6 +1,6 @@
 # ShareZone — Design
 
-Status: **draft for review** · 2026-12-12 · M0 spikes passed ([SPIKES.md](SPIKES.md)) · M1 server core deployed (§6.1, §9) · M2 core crates done (§5, §10) · M3 Android detection and listing done (§7, §10)
+Status: **draft for review** · 2026-12-12 · M0 spikes passed ([SPIKES.md](SPIKES.md)) · M1 server core deployed (§6.1, §9) · M2 core crates done (§5, §10) · M3 Android detection and listing done (§7, §10) · M6 desktop planned (§12)
 Background research: [reports/Android reactive file detection.md](../reports/Android%20reactive%20file%20detection.md)
 
 ShareZone moves files between your devices without you having to organise anything. Each device quietly notices the files you've just created. Every device in the same **zone** sees a list of them, and any of those devices can request a file. The file then goes straight from one device to the other, through a relay on the Pi only when a direct connection fails, and it is always end-to-end encrypted.
@@ -87,7 +87,7 @@ ShareZone/
 │ └ sharezone-server/        # axum server + iroh relay + ntfy publisher
 ├ android/                   # Gradle project (Kotlin, Compose), consumes sharezone-ffi via cargo-ndk + uniffi-bindgen
 ├ tools/                     # build-android.sh (native libs, bindings, APK), server build helpers
-├ desktop/                   # GPUI app (later)
+├ desktop/                   # GPUI app, crate sharezone-desktop (M6, §12)
 ├ deploy/                    # docker compose for the Pi (server + ntfy)
 ├ docs/                      # this doc, protocol spec, threat model
 ├ reports/ research_notes/   # research
@@ -307,7 +307,8 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 | **M3** ✅ | **Android detection and listing**. Done 2026-12-13: tested on a Pixel 10 Pro against a local server with a simulated second device (`examples/devsim.rs`): sign-in and approval by code, background detection (also after the process was killed), publish both ways with thumbnails, delete propagation, share target, auto-share toggle, admitting a second user | Workers, metadata sync, thumbnails, zone listing UI, share-sheet target, delete propagation, expiry |
 | M4 | Transfers | iroh endpoint in the core; TransferService; push wake; ack and offline timeout; policies (own-zone auto, ask, Wi-Fi-only, low battery); resume; downloads saved via MediaStore |
 | M5 | Polish | Onboarding and health screen, OEM guidance, presence-mode switch, auto-pull, All files access toggle, GPS stripping, zone admin screens, invite sharing |
-| M6 | Desktop (GPUI, Linux) | inotify on chosen folders, same core, listing and transfers |
+| M6a | Desktop detection and listing (§12; independent of M4) | GPUI app with tray and autostart, inotify on the XDG Pictures/Videos/Download folders, Secret Service key storage, listing and publishing, approval by code + fingerprint |
+| M6b | Desktop transfers (§12.4; after M4) | Serve and receive through iroh, request notifications, downloads to `Download/ShareZone/`, suspend/resume |
 
 ---
 
@@ -327,8 +328,84 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 | The 6-digit link code has ~20 bits, so a malicious server could grind a device key that matches it | Done in M3: the Devices screen scans the QR code (full device id); the typed code only confirms a device the user can see |
 | The zone's auto-join flag is a server setting, so a client can't tell whether a new device of a member needed an `AddDevice` | Clients admit certified devices of members unless the roster removed them; consider moving the flag into the roster |
 | An old-epoch envelope whose sender was since revoked can't be authorized by a device that never saw it | Rare: rotation on revocation re-seals the current key; entries from that epoch show "no key" |
-| Device key seed is stored in the core's SQLite file | Done in M3 on Android: wrapped with a Keystore AES-GCM key (plain seeds are migrated). Desktop still stores it plain |
+| Device key seed is stored in the core's SQLite file | Done in M3 on Android: wrapped with a Keystore AES-GCM key (plain seeds are migrated). Desktop: Secret Service in M6 (§12.1), plain only as a flagged fallback |
 | TLS to the server uses rustls with ring, which has no post-quantum key exchange (rustls deprecates it for that reason) | Contents are E2E encrypted anyway; iroh uses ring too. Revisit with PQ TLS later |
 | No WebSocket event client in the core yet | Moved to M4 (requests need it). M3 listing syncs on app open, on "Sync", and after detection; pending approval polls every 3 s |
 | Copies made by the share target in `files/shared/` are never removed | Prune them when their entries expire or are deleted (M4, with serving) |
+| GPUI releases break their API (0.3.0 was the first standalone release, 2026-12-09) | Pin it exactly; the desktop engine has no GPUI dependency, so the UI layer could be replaced |
+| Plain GNOME has no tray host | The desktop app keeps running without an icon; the launcher reopens the window (§12.1) |
+| An unmounted watched folder could look like mass deletion | Missing folders are never reconciled (§12.2) |
 | A device approved after a zone exists got its key only at the approver's next sync, so it couldn't publish (found on the phone in M3) | Fixed: approving a device hands over the keys of every zone right away (best effort; any later sync retries) |
+
+---
+
+## 12. Desktop app (Linux, M6)
+
+Planned 2026-12-13. Same core, same server, same zones as Android; only detection, key storage, background model and UI differ. Not part of the MVP (§2). It is split so the half without transfers can start before M4.
+
+### 12.1 Decisions
+
+| Area | Decision |
+|---|---|
+| Platforms | Linux x86_64 (aarch64 builds for free), Wayland and X11, GNOME and KDE as the tested desktops. No Windows or macOS in M6 |
+| UI toolkit | **GPUI from crates.io, pinned exactly** (`=0.3.x`; 0.3.0 was the first release from the standalone `zed-industries/gpui` repo, 2026-12-09, and releases carry breaking changes). Plain GPUI plus a few own widgets; the text input is adapted from GPUI's input example. No `gpui-component` until it has a release for the pinned GPUI |
+| Crate | `desktop/` = crate `sharezone-desktop` in the workspace. `engine/` (watching, scanning, thumbnails, key storage, sync loop) has **no GPUI dependency** and is tested on its own; `ui/` and `tray.rs` sit on top. Uses `sharezone-core` directly, no FFI |
+| Process model | **One process**: window, tray icon and background engine on one tokio runtime. Closing the window keeps it running; Quit is in the tray menu. Single instance through a socket in `$XDG_RUNTIME_DIR`: a second launch shows the running window (or hands over files to share) and exits |
+| Start at login | **XDG autostart** entry (`~/.config/autostart/sharezone.desktop`, `--background`), on by default after setup, toggle in settings. Not a systemd user service: the tray and keyring need the graphical session anyway |
+| Tray | StatusNotifierItem via `ksni` 0.3 (states: OK, syncing, needs attention, paused; menu: Open, Pause sharing for 1 h / until resumed, Quit). Plain GNOME has no tray host without the AppIndicator extension (Ubuntu ships it): then the app runs without an icon and the launcher reopens the window |
+| Device key | The core's `KeyWrapper` (§5) implemented with a random AES-256-GCM key kept in the **Secret Service** (`oo7`, which also speaks the secret portal). A locked keyring at autostart waits for unlock; no Secret Service at all falls back to the plain seed with a warning on the health strip |
+| Files and settings | State `$XDG_DATA_HOME/sharezone/state.db`; settings (watched folders, autostart, download folder, notifications) in the core's kv table; log `$XDG_STATE_HOME/sharezone/sharezone.log`, rotated, **never file names** (counts and error kinds only, as on Android) |
+| Watched folders | Default: the XDG **Pictures, Videos and Download** folders, read from `user-dirs.dirs` so localized names (`Bilder`, `Downloads`, …) work. Users add or remove folders. `Download/ShareZone/` (where M6b saves received files) is always excluded |
+| Sharing by hand | Drag files onto a zone, or "Add files…" (portal file chooser). Shared **by path, not copied** (disks are big, and a moved or deleted file just withdraws the entry). `sharezone --share FILE… [--zone NAME]` does the same from scripts and file-manager actions |
+| Approving devices | A desktop has no camera, so it approves by comparing the 6-digit code **and a 16-hex-digit fingerprint** (64 bits of the device id) that both screens show, which closes the link-code grinding gap (§11) for this path. New desktops themselves show a QR code for the phone to scan, as on Android |
+| Notifications | `org.freedesktop.Notifications`: own new device waiting for approval (M6a); incoming requests with Accept/Deny actions (M6b). Off switch in settings |
+| Distribution | `tools/build-desktop.sh` plus `tools/install-desktop.sh` (user-local: `~/.local/bin`, `.desktop` file, icon, autostart). No Flatpak or AppImage in M6; Flatpak later (needs folder permissions, SNI and the secret portal) |
+
+### 12.2 Detection
+
+The desktop has no MediaStore, so the core's `(volume, media_id)` identity is filled in from the filesystem:
+
+- `volume` = `fs:` + a random id per watched folder (kept in kv); `uri` = the absolute path.
+- `media_id` = the first 8 bytes of BLAKE3 over `(st_dev, st_ino, birth time)`. It survives renames and moves within a filesystem and doesn't collide when an inode number is reused. Without a birth time (some filesystems), `(st_dev, st_ino)` alone.
+- `added_at` = birth time (`statx`), else the first time it was seen. The publish rule is unchanged: only files added after a zone was joined or re-enabled are published (§7.2).
+- A rename keeps the entry and its published name (renames are ignored, §2), but the stored path must follow it. **Core change:** `record_detected` updates `uri` when a known file turns up at a new path.
+
+Live detection uses inotify (`notify` crate) on every directory under the watched folders:
+
+| Event | Action |
+|---|---|
+| `IN_CLOSE_WRITE`, `IN_MOVED_TO` | Candidate; processed once nothing happened to it for 2 s and its size and mtime are unchanged a second later |
+| `IN_CREATE` on a directory | Watch it, and scan it (files can land before the watch exists) |
+| `IN_DELETE`, `IN_MOVED_FROM` without a matching `IN_MOVED_TO` | `mark_deleted`, which withdraws published entries |
+| `IN_Q_OVERFLOW` | Full catch-up walk |
+
+Skipped: hidden files and folders, symlinks, empty files, and in-progress names (`.part`, `.crdownload`, `.download`, `.tmp`, `~`, editor swap files). Browsers rename a finished download to its real name, which arrives as `IN_MOVED_TO`. In Pictures and Videos only image and video files count; in Download every file does.
+
+Classification by path, then type: a `Screenshots` folder (also its localized names, e.g. `Bildschirmfotos`) gives `screenshot`; `Screencasts` gives `screen_recording`; anything under the Download folder gives `download`; otherwise `photo` or `video` by MIME type (from the extension).
+
+**Catch-up walk** (at start, after resume from suspend, after an inotify overflow, and every 3 h): walk the folders with `stat` only, record files added since the last walk minus 5 minutes, and update paths of known files (renames while not running). Then **reconcile**: `stat` every indexed live file at its stored path; missing ones are deleted. The walk runs first, so a file renamed while the app was closed is found again before reconcile could drop it. The first run only sets the baseline, like Android: existing files are never published.
+
+Safety rules:
+- A watched folder that is **missing or unmounted** is skipped, and its files are **not** reconciled, so an unplugged disk never withdraws a whole zone.
+- If inotify runs out of watches (`ENOSPC`), that folder falls back to a walk every 5 minutes, and the health strip explains the `fs.inotify.max_user_watches` setting. No fanotify (it needs `CAP_SYS_ADMIN`).
+
+Hashing, thumbnails and publishing reuse the core as on Android: BLAKE3 by streaming the file; thumbnails 256 px on the long side, EXIF orientation applied, WebP at falling quality until ≤ 20 KB (`image` to decode, libwebp to encode). HEIC/AVIF and videos get a thumbnail only when `ffmpegthumbnailer` or `ffmpeg` is installed; otherwise the entry has none. A sync runs 5 s after detection settles, at start, every 15 minutes while running, and on server events once M4 adds the WebSocket client.
+
+### 12.3 Screens
+
+Same flow as the Android app (§7, M3): setup (sign in, or redeem an invite; server field), pending approval (QR, code and fingerprint), home (zones and a health strip: key storage, watched folders, tray, server reachable), zone (thumbnail grid, "Share new files from this computer", invite, members, expiry, drop target), devices (approve with code and fingerprint, revoke), settings (watched folders, start at login, download folder, notifications, sign out). Entries from other devices offer **Download** from M6b on.
+
+### 12.4 Transfers (M6b, after M4)
+
+The iroh endpoint runs in-process. As a source the desktop serves the file at its stored path and checks its BLAKE3 hash first (a changed file fails with "file changed" instead of sending different bytes). As a receiver it saves to `Download/ShareZone/`, which detection excludes so received files are never re-published. The same request policies apply as on Android (§7.4; Wi-Fi-only and battery rules only apply on a laptop on battery). While the app runs it keeps the WebSocket open, so no push wake is needed; when it isn't running, requests fail fast as "offline" (§6.3). On suspend (logind `PrepareForSleep` over D-Bus) it closes connections; on resume it reconnects and runs a catch-up walk.
+
+### 12.5 Work plan
+
+**M6a: detection and listing** (no dependency on M4; can start any time):
+1. Core: path update on known files, and a `fingerprint()` (16 hex digits of the device id) next to `link_code()`; tests. Android: show the fingerprint on the pending screen and in the approve dialog.
+2. `engine/`: settings, folder resolution, identity and classification, walk and reconcile, inotify watcher with debounce, thumbnails, Secret Service key wrapper, sync loop. Integration tests on temp folders: create, `.part` rename, rename, move out, delete, unmounted folder, watch-limit fallback.
+3. `ui/`: the screens of §12.3 with GPUI; tray; single instance; autostart; notifications for own pending devices.
+4. Build and install scripts.
+5. End to end on this PC with the phone on production: approve the desktop from the phone (QR), a screenshot on each side appears on the other, deletes propagate.
+
+**M6b: transfers** (after M4): serve and receive through the core's transfer engine, request prompts as notifications, download button and progress, suspend/resume handling, `--share` integration for Dolphin and Nautilus.

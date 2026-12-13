@@ -1,6 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Release signing lives outside the repo: a properties file with storeFile, storePassword,
+// keyAlias and keyPassword. Default ~/.android-keys/sharezone-release.properties; override with
+// -Psz.signing=<path>. Without it, release builds come out unsigned.
+val signingProps = Properties().apply {
+    val path = (findProperty("sz.signing") as String?) ?: "${System.getProperty("user.home")}/.android-keys/sharezone-release.properties"
+    file(path).takeIf { it.isFile }?.inputStream()?.use { load(it) }
 }
 
 android {
@@ -12,7 +22,7 @@ android {
         minSdk = 29
         targetSdk = 36
         versionCode = 1
-        versionName = "0.3.0-m3"
+        versionName = "0.3.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         buildConfigField("String", "DEFAULT_SERVER", "\"https://sharezone.flander.dev\"")
     }
@@ -20,8 +30,22 @@ android {
         compose = true
         buildConfig = true
     }
+    signingConfigs {
+        if (signingProps.isNotEmpty()) create("release") {
+            storeFile = file(signingProps.getProperty("storeFile"))
+            storePassword = signingProps.getProperty("storePassword")
+            keyAlias = signingProps.getProperty("keyAlias")
+            keyPassword = signingProps.getProperty("keyPassword")
+        }
+    }
     buildTypes {
         debug { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

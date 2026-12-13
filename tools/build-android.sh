@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
-# Build the ShareZone Android app (debug APK): sharezone-ffi for arm64 via cargo-ndk, UniFFI
+# Build the ShareZone Android app (debug or release APK): sharezone-ffi for arm64 via cargo-ndk, UniFFI
 # Kotlin bindings, then Gradle. Needs ~/.sharezone-env (see docs/DESIGN.md §9 / README).
-# Usage: tools/build-android.sh [--install]   (--install: adb install -r on the connected phone)
+# Usage: tools/build-android.sh [--release] [--install]
+#   --release: minified release APK signed with ~/.android-keys/sharezone-release.properties
+#   --install: adb install -r on the connected phone
 set -euo pipefail
 source "$HOME/.sharezone-env"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$REPO/android/app/src/main"
 export CARGO_TARGET_DIR="$HOME/sz/target-android"
 cd "$REPO"
+VARIANT=debug INSTALL=0
+for a in "$@"; do
+  case "$a" in
+    --release) VARIANT=release ;;
+    --install) INSTALL=1 ;;
+    *) echo "unknown option $a" >&2; exit 2 ;;
+  esac
+done
 
 echo "== Rust: libsharezone_ffi.so (arm64-v8a, release)"
 cargo ndk -t arm64-v8a --platform 29 -o "$APP/jniLibs" build -p sharezone-ffi --release
@@ -21,12 +31,17 @@ rm -rf "$APP/java/uniffi"
 CARGO_TARGET_DIR="$HOST_TARGET" cargo run -q -p sharezone-ffi --bin uniffi-bindgen -- generate \
   --library "$HOST_TARGET/debug/libsharezone_ffi.so" --language kotlin --out-dir "$APP/java" --no-format
 
-echo "== Gradle assembleDebug"
+TASK="assemble${VARIANT^}"
+echo "== Gradle $TASK"
 cd "$REPO/android"
 echo "sdk.dir=$ANDROID_HOME" > local.properties
-gradle --console=plain -q assembleDebug 2>&1 | grep -vE "^w: |warning:" || true
-APK="$REPO/android/app/build/outputs/apk/debug/app-debug.apk"
+gradle --console=plain -q "$TASK" 2>&1 | grep -vE "^w: |warning:" || true
+APK="$REPO/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
+if [[ ! -f "$APK" ]]; then
+  echo "no signed APK at $APK (release needs ~/.android-keys/sharezone-release.properties)" >&2
+  exit 1
+fi
 ls -la "$APK"
-if [[ "${1:-}" == "--install" ]]; then
+if [[ $INSTALL == 1 ]]; then
   adb install -r "$APK"
 fi

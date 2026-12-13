@@ -3,7 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/build-env.sh
-export PATH="$HOME/opt/zigvenv/bin:$PATH"
+# zig: a plain release in ~/opt/zig (Linux) or the ziglang pip venv (WSL setup)
+export PATH="$HOME/opt/zig:$HOME/opt/zigvenv/bin:$PATH"
 T=aarch64-unknown-linux-gnu
 cargo zigbuild --release -p sharezone-server --bin sharezone-server --example smoke --target $T.2.36 "$@"
 mkdir -p deploy/bin
