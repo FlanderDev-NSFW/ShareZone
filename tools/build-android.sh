@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Build the ShareZone Android app (debug APK): sharezone-ffi for arm64 via cargo-ndk, UniFFI
+# Kotlin bindings, then Gradle. Needs ~/.sharezone-env (see docs/DESIGN.md §9 / README).
+# Usage: tools/build-android.sh [--install]   (--install: adb install -r on the connected phone)
+set -euo pipefail
+source "$HOME/.sharezone-env"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+APP="$REPO/android/app/src/main"
+export CARGO_TARGET_DIR="$HOME/sz/target-android"
+cd "$REPO"
+
+echo "== Rust: libsharezone_ffi.so (arm64-v8a, release)"
+cargo ndk -t arm64-v8a --platform 29 -o "$APP/jniLibs" build -p sharezone-ffi --release
+ls -la "$APP/jniLibs/arm64-v8a/"
+
+echo "== UniFFI Kotlin bindings"
+# Library mode reads metadata from an unstripped host build (release strips it).
+HOST_TARGET="$HOME/sz/target-host"
+CARGO_TARGET_DIR="$HOST_TARGET" cargo build -q -p sharezone-ffi --lib
+rm -rf "$APP/java/uniffi"
+CARGO_TARGET_DIR="$HOST_TARGET" cargo run -q -p sharezone-ffi --bin uniffi-bindgen -- generate \
+  --library "$HOST_TARGET/debug/libsharezone_ffi.so" --language kotlin --out-dir "$APP/java" --no-format
+
+echo "== Gradle assembleDebug"
+cd "$REPO/android"
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+gradle --console=plain -q assembleDebug 2>&1 | grep -vE "^w: |warning:" || true
+APK="$REPO/android/app/build/outputs/apk/debug/app-debug.apk"
+ls -la "$APK"
+if [[ "${1:-}" == "--install" ]]; then
+  adb install -r "$APK"
+fi

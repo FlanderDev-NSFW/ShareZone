@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use sharezone_proto::{
-    CreateZoneReq, DeviceState, EventKind, KeyEnvelope, PutKeysReq, RosterOp, SignedRosterOp, ZoneDevice, ZoneId,
+    CreateZoneReq, DeviceInfo, DeviceState, EventKind, KeyEnvelope, PutKeysReq, RosterOp, SignedRosterOp, ZoneDevice, ZoneId,
     ZoneInfo, ZoneMember, ZoneRole, ZoneSettings, ZoneSettingsPatch, limits, roster_signing_bytes,
 };
 use uuid::Uuid;
@@ -429,6 +429,27 @@ pub async fn devices(State(st): State<AppState>, auth: Auth, Path(id): Path<Stri
                     Ok(ZoneDevice { device, has_current_key })
                 })
                 .collect::<AppResult<Vec<_>>>()
+        })
+        .await?;
+    Ok(Json(list))
+}
+
+/// Every device (any state) of every user who signed one of this zone's roster ops, with its
+/// certificate. `devices` lists only active devices, but clients need the full certificate chains
+/// to verify ops signed by devices that were revoked since, or by owners who left.
+pub async fn signers(State(st): State<AppState>, auth: Auth, Path(id): Path<String>) -> AppResult<Json<Vec<DeviceInfo>>> {
+    let zone = parse_uuid(&id)?;
+    let list = st
+        .db
+        .call(move |c| {
+            require_role(c, &zone, &auth.user_id, ZoneRole::Viewer)?;
+            let mut q = c.prepare(&format!(
+                "SELECT {DEVICE_COLS} FROM devices WHERE user_id IN (
+                     SELECT d.user_id FROM roster_ops r JOIN devices d ON d.id = json_extract(r.json, '$.signer_device')
+                     WHERE r.zone_id = ?1)
+                 ORDER BY created_at"
+            ))?;
+            Ok(q.query_map([zone.to_string()], map_device)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
     Ok(Json(list))

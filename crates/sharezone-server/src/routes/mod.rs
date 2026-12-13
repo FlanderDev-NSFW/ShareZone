@@ -42,6 +42,7 @@ pub fn router() -> Router<AppState> {
         .route("/zones/{id}/settings", patch(zones::patch_settings))
         .route("/zones/{id}/roster", get(zones::roster).post(zones::append_roster))
         .route("/zones/{id}/devices", get(zones::devices))
+        .route("/zones/{id}/signers", get(zones::signers))
         .route("/zones/{id}/keys", put(zones::put_keys))
         .route("/zones/{id}/keys/mine", get(zones::my_keys))
         .route("/zones/{id}/entries", get(entries::list).post(entries::post))

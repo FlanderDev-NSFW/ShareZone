@@ -1,0 +1,626 @@
+//! The device's local state in one SQLite file: identity and session, verified trust (pinned
+//! anchors, roster heads, zone keys), the index of files detected on this device and their
+//! publication state per zone, and the decrypted cache of other devices' entries.
+
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use sharezone_crypto::{ZoneKey, cert::UserTrust};
+use sharezone_proto::{EntryId, UserId, ZoneId};
+use uuid::Uuid;
+
+use crate::meta::{EntryKind, EntryMeta};
+
+pub type StoreResult<T> = Result<T, rusqlite::Error>;
+
+const MIGRATIONS: &[&str] = &[r#"
+    CREATE TABLE kv(k TEXT PRIMARY KEY, v BLOB NOT NULL);
+    CREATE TABLE trust(user_id TEXT PRIMARY KEY, anchor TEXT, trusted TEXT NOT NULL);
+    CREATE TABLE zone_keys(zone_id TEXT NOT NULL, epoch INTEGER NOT NULL, key BLOB NOT NULL, PRIMARY KEY(zone_id, epoch));
+    -- Verified roster prefix: a later log must extend it (detects a server rewriting history).
+    CREATE TABLE roster_hashes(zone_id TEXT NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(zone_id, seq));
+    CREATE TABLE zone_prefs(
+        zone_id TEXT PRIMARY KEY,
+        publish INTEGER NOT NULL DEFAULT 1,
+        publish_since INTEGER NOT NULL,
+        auto_pull INTEGER NOT NULL DEFAULT 0,
+        entry_cursor INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE scan_cursors(volume TEXT PRIMARY KEY, version TEXT NOT NULL, generation INTEGER NOT NULL);
+    CREATE TABLE local_files(
+        id INTEGER PRIMARY KEY,
+        volume TEXT NOT NULL,
+        media_id INTEGER NOT NULL,
+        uri TEXT NOT NULL,
+        name TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mime TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        taken_at INTEGER,
+        added_at INTEGER NOT NULL,
+        hash BLOB,
+        duplicate_of INTEGER,
+        thumb BLOB,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(volume, media_id)
+    );
+    CREATE INDEX local_files_hash ON local_files(hash);
+    -- state: pending → published → delete_pending → deleted
+    CREATE TABLE publications(
+        local_id INTEGER NOT NULL REFERENCES local_files(id),
+        zone_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL,
+        PRIMARY KEY(local_id, zone_id)
+    );
+    CREATE TABLE remote_entries(
+        zone_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        source_device TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        meta TEXT,
+        thumb BLOB,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        deleted INTEGER NOT NULL,
+        -- why an entry couldn't be shown (no key, untrusted source, bad ciphertext); NULL = fine
+        problem TEXT,
+        PRIMARY KEY(zone_id, entry_id)
+    );
+"#];
+
+/// Volume name for files handed to ShareZone through the share sheet. They are published only to
+/// the zone the user picked ([`Store::queue_publication`]), never automatically.
+pub const SHARED_VOLUME: &str = "shared";
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock after 1970").as_millis() as i64
+}
+
+/// A file the platform layer found (e.g. a MediaStore row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedFile {
+    pub volume: String,
+    pub media_id: i64,
+    /// Where the platform can open it again (content URI or path).
+    pub uri: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub kind: EntryKind,
+    pub taken_at: Option<i64>,
+    /// When it appeared on the device (Unix ms); only recent files are published.
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectOutcome {
+    /// New file: hash it next (see [`Store::files_needing_hash`]).
+    New(i64),
+    /// Already indexed. Edits and renames are ignored by design.
+    Known(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFile {
+    pub id: i64,
+    pub file: DetectedFile,
+    pub hash: Option<[u8; 32]>,
+    pub duplicate_of: Option<i64>,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedEntry {
+    pub zone_id: ZoneId,
+    pub entry_id: EntryId,
+    pub source_device: String,
+    pub meta: Option<EntryMeta>,
+    pub thumb: Option<Vec<u8>>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPublication {
+    pub entry_id: EntryId,
+    pub local_id: i64,
+    pub thumb: Option<Vec<u8>>,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+fn uuid(s: String) -> rusqlite::Result<Uuid> {
+    Uuid::parse_str(&s).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
+}
+
+impl Store {
+    pub fn open(path: &Path) -> StoreResult<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> StoreResult<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut c: Connection) -> StoreResult<Self> {
+        c.pragma_update(None, "journal_mode", "WAL")?;
+        c.pragma_update(None, "foreign_keys", "ON")?;
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        for (i, m) in MIGRATIONS.iter().enumerate().skip(v as usize) {
+            let tx = c.transaction()?;
+            tx.execute_batch(m)?;
+            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+            tx.commit()?;
+        }
+        Ok(Self { conn: Mutex::new(c) })
+    }
+
+    fn c(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // ------------------------------------------------------------ kv
+
+    pub fn get(&self, k: &str) -> StoreResult<Option<Vec<u8>>> {
+        self.c().query_row("SELECT v FROM kv WHERE k = ?1", [k], |r| r.get(0)).optional()
+    }
+
+    pub fn get_str(&self, k: &str) -> StoreResult<Option<String>> {
+        Ok(self.get(k)?.and_then(|v| String::from_utf8(v).ok()))
+    }
+
+    pub fn set(&self, k: &str, v: &[u8]) -> StoreResult<()> {
+        self.c().execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?1, ?2)", params![k, v]).map(|_| ())
+    }
+
+    pub fn remove(&self, k: &str) -> StoreResult<()> {
+        self.c().execute("DELETE FROM kv WHERE k = ?1", [k]).map(|_| ())
+    }
+
+    // ------------------------------------------------------------ trust
+
+    pub fn user_trust(&self, user: &UserId) -> StoreResult<UserTrust> {
+        let row: Option<(Option<String>, String)> = self
+            .c()
+            .query_row("SELECT anchor, trusted FROM trust WHERE user_id = ?1", [user.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(match row {
+            Some((anchor, trusted)) => UserTrust { anchor, trusted: serde_json::from_str(&trusted).unwrap_or_default() },
+            None => UserTrust::default(),
+        })
+    }
+
+    pub fn set_user_trust(&self, user: &UserId, t: &UserTrust) -> StoreResult<()> {
+        self.c()
+            .execute(
+                "INSERT OR REPLACE INTO trust(user_id, anchor, trusted) VALUES (?1, ?2, ?3)",
+                params![user.to_string(), t.anchor, serde_json::to_string(&t.trusted).expect("set serializes")],
+            )
+            .map(|_| ())
+    }
+
+    /// The user a device belongs to, if this client has verified its certificate.
+    pub fn trusted_device_user(&self, device: &str) -> StoreResult<Option<UserId>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT user_id, trusted FROM trust")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (user, trusted) = row?;
+            let set: BTreeSet<String> = serde_json::from_str(&trusted).unwrap_or_default();
+            if set.contains(device) {
+                return uuid(user).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    // ------------------------------------------------------------ zones
+
+    pub fn zone_key(&self, zone: &ZoneId, epoch: u32) -> StoreResult<Option<ZoneKey>> {
+        let k: Option<Vec<u8>> = self
+            .c()
+            .query_row("SELECT key FROM zone_keys WHERE zone_id = ?1 AND epoch = ?2", params![zone.to_string(), epoch], |r| r.get(0))
+            .optional()?;
+        Ok(k.and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()).map(|k| ZoneKey::from_bytes(epoch, k)))
+    }
+
+    pub fn put_zone_key(&self, zone: &ZoneId, key: &ZoneKey) -> StoreResult<()> {
+        self.c()
+            .execute(
+                "INSERT OR IGNORE INTO zone_keys(zone_id, epoch, key) VALUES (?1, ?2, ?3)",
+                params![zone.to_string(), key.epoch, key.bytes().as_slice()],
+            )
+            .map(|_| ())
+    }
+
+    pub fn roster_hashes(&self, zone: &ZoneId) -> StoreResult<Vec<String>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT hash FROM roster_hashes WHERE zone_id = ?1 ORDER BY seq")?;
+        q.query_map([zone.to_string()], |r| r.get(0))?.collect()
+    }
+
+    pub fn set_roster_hashes(&self, zone: &ZoneId, hashes: &[String]) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM roster_hashes WHERE zone_id = ?1", [zone.to_string()])?;
+        for (i, h) in hashes.iter().enumerate() {
+            tx.execute("INSERT INTO roster_hashes(zone_id, seq, hash) VALUES (?1, ?2, ?3)", params![zone.to_string(), i as i64, h])?;
+        }
+        tx.commit()
+    }
+
+    /// Make sure a zone has a prefs row; a zone joined now publishes files added from now on.
+    pub fn ensure_zone(&self, zone: &ZoneId) -> StoreResult<()> {
+        self.c()
+            .execute("INSERT OR IGNORE INTO zone_prefs(zone_id, publish_since) VALUES (?1, ?2)", params![zone.to_string(), now_ms()])
+            .map(|_| ())
+    }
+
+    pub fn set_zone_publish(&self, zone: &ZoneId, publish: bool) -> StoreResult<()> {
+        self.ensure_zone(zone)?;
+        // Re-enabling starts from now, so files from the paused period aren't flooded in.
+        self.c()
+            .execute(
+                "UPDATE zone_prefs SET publish = ?2, publish_since = CASE WHEN ?2 = 1 AND publish = 0 THEN ?3 ELSE publish_since END WHERE zone_id = ?1",
+                params![zone.to_string(), publish, now_ms()],
+            )
+            .map(|_| ())
+    }
+
+    /// Whether this device publishes its detected files to `zone` (default on).
+    pub fn zone_publish(&self, zone: &ZoneId) -> StoreResult<bool> {
+        Ok(self
+            .c()
+            .query_row("SELECT publish FROM zone_prefs WHERE zone_id = ?1", [zone.to_string()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(true))
+    }
+
+    pub fn set_zone_publish_since(&self, zone: &ZoneId, since: i64) -> StoreResult<()> {
+        self.ensure_zone(zone)?;
+        self.c().execute("UPDATE zone_prefs SET publish_since = ?2 WHERE zone_id = ?1", params![zone.to_string(), since]).map(|_| ())
+    }
+
+    pub fn forget_zone(&self, zone: &ZoneId) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let z = zone.to_string();
+        for t in ["zone_keys", "roster_hashes", "zone_prefs", "publications", "remote_entries"] {
+            tx.execute(&format!("DELETE FROM {t} WHERE zone_id = ?1"), [&z])?;
+        }
+        tx.commit()
+    }
+
+    pub fn entry_cursor(&self, zone: &ZoneId) -> StoreResult<i64> {
+        Ok(self
+            .c()
+            .query_row("SELECT entry_cursor FROM zone_prefs WHERE zone_id = ?1", [zone.to_string()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn set_entry_cursor(&self, zone: &ZoneId, cursor: i64) -> StoreResult<()> {
+        self.c().execute("UPDATE zone_prefs SET entry_cursor = ?2 WHERE zone_id = ?1", params![zone.to_string(), cursor]).map(|_| ())
+    }
+
+    // ------------------------------------------------------------ local index
+
+    pub fn scan_cursor(&self, volume: &str) -> StoreResult<Option<(String, i64)>> {
+        self.c()
+            .query_row("SELECT version, generation FROM scan_cursors WHERE volume = ?1", [volume], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    }
+
+    pub fn set_scan_cursor(&self, volume: &str, version: &str, generation: i64) -> StoreResult<()> {
+        self.c()
+            .execute("INSERT OR REPLACE INTO scan_cursors(volume, version, generation) VALUES (?1, ?2, ?3)", params![volume, version, generation])
+            .map(|_| ())
+    }
+
+    pub fn record_detected(&self, f: &DetectedFile) -> StoreResult<DetectOutcome> {
+        let c = self.c();
+        let existing: Option<i64> = c
+            .query_row("SELECT id FROM local_files WHERE volume = ?1 AND media_id = ?2", params![f.volume, f.media_id], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(DetectOutcome::Known(id));
+        }
+        c.execute(
+            "INSERT INTO local_files(volume, media_id, uri, name, size, mime, kind, taken_at, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![f.volume, f.media_id, f.uri, f.name, f.size as i64, f.mime, f.kind.as_str(), f.taken_at, f.added_at],
+        )?;
+        Ok(DetectOutcome::New(c.last_insert_rowid()))
+    }
+
+    /// Indexed, live files that still need hashing: `(local id, uri)`.
+    pub fn files_needing_hash(&self, limit: u32) -> StoreResult<Vec<(i64, String)>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT id, uri FROM local_files WHERE hash IS NULL AND deleted = 0 ORDER BY id LIMIT ?1")?;
+        q.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Record a file's BLAKE3 hash. A copy of a live file already indexed becomes a duplicate and
+    /// is never published. Unique files are queued for every zone that publishes them.
+    /// Returns `false` for a duplicate.
+    pub fn set_hash(&self, id: i64, hash: &[u8; 32]) -> StoreResult<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let dup: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM local_files WHERE hash = ?1 AND id != ?2 AND deleted = 0 AND duplicate_of IS NULL ORDER BY id LIMIT 1",
+                params![hash.as_slice(), id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute("UPDATE local_files SET hash = ?2, duplicate_of = ?3 WHERE id = ?1", params![id, hash.as_slice(), dup])?;
+        let (added_at, volume): (i64, String) =
+            tx.query_row("SELECT added_at, volume FROM local_files WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if dup.is_none() && volume != SHARED_VOLUME {
+            let zones: Vec<String> = {
+                let mut q = tx.prepare("SELECT zone_id FROM zone_prefs WHERE publish = 1 AND publish_since <= ?1")?;
+                q.query_map([added_at], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for z in zones {
+                tx.execute(
+                    "INSERT OR IGNORE INTO publications(local_id, zone_id, entry_id, state) VALUES (?1, ?2, ?3, 'pending')",
+                    params![id, z, Uuid::now_v7().to_string()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(dup.is_none())
+    }
+
+    /// Publish a file to one zone explicitly (share-sheet target). Duplicates of already indexed
+    /// files are allowed here: the user asked for this one.
+    pub fn queue_publication(&self, id: i64, zone: &ZoneId) -> StoreResult<()> {
+        self.ensure_zone(zone)?;
+        self.c()
+            .execute(
+                "INSERT OR IGNORE INTO publications(local_id, zone_id, entry_id, state) VALUES (?1, ?2, ?3, 'pending')",
+                params![id, zone.to_string(), Uuid::now_v7().to_string()],
+            )
+            .map(|_| ())
+    }
+
+    /// Whether this device already publishes a live file with these bytes to `zone`, so an
+    /// explicit share of the same photo doesn't add it twice.
+    pub fn publishes_hash(&self, zone: &ZoneId, hash: &[u8; 32]) -> StoreResult<bool> {
+        self.c().query_row(
+            "SELECT EXISTS(SELECT 1 FROM publications p JOIN local_files f ON f.id = p.local_id
+             WHERE p.zone_id = ?1 AND f.hash = ?2 AND f.deleted = 0 AND p.state IN ('pending', 'published'))",
+            params![zone.to_string(), hash.as_slice()],
+            |r| r.get(0),
+        )
+    }
+
+    /// Encrypted later per zone; WebP, ~8–20 KB recommended (the server caps the ciphertext at 64 KB).
+    pub fn set_thumbnail(&self, id: i64, thumb: &[u8]) -> StoreResult<()> {
+        self.c().execute("UPDATE local_files SET thumb = ?2 WHERE id = ?1", params![id, thumb]).map(|_| ())
+    }
+
+    pub fn local_file(&self, id: i64) -> StoreResult<Option<LocalFile>> {
+        self.c()
+            .query_row(
+                "SELECT id, volume, media_id, uri, name, size, mime, kind, taken_at, added_at, hash, duplicate_of, deleted
+                 FROM local_files WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(LocalFile {
+                        id: r.get(0)?,
+                        file: DetectedFile {
+                            volume: r.get(1)?,
+                            media_id: r.get(2)?,
+                            uri: r.get(3)?,
+                            name: r.get(4)?,
+                            size: r.get::<_, i64>(5)? as u64,
+                            mime: r.get(6)?,
+                            kind: EntryKind::parse(&r.get::<_, String>(7)?),
+                            taken_at: r.get(8)?,
+                            added_at: r.get(9)?,
+                        },
+                        hash: r.get::<_, Option<Vec<u8>>>(10)?.and_then(|h| h.try_into().ok()),
+                        duplicate_of: r.get(11)?,
+                        deleted: r.get(12)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// The file is gone from the device: published entries are queued for a propagated delete.
+    pub fn mark_deleted(&self, volume: &str, media_id: i64) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let id: Option<i64> = tx
+            .query_row("SELECT id FROM local_files WHERE volume = ?1 AND media_id = ?2 AND deleted = 0", params![volume, media_id], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = id {
+            tx.execute("UPDATE local_files SET deleted = 1, thumb = NULL WHERE id = ?1", [id])?;
+            tx.execute("UPDATE publications SET state = 'delete_pending' WHERE local_id = ?1 AND state = 'published'", [id])?;
+            tx.execute("DELETE FROM publications WHERE local_id = ?1 AND state = 'pending'", [id])?;
+        }
+        tx.commit()
+    }
+
+    /// Safety net: every live indexed file of `volume` not in `present` was deleted.
+    /// Returns how many were marked.
+    pub fn reconcile_volume(&self, volume: &str, present: &BTreeSet<i64>) -> StoreResult<usize> {
+        let ids: Vec<i64> = {
+            let c = self.c();
+            let mut q = c.prepare("SELECT media_id FROM local_files WHERE volume = ?1 AND deleted = 0")?;
+            q.query_map([volume], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let missing: Vec<i64> = ids.into_iter().filter(|m| !present.contains(m)).collect();
+        for m in &missing {
+            self.mark_deleted(volume, *m)?;
+        }
+        Ok(missing.len())
+    }
+
+    /// Up to `limit` pending publications for a zone whose file is hashed and live.
+    pub fn pending_publications(&self, zone: &ZoneId, limit: u32) -> StoreResult<Vec<PendingPublication>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT p.entry_id, f.id, f.thumb FROM publications p JOIN local_files f ON f.id = p.local_id
+             WHERE p.zone_id = ?1 AND p.state = 'pending' AND f.deleted = 0 AND f.hash IS NOT NULL
+             ORDER BY f.id LIMIT ?2",
+        )?;
+        q.query_map(params![zone.to_string(), limit], |r| Ok(PendingPublication { entry_id: uuid(r.get(0)?)?, local_id: r.get(1)?, thumb: r.get(2)? }))?.collect()
+    }
+
+    pub fn pending_deletes(&self, zone: &ZoneId) -> StoreResult<Vec<EntryId>> {
+        let c = self.c();
+        let mut q = c.prepare("SELECT entry_id FROM publications WHERE zone_id = ?1 AND state = 'delete_pending'")?;
+        q.query_map([zone.to_string()], |r| uuid(r.get(0)?))?.collect()
+    }
+
+    pub fn set_publication_state(&self, entry: &EntryId, state: &str) -> StoreResult<()> {
+        self.c().execute("UPDATE publications SET state = ?2 WHERE entry_id = ?1", params![entry.to_string(), state]).map(|_| ())
+    }
+
+    /// Which local file an entry of ours came from (to serve a request in M4).
+    pub fn local_file_for_entry(&self, entry: &EntryId) -> StoreResult<Option<i64>> {
+        self.c().query_row("SELECT local_id FROM publications WHERE entry_id = ?1", [entry.to_string()], |r| r.get(0)).optional()
+    }
+
+    // ------------------------------------------------------------ remote entries
+
+    pub fn upsert_remote(&self, e: &CachedEntry, seq: i64, deleted: bool) -> StoreResult<()> {
+        let meta = e.meta.as_ref().map(|m| serde_json::to_string(m).expect("meta serializes"));
+        self.c()
+            .execute(
+                "INSERT OR REPLACE INTO remote_entries(zone_id, entry_id, source_device, seq, meta, thumb, created_at, expires_at, deleted, problem)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    e.zone_id.to_string(), e.entry_id.to_string(), e.source_device, seq, meta,
+                    e.thumb, e.created_at, e.expires_at, deleted, e.problem
+                ],
+            )
+            .map(|_| ())
+    }
+
+    /// Live, unexpired entries of a zone, newest first (including ones with a `problem`).
+    pub fn zone_entries(&self, zone: &ZoneId) -> StoreResult<Vec<CachedEntry>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT zone_id, entry_id, source_device, meta, thumb, created_at, expires_at, problem FROM remote_entries
+             WHERE zone_id = ?1 AND deleted = 0 AND expires_at > ?2 ORDER BY created_at DESC",
+        )?;
+        q.query_map(params![zone.to_string(), now_ms()], |r| {
+            Ok(CachedEntry {
+                zone_id: uuid(r.get(0)?)?,
+                entry_id: uuid(r.get(1)?)?,
+                source_device: r.get(2)?,
+                meta: r.get::<_, Option<String>>(3)?.and_then(|m| serde_json::from_str(&m).ok()),
+                thumb: r.get(4)?,
+                created_at: r.get(5)?,
+                expires_at: r.get(6)?,
+                problem: r.get(7)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Drop expired cache rows and forgotten deleted files' publications.
+    pub fn prune(&self) -> StoreResult<()> {
+        let c = self.c();
+        c.execute("DELETE FROM remote_entries WHERE expires_at <= ?1 OR deleted = 1", [now_ms()])?;
+        c.execute("DELETE FROM publications WHERE state = 'deleted'", [])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(media_id: i64, added_at: i64) -> DetectedFile {
+        DetectedFile {
+            volume: "external_primary".into(),
+            media_id,
+            uri: format!("content://media/external/images/media/{media_id}"),
+            name: format!("IMG_{media_id}.jpg"),
+            size: 1000,
+            mime: "image/jpeg".into(),
+            kind: EntryKind::Photo,
+            taken_at: None,
+            added_at,
+        }
+    }
+
+    #[test]
+    fn index_dedupe_publish_and_delete() {
+        let s = Store::in_memory().unwrap();
+        let zone = Uuid::now_v7();
+        s.set_zone_publish_since(&zone, 1000).unwrap();
+
+        let DetectOutcome::New(a) = s.record_detected(&file(1, 2000)).unwrap() else { panic!() };
+        assert_eq!(s.record_detected(&file(1, 2000)).unwrap(), DetectOutcome::Known(a), "re-detect is a no-op");
+        let DetectOutcome::New(b) = s.record_detected(&file(2, 2000)).unwrap() else { panic!() };
+        let DetectOutcome::New(old) = s.record_detected(&file(3, 500)).unwrap() else { panic!() };
+        assert_eq!(s.files_needing_hash(10).unwrap().len(), 3);
+
+        assert!(s.set_hash(a, &[1; 32]).unwrap());
+        assert!(!s.set_hash(b, &[1; 32]).unwrap(), "copy of a is a duplicate");
+        assert!(s.set_hash(old, &[2; 32]).unwrap());
+        let pend = s.pending_publications(&zone, 10).unwrap();
+        assert_eq!(pend.len(), 1, "duplicate and pre-join file are not published");
+        assert_eq!(pend[0].local_id, a);
+        assert_eq!(s.local_file_for_entry(&pend[0].entry_id).unwrap(), Some(a));
+
+        s.set_publication_state(&pend[0].entry_id, "published").unwrap();
+        assert!(s.publishes_hash(&zone, &[1; 32]).unwrap(), "sharing a's bytes again is skipped");
+        assert!(!s.publishes_hash(&zone, &[2; 32]).unwrap(), "the pre-join file was never published");
+        assert!(!s.publishes_hash(&Uuid::now_v7(), &[1; 32]).unwrap(), "other zones are separate");
+        assert_eq!(s.reconcile_volume("external_primary", &BTreeSet::from([2, 3])).unwrap(), 1);
+        assert_eq!(s.pending_deletes(&zone).unwrap(), vec![pend[0].entry_id]);
+        assert!(s.local_file(a).unwrap().unwrap().deleted);
+        assert!(!s.publishes_hash(&zone, &[1; 32]).unwrap(), "after a delete it can be shared again");
+    }
+
+    #[test]
+    fn unpublished_deletes_just_vanish() {
+        let s = Store::in_memory().unwrap();
+        let zone = Uuid::now_v7();
+        s.set_zone_publish_since(&zone, 0).unwrap();
+        let DetectOutcome::New(a) = s.record_detected(&file(1, 10)).unwrap() else { panic!() };
+        s.set_hash(a, &[1; 32]).unwrap();
+        s.mark_deleted("external_primary", 1).unwrap();
+        assert!(s.pending_publications(&zone, 10).unwrap().is_empty());
+        assert!(s.pending_deletes(&zone).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_files_go_only_where_asked() {
+        let s = Store::in_memory().unwrap();
+        let (z1, z2) = (Uuid::now_v7(), Uuid::now_v7());
+        s.set_zone_publish_since(&z1, 0).unwrap();
+        s.set_zone_publish_since(&z2, 0).unwrap();
+        let mut f = file(1, 10);
+        f.volume = SHARED_VOLUME.into();
+        let DetectOutcome::New(a) = s.record_detected(&f).unwrap() else { panic!() };
+        s.set_hash(a, &[9; 32]).unwrap();
+        assert!(s.pending_publications(&z1, 10).unwrap().is_empty(), "not auto-published");
+        s.queue_publication(a, &z2).unwrap();
+        assert!(s.pending_publications(&z1, 10).unwrap().is_empty());
+        assert_eq!(s.pending_publications(&z2, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrations_are_idempotent_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state.db");
+        Store::open(&p).unwrap().set("k", b"v").unwrap();
+        assert_eq!(Store::open(&p).unwrap().get("k").unwrap().as_deref(), Some(&b"v"[..]));
+    }
+}

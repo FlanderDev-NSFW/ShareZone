@@ -1,6 +1,6 @@
 # ShareZone — Design
 
-Status: **draft for review** · 2026-12-12 · M0 spikes passed ([SPIKES.md](SPIKES.md)) · M1 server core deployed (§6.1, §9)
+Status: **draft for review** · 2026-12-12 · M0 spikes passed ([SPIKES.md](SPIKES.md)) · M1 server core deployed (§6.1, §9) · M2 core crates done (§5, §10) · M3 Android detection and listing done (§7, §10)
 Background research: [reports/Android reactive file detection.md](../reports/Android%20reactive%20file%20detection.md)
 
 ShareZone moves files between your devices without you having to organise anything. Each device quietly notices the files you've just created. Every device in the same **zone** sees a list of them, and any of those devices can request a file. The file then goes straight from one device to the other, through a relay on the Pi only when a direct connection fails, and it is always end-to-end encrypted.
@@ -81,11 +81,12 @@ ShareZone/
 ├ Cargo.toml                 # workspace
 ├ crates/
 │ ├ sharezone-proto/         # API types, serde, versioning (shared by all)
-│ ├ sharezone-crypto/        # keys, sealing, metadata AEAD, roster signing
-│ ├ sharezone-core/          # client logic: API client, roster/keys, index, transfer engine (iroh)
+│ ├ sharezone-crypto/        # device keys, certificates, roster log, signed key envelopes, blob AEAD
+│ ├ sharezone-core/          # client logic: API client, local store and index, verified sync (M2); transfer engine (M4)
 │ ├ sharezone-ffi/           # UniFFI bindings over sharezone-core
 │ └ sharezone-server/        # axum server + iroh relay + ntfy publisher
-├ android/                   # Gradle project (Kotlin, Compose), consumes sharezone-ffi via Gobley/cargo-ndk
+├ android/                   # Gradle project (Kotlin, Compose), consumes sharezone-ffi via cargo-ndk + uniffi-bindgen
+├ tools/                     # build-android.sh (native libs, bindings, APK), server build helpers
 ├ desktop/                   # GPUI app (later)
 ├ deploy/                    # docker compose for the Pi (server + ntfy)
 ├ docs/                      # this doc, protocol spec, threat model
@@ -136,7 +137,11 @@ iroh 1.x gives us, in a single library, LAN direct connections, QUIC hole-punchi
 
 ### 5.3 Zone keys
 - Each zone has a symmetric **zone key** (32 bytes) with an **epoch** number.
-- The key is delivered as a **sealed box** to each device in the roster: X25519 plus XChaCha20-Poly1305, stored on the server as `(zone, epoch, device) → envelope`.
+- The key is delivered to each device in the roster as a **signed sealed box**, stored on the server as `(zone, epoch, device) → envelope`. A plain sealed box hides its sender, so a malicious server could seal a key *of its own* to a device and read everything encrypted with it; the signature closes that.
+  - Format v1, 201 bytes: `0x01 ‖ sender_pub[32] ‖ eph_pub[32] ‖ nonce[24] ‖ ct[48] ‖ sig[64]`.
+  - Sealing: X25519 between an ephemeral key and the recipient's device key (Ed25519 converted to X25519), HKDF-SHA256 (`info = "sharezone/v1/zone-key-seal\0" ‖ eph_pub ‖ recipient_x`), XChaCha20-Poly1305 with AAD `"sharezone/v1/zone-key\0" ‖ zone_id ‖ epoch (u32 BE) ‖ recipient_pub ‖ sender_pub`.
+  - Signature: the sender's Ed25519 over `"sharezone/v1/zone-key-envelope\0" ‖ zone_id ‖ epoch ‖ recipient_pub ‖ envelope[..137]`.
+  - A device accepts an envelope only if the sender is a certified device of a Member or Owner that the verified roster admits (the same rule the server applies to `PUT /keys`). Once accepted, a key is stored locally and never re-checked.
 - A new device receives the current key from any online zone device with the right to share it (an owner, or the user's own linked device), sealed to the new device.
 - **Rotation:** whenever a member or device is removed, an owner device creates epoch n+1 and seals it to the remaining devices. Old epochs stay readable for existing entries; removed devices never get new ones.
 - MLS is deliberately not used; pairwise sealing is simpler and fine for small zones.
@@ -145,12 +150,18 @@ iroh 1.x gives us, in a single library, LAN direct connections, QUIC hole-punchi
 
 | Data | Protection | Server sees |
 |---|---|---|
-| Entry metadata (name, size, MIME, BLAKE3 hash, date taken, kind) | XChaCha20-Poly1305 with the zone key; AAD = `zone_id ‖ epoch ‖ entry_id ‖ source_device` | entry ID, zone, source device, ciphertext size, timestamps |
-| Thumbnail (WebP, ~8–20 KB) | same scheme, separate nonce | blob size |
+| Entry metadata (name, size, MIME, BLAKE3 hash, date taken, kind) | XChaCha20-Poly1305 with the zone key, `nonce[24] ‖ ct`; AAD = `"sharezone/v1/entry-meta\0" ‖ zone_id ‖ epoch ‖ entry_id ‖ source_device` | entry ID, zone, source device, ciphertext size, timestamps |
+| Thumbnail (WebP, ~8–20 KB) | same scheme, own nonce, AAD label `"sharezone/v1/entry-thumb\0"` (so a thumbnail can't pass as metadata) | blob size |
 | File bytes in transit | iroh QUIC (TLS 1.3 to the peer's NodeId); the relay only forwards ciphertext | nothing |
 | Push payload | Web Push encryption to the device's UnifiedPush keys; contains only `request_id` | nothing (ntfy sees opaque bytes) |
 
 The BLAKE3 hash in the metadata lets the receiver check that it got exactly the advertised file.
+
+### 5.5 What clients verify (M2, `sharezone-core`)
+- **Certificates:** each user's chain is verified back to their self-signed first device, which is pinned on first sight (TOFU). A different anchor later is an error. Every verified device is remembered, so a signer that is revoked afterwards still vouches for certificates it issued.
+- **Roster:** the whole log is replayed with the server's own rules (chain position, `prev_hash`, signature, signer is a certified owner device, last-owner invariants). Op hashes are stored, and a later log must extend the stored prefix, so a server that rewrites history is caught. To verify ops signed by devices that were revoked since, clients fetch `GET /zones/{id}/signers` (all devices, any state, of every user who signed an op).
+- **Entries:** shown only if the source device is certified and admitted by the verified roster and the blob decrypts under the zone key; anything else is cached with a `problem` and not shown as content. When a new key arrives, entries are re-fetched so earlier undecryptable ones resolve.
+- Server member lists that disagree with the roster are surfaced as warnings (§8).
 
 ---
 
@@ -167,7 +178,7 @@ Implemented in M1. The wire types live in `crates/sharezone-proto`; binary field
 | Auth | `POST /auth/login {username, password, device_id, device_name, platform}` → `{challenge_id, nonce, device_state}` · `POST /auth/session {challenge_id, signature}` (signature over `"sharezone/v1/session\0" ‖ nonce ‖ pubkey`) → `{token, …}` · `DELETE /auth/session` · `GET /me` |
 | Devices | `GET /devices` · `POST /devices/{id}/approve` (signed certificate; the first device posts a self-signed one) · `POST /devices/{id}/revoke` · `PUT/DELETE /devices/me/push` · `PUT /devices/me/addr` · `GET /devices/{id}/addr` (devices sharing a zone) |
 | Admin | `GET /admin/users` · `PATCH /admin/users/{id} {role?, disabled?}` |
-| Zones | `POST /zones {id, name, genesis}` · `GET /zones` · `GET/DELETE /zones/{id}` · `PATCH /zones/{id}/settings` · `GET /zones/{id}/roster?since=seq` · `POST /zones/{id}/roster` (signed op) · `GET /zones/{id}/devices` (with `has_current_key`) · `PUT /zones/{id}/keys {epoch, envelopes}` (add for the current epoch, or rotate to current+1) · `GET /zones/{id}/keys/mine` |
+| Zones | `POST /zones {id, name, genesis}` · `GET /zones` · `GET/DELETE /zones/{id}` · `PATCH /zones/{id}/settings` · `GET /zones/{id}/roster?since=seq` · `POST /zones/{id}/roster` (signed op) · `GET /zones/{id}/devices` (active devices, with `has_current_key`) · `GET /zones/{id}/signers` (M2: every device of users who signed the roster, for certificate chains) · `PUT /zones/{id}/keys {epoch, envelopes}` (add for the current epoch, or rotate to current+1) · `GET /zones/{id}/keys/mine` |
 | Entries | `POST /zones/{id}/entries` (batch ≤ 100, `meta_ct` ≤ 4 KB, `thumb_ct` ≤ 64 KB, must use the current epoch, idempotent by entry ID) · `GET /zones/{id}/entries?since=seq&limit=&thumbs=` (includes tombstones) · `DELETE /zones/{id}/entries/{entry_id}` (source user or owner) |
 | Requests | `POST /requests {entry_id}` · `GET /requests?role=incoming\|outgoing&active=` · `GET /requests/{id}` · `POST /requests/{id}/ack` (source; returns the requester's address) · `POST /requests/{id}/decision {accept}` · `POST /requests/{id}/status {status, detail?}` |
 
@@ -208,7 +219,9 @@ Requester R                    Server                        Source S (phone, as
 ## 7. Android app
 
 ### 7.1 Modules
-`app` (Compose UI, navigation) · `core-ffi` (generated UniFFI Kotlin plus `.so` files per ABI, built with cargo-ndk; about 10.5 MB per ABI with iroh) · `detect` (workers) · `transfer` (TransferService, UIDT jobs) · `push` (UnifiedPush connector 3.x) · `discovery` (NsdManager into the core).
+Planned: `app` (Compose UI, navigation) · `core-ffi` (generated UniFFI Kotlin plus `.so` files per ABI, built with cargo-ndk; about 10.5 MB per ABI with iroh) · `detect` (workers) · `transfer` (TransferService, UIDT jobs) · `push` (UnifiedPush connector 3.x) · `discovery` (NsdManager into the core).
+
+**As built in M3:** one Gradle module, `android/app` (package `dev.sharezone`), split by file rather than module until M4 makes the split pay off: `ShareZoneApp.kt` (core lifecycle, server choice), `KeystoreSeedWrapper.kt` (AES-GCM Keystore key wraps the device seed through the core's `SeedWrapper` callback), `Media.kt` (MediaStore scan, reconcile, hashing by file descriptor, WebP thumbnails ≤ 20 KB), `Work.kt` (workers), `AppViewModel.kt` / `Ui.kt` / `MainActivity.kt` (Compose UI), `ShareActivity.kt`. The UniFFI Kotlin and `libsharezone_ffi.so` are generated by `tools/build-android.sh` and not checked in. `compileSdk` is 37.1 (AndroidX now requires it), `targetSdk` 36, `minSdk` 29, arm64 only.
 
 ### 7.2 Background layer
 
@@ -216,13 +229,14 @@ Requester R                    Server                        Source S (phone, as
 |---|---|---|---|
 | `MediaIndexWorker` | MediaStore change | Unique one-time WorkManager job with `addContentUriTrigger(descendants)` on Images and Video (and Files when All files access is on); ~3 s update delay, ~45 s max; re-enqueued in `finally` | Check access (full or partial). Compare `getVersion`, then query `generation_modified > cursor` per volume and de-duplicate by `(volume, _ID)` (`DATE_ADDED` on API 29). Not `generation_added`: pending items, such as screenshots, are published later and would be missed (found in M0). Classify by `RELATIVE_PATH` / bucket, write to the local index, enqueue sync |
 | `MetadataSyncWorker` | Index changed | WorkManager, any network, backoff | Make a thumbnail, encrypt metadata and thumbnail, batch-POST |
+| `CatchUpWorker` | Every process start (M3) | Unique one-time WorkManager job, no constraints | Run the delta once. WorkManager re-creates its jobs when it thinks the app was force-stopped (also after updates), and a content trigger that had already fired is lost with them: on a Pixel the change that started the process was never indexed until this was added. The cursor makes it one query when idle |
 | `SafetyNetWorker` | Every 3 h | Periodic WorkManager | Re-run the delta; **reconcile deletes** (indexed IDs missing from MediaStore lead to `DELETE /entries`); re-arm triggers |
 | `ContentObserver` | App visible | Live observer | Instant UI updates; `NOTIFY_DELETE` speeds up delete propagation |
 | `ShareZonePushService` | ntfy message | UnifiedPush `PushService` plus `RAISE_TO_FOREGROUND` | Decode `request_id`, start `TransferService` (try/catch) |
 | `TransferService` | push / user / persistent mode | FGS `connectedDevice\|dataSync`; Wi-Fi lock and wakelock; `onTimeout` handled | Ack, authorize, apply policy, serve through iroh |
 | `PresenceService` | user setting "persistent" | Long-lived `connectedDevice` FGS with a permanent notification and an open WebSocket | Replaces the push wake on devices whose maker kills ntfy |
 | User download | tap | UIDT (API 34+) or WorkManager FGS worker (29–33) | Receive through iroh, save to `Download/ShareZone/` via MediaStore |
-| Share-sheet target | `ACTION_SEND(_MULTIPLE)` | Activity | Pick a zone and publish an entry (keeps a URI permission or copies to app cache) |
+| Share-sheet target | `ACTION_SEND(_MULTIPLE)` | Activity | Pick a zone and publish an entry to that zone only. M3 copies the file to `files/shared/` (URI grants expire before a later request could be served) and skips it when this device already publishes the same bytes to that zone |
 | Discovery | network change / visible / transfer | `NsdManager`, `NetworkCallback`; `MulticastLock` only on old releases | Feed LAN addresses into iroh |
 
 **Detection notes**
@@ -289,8 +303,8 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 |---|---|---|
 | **M0** ✅ | **Spikes** (de-risk). Done 2026-12-12, all passed: [SPIKES.md](SPIKES.md) | (a) iroh relay on the Pi reachable through the Cloudflare tunnel; two devices on different networks connect through it. (b) A UniFFI and Gobley "hello" in an Android app calling async Rust. (c) Device test: All files access shows non-media `Download/` files in `MediaStore.Files`. (d) ntfy plus connector 3.x wakes a sleeping test app and starts a foreground service (with and without the battery exemption) |
 | **M1** ✅ | **Server core**. Done 2026-12-12: 3 integration tests plus a smoke test on the Pi through the real ntfy | Invites, accounts, sessions, devices, zones, roles, entries and requests API; WebSocket events; SQLite migrations; docker compose deployed on the Pi |
-| M2 | Core crate | Crypto (device keys, certificates, roster log, zone keys, metadata AEAD); API client; local index; tests |
-| M3 | Android detection and listing | Workers, metadata sync, thumbnails, zone listing UI, share-sheet target, delete propagation, expiry |
+| **M2** ✅ | **Core crate**. Done 2026-12-13: 16 crypto tests, 4 store tests and 2 end-to-end tests against a real server, all passing on the host and on the phone (arm64 Android) | Crypto (device keys, certificates, roster log, zone keys, metadata AEAD); API client; local index; tests |
+| **M3** ✅ | **Android detection and listing**. Done 2026-12-13: tested on a Pixel 10 Pro against a local server with a simulated second device (`examples/devsim.rs`): sign-in and approval by code, background detection (also after the process was killed), publish both ways with thumbnails, delete propagation, share target, auto-share toggle, admitting a second user | Workers, metadata sync, thumbnails, zone listing UI, share-sheet target, delete propagation, expiry |
 | M4 | Transfers | iroh endpoint in the core; TransferService; push wake; ack and offline timeout; policies (own-zone auto, ask, Wi-Fi-only, low battery); resume; downloads saved via MediaStore |
 | M5 | Polish | Onboarding and health screen, OEM guidance, presence-mode switch, auto-pull, All files access toggle, GPS stripping, zone admin screens, invite sharing |
 | M6 | Desktop (GPUI, Linux) | inotify on chosen folders, same core, listing and transfers |
@@ -310,3 +324,11 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 | Android 17 local-network permission | Request it in onboarding before targeting API 37 |
 | Duplicate entries (re-saves, copies) | De-duplicate by hash; ignore `generation_modified` |
 | Roster and server-membership disagreement | Clients trust the roster and surface the mismatch |
+| The 6-digit link code has ~20 bits, so a malicious server could grind a device key that matches it | Done in M3: the Devices screen scans the QR code (full device id); the typed code only confirms a device the user can see |
+| The zone's auto-join flag is a server setting, so a client can't tell whether a new device of a member needed an `AddDevice` | Clients admit certified devices of members unless the roster removed them; consider moving the flag into the roster |
+| An old-epoch envelope whose sender was since revoked can't be authorized by a device that never saw it | Rare: rotation on revocation re-seals the current key; entries from that epoch show "no key" |
+| Device key seed is stored in the core's SQLite file | Done in M3 on Android: wrapped with a Keystore AES-GCM key (plain seeds are migrated). Desktop still stores it plain |
+| TLS to the server uses rustls with ring, which has no post-quantum key exchange (rustls deprecates it for that reason) | Contents are E2E encrypted anyway; iroh uses ring too. Revisit with PQ TLS later |
+| No WebSocket event client in the core yet | Moved to M4 (requests need it). M3 listing syncs on app open, on "Sync", and after detection; pending approval polls every 3 s |
+| Copies made by the share target in `files/shared/` are never removed | Prune them when their entries expire or are deleted (M4, with serving) |
+| A device approved after a zone exists got its key only at the approver's next sync, so it couldn't publish (found on the phone in M3) | Fixed: approving a device hands over the keys of every zone right away (best effort; any later sync retries) |
