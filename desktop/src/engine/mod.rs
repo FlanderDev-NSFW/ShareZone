@@ -10,6 +10,7 @@ pub mod keys;
 pub mod scan;
 pub mod settings;
 pub mod thumbs;
+pub mod xfer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,8 +21,8 @@ use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sharezone_core::store::{SHARED_VOLUME, now_ms};
-use sharezone_core::{Core, DetectedFile, EntryKind};
-use sharezone_proto::{DeviceState, ZoneId};
+use sharezone_core::{Core, DetectedFile, EntryKind, PathOpener, TransferConfig, Transfers};
+use sharezone_proto::{DeviceState, EntryId, RequestId, ZoneId};
 use tokio::sync::{mpsc, watch};
 
 pub use keys::KeyStorage;
@@ -69,6 +70,8 @@ pub struct Status {
     pub generation: u64,
     /// Own devices waiting for approval (names), for the tray and notifications.
     pub pending_devices: Vec<String>,
+    /// The server's event stream is connected (requests reach this computer right away).
+    pub live: bool,
 }
 
 #[derive(Debug)]
@@ -79,6 +82,10 @@ pub enum Cmd {
     Share { zone: ZoneId, paths: Vec<PathBuf> },
     Pause(Option<Duration>),
     Resume,
+    /// Something changed on the server: sync in a moment (events come in bursts).
+    SyncSoon,
+    /// Back from suspend: catch up on the folders and sync.
+    Resumed,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -102,6 +109,8 @@ pub enum KeySource {
 
 pub struct Engine {
     pub core: Arc<Core>,
+    /// Serving and receiving files (§12.4); received files go to [`Paths::received`].
+    pub transfers: Arc<Transfers>,
     pub paths: Paths,
     pub server: String,
     keys: KeySource,
@@ -139,7 +148,14 @@ impl Engine {
         let settings = Settings::load(core.store(), &paths);
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let status = watch::Sender::new(Status { key_storage: Some(storage), ..Default::default() });
-        Ok(Arc::new(Self { core: Arc::new(core), paths, server: server.to_string(), keys, rt, status, cmd, cmd_rx: Mutex::new(Some(cmd_rx)), settings: Mutex::new(settings) }))
+        let core = Arc::new(core);
+        let received = paths.received();
+        settings::set_received_dir(received.clone());
+        let transfers = {
+            let _rt = rt.enter();
+            Transfers::new(core.clone(), TransferConfig { relay_url: Some(server.trim_end_matches('/').to_string()), download_dir: received }, Arc::new(PathOpener))
+        };
+        Ok(Arc::new(Self { core, transfers, paths, server: server.to_string(), keys, rt, status, cmd, cmd_rx: Mutex::new(Some(cmd_rx)), settings: Mutex::new(settings) }))
     }
 
     /// Server URL saved by the last [`Engine::open`].
@@ -203,6 +219,26 @@ impl Engine {
         self.status.send_modify(|s| s.background = true);
         let me = self.clone();
         self.rt.spawn(async move { Background::new(me, rx).run().await });
+        self.rt.spawn(xfer::run(self.clone()));
+    }
+
+    /// Download an entry to the received folder; resolves with the saved path.
+    pub fn download(self: &Arc<Self>, zone: ZoneId, entry: EntryId) -> tokio::task::JoinHandle<Result<PathBuf, String>> {
+        let t = self.transfers.clone();
+        self.rt.spawn(async move { t.download(&zone, &entry).await.map(|p| p.to_path_buf()).map_err(short) })
+    }
+
+    /// Answer an "ask" request (also offered by its notification).
+    pub fn decide(self: &Arc<Self>, id: RequestId, yes: bool) -> tokio::task::JoinHandle<Result<(), String>> {
+        let me = self.clone();
+        self.rt.spawn(async move { xfer::decide(&me, id, yes).await })
+    }
+
+    pub fn cancel_transfer(self: &Arc<Self>, id: RequestId) {
+        let t = self.transfers.clone();
+        self.rt.spawn(async move {
+            let _ = t.cancel(&id).await;
+        });
     }
 
     fn bump(&self) {
@@ -294,6 +330,14 @@ impl Background {
             }
             Cmd::Pause(d) => self.pause(d).await,
             Cmd::Resume => self.resume(),
+            Cmd::SyncSoon => {
+                let soon = Instant::now() + Duration::from_secs(1);
+                self.sync_due = Some(self.sync_due.map_or(soon, |t| t.min(soon)));
+            }
+            Cmd::Resumed => {
+                self.catch_up().await;
+                self.sync_due = Some(Instant::now());
+            }
         }
     }
 
@@ -566,6 +610,7 @@ impl Background {
         });
         if result.is_ok() {
             self.e.bump();
+            xfer::auto_pull(&self.e);
         }
     }
 
@@ -603,7 +648,7 @@ impl Background {
     }
 }
 
-fn short(e: impl std::fmt::Display) -> String {
+pub(crate) fn short(e: impl std::fmt::Display) -> String {
     let s = e.to_string();
     if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
 }
@@ -624,15 +669,15 @@ pub fn prepare_files(core: &Core) -> usize {
         }
         for (id, uri) in batch {
             let path = Path::new(&uri);
-            let hashed = std::fs::File::open(path).and_then(|f| sharezone_crypto::hash::blake3_reader(std::io::BufReader::new(f)));
+            let mime = store.local_file(id).ok().flatten().map(|f| f.file.mime).unwrap_or_default();
+            // Hashed as it will be published: without GPS data when that is asked for.
+            let hashed = std::fs::File::open(path).and_then(|f| core.hash_local(&mime, f));
             match hashed {
-                Ok((h, _)) => {
-                    if let Ok(Some(f)) = store.local_file(id)
-                        && let Some(t) = thumbs::make(path, &f.file.mime)
-                    {
+                Ok((h, _, stripped)) => {
+                    if let Some(t) = thumbs::make(path, &mime) {
                         let _ = store.set_thumbnail(id, &t);
                     }
-                    let _ = store.set_hash(id, &h);
+                    let _ = store.set_hash_variant(id, &h, stripped);
                     done += 1;
                 }
                 Err(_) => {
@@ -657,11 +702,11 @@ pub fn share_paths(core: &Core, zone: &ZoneId, paths: &[PathBuf]) -> usize {
         if !m.is_file() {
             continue;
         }
-        let Ok((h, size)) = std::fs::File::open(p).and_then(|f| sharezone_crypto::hash::blake3_reader(std::io::BufReader::new(f))) else { continue };
+        let mime = files::mime_of(p);
+        let Ok((h, size, stripped)) = std::fs::File::open(p).and_then(|f| core.hash_local(&mime, f)) else { continue };
         if store.publishes_hash(zone, &h).unwrap_or(false) {
             continue;
         }
-        let mime = files::mime_of(p);
         let kind = if mime.starts_with("image/") {
             EntryKind::Photo
         } else if mime.starts_with("video/") {
@@ -685,7 +730,7 @@ pub fn share_paths(core: &Core, zone: &ZoneId, paths: &[PathBuf]) -> usize {
         if let Some(t) = thumbs::make(p, &mime) {
             let _ = store.set_thumbnail(id, &t);
         }
-        if store.set_hash(id, &h).is_ok() && store.queue_publication(id, zone).is_ok() {
+        if store.set_hash_variant(id, &h, stripped).is_ok() && store.queue_publication(id, zone).is_ok() {
             n += 1;
         }
     }

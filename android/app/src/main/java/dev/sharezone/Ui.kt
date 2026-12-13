@@ -74,6 +74,7 @@ import com.journeyapps.barcodescanner.BarcodeEncoder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
+import uniffi.sharezone_ffi.MemberRecord
 import uniffi.sharezone_ffi.EntryRecord
 import uniffi.sharezone_ffi.TransferPrefsRecord
 import uniffi.sharezone_ffi.TransferRecord
@@ -96,6 +97,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
     val title = when (val s = screen) {
         is Screen.Zone -> zones.firstOrNull { it.id == s.id }?.name ?: "Zone"
         Screen.Devices -> "My devices"
+        Screen.Health -> "Check setup"
         else -> "ShareZone"
     }
     Scaffold(
@@ -104,7 +106,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
                 TopAppBar(
                     title = { Text(title) },
                     navigationIcon = {
-                        if (screen is Screen.Zone || screen == Screen.Devices) TextButton(onClick = vm::back) { Text("Back") }
+                        if (screen is Screen.Zone || screen == Screen.Devices || screen == Screen.Health) TextButton(onClick = vm::back) { Text("Back") }
                     },
                     actions = {
                         if (screen == Screen.Home) {
@@ -125,6 +127,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
                 Screen.Home -> HomeScreen(vm, onRequestAccess)
                 is Screen.Zone -> ZoneScreen(vm, s.id)
                 Screen.Devices -> DevicesScreen(vm)
+                Screen.Health -> HealthScreen(vm, onRequestAccess)
             }
         }
     }
@@ -189,6 +192,7 @@ fun PendingScreen(vm: AppViewModel) {
 fun HomeScreen(vm: AppViewModel, onRequestAccess: () -> Unit) {
     val zones by vm.zones.collectAsStateWithLifecycle()
     val access by vm.access.collectAsStateWithLifecycle()
+    val health by vm.health.collectAsStateWithLifecycle()
     var creating by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (!access.media) item {
@@ -198,6 +202,15 @@ fun HomeScreen(vm: AppViewModel, onRequestAccess: () -> Unit) {
                         style = MaterialTheme.typography.titleMedium)
                     Text("Allow access to all photos and videos so new ones are shared automatically.")
                     Button(onClick = onRequestAccess) { Text("Allow access") }
+                }
+            }
+        }
+        val problems = health?.problems ?: 0
+        if (access.media && problems > 0) item {
+            Card(Modifier.fillMaxWidth().clickable { vm.navigate(Screen.Health) }) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("$problems setting(s) keep ShareZone from working fully", style = MaterialTheme.typography.titleMedium)
+                    Text("Tap to check the setup.", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -236,6 +249,51 @@ fun ZoneCard(z: ZoneRecord, onClick: () -> Unit) {
 
 // ---------------------------------------------------------------- zone
 
+/** Members, roles, name, expiry and location stripping of a zone; owners can change them. */
+@Composable
+fun ZoneAdmin(vm: AppViewModel, zone: ZoneRecord, owner: Boolean) {
+    val me = vm.userId
+    var renaming by remember { mutableStateOf(false) }
+    var name by remember(zone.name) { mutableStateOf(zone.name) }
+    var removing by remember { mutableStateOf<MemberRecord?>(null) }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (owner && renaming) {
+            OutlinedTextField(name, { name = it }, label = { Text("Zone name") }, singleLine = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(enabled = name.isNotBlank(), onClick = { renaming = false; vm.renameZone(zone.id, name.trim()) }) { Text("Rename") }
+                TextButton(onClick = { renaming = false; name = zone.name }) { Text("Cancel") }
+            }
+        } else if (owner) TextButton(onClick = { renaming = true }) { Text("Rename zone") }
+        zone.members.forEach { m ->
+            Text("${m.username}${if (m.userId == me) " (you)" else ""} · ${m.role}", style = MaterialTheme.typography.bodyMedium)
+            if (owner && m.userId != me) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf("owner", "member", "viewer").filter { it != m.role }.forEach { r ->
+                    OutlinedButton(onClick = { vm.setRole(zone.id, m.userId, r) }) { Text("Make $r", style = MaterialTheme.typography.labelSmall) }
+                }
+                TextButton(onClick = { removing = m }) { Text("Remove", style = MaterialTheme.typography.labelSmall) }
+            }
+        }
+        HorizontalDivider()
+        Text("Entries expire after ${zone.expiryDays} days.")
+        if (owner) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(1, 7, 30).forEach { d -> OutlinedButton(onClick = { vm.setExpiry(zone.id, d) }) { Text("${d}d") } }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Remove location from everyone's photos", Modifier.weight(1f))
+            Switch(zone.stripGps, { vm.setZoneStripGps(zone.id, it) }, enabled = owner)
+        }
+    }
+    removing?.let { m ->
+        AlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("Remove ${m.username}?") },
+            text = { Text("They can't see new entries any more; the zone's key is changed. What they already downloaded stays with them.") },
+            confirmButton = { TextButton(onClick = { removing = null; vm.removeMember(zone.id, m.userId) }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
+        )
+    }
+}
+
 @Composable
 fun ZoneScreen(vm: AppViewModel, zoneId: String) {
     val ctx = LocalContext.current
@@ -243,6 +301,7 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
     val entries by vm.entries.collectAsStateWithLifecycle()
     val publish by vm.publish.collectAsStateWithLifecycle()
     val transfers by vm.transfers.collectAsStateWithLifecycle()
+    val autoPull by vm.autoPull.collectAsStateWithLifecycle()
     val zone = zones.firstOrNull { it.id == zoneId }
     val owner = zone?.myRole == "owner"
     var showSettings by remember { mutableStateOf(false) }
@@ -255,6 +314,13 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Share new files from this device", Modifier.weight(1f))
                     Switch(publish, { vm.setPublish(zoneId, it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Download new files automatically")
+                        Text("While ShareZone is open or stay-connected mode is on; follows the Wi-Fi and battery rules.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(autoPull, { vm.setAutoPull(zoneId, it) })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (zone?.myRole != "viewer") OutlinedButton(onClick = {
@@ -295,16 +361,7 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
         AlertDialog(
             onDismissRequest = { showSettings = false },
             title = { Text(zone.name) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    zone.members.forEach { Text("${it.username} · ${it.role}") }
-                    HorizontalDivider()
-                    Text("Entries expire after ${zone.expiryDays} days.")
-                    if (owner) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(1, 7, 30).forEach { d -> OutlinedButton(onClick = { vm.setExpiry(zoneId, d) }) { Text("${d}d") } }
-                    }
-                }
-            },
+            text = { ZoneAdmin(vm, zone, owner) },
             confirmButton = { TextButton(onClick = { showSettings = false }) { Text("Close") } },
         )
     }
@@ -370,6 +427,7 @@ fun DevicesScreen(vm: AppViewModel) {
     val prefs by vm.prefs.collectAsStateWithLifecycle()
     val push by vm.pushStatus.collectAsStateWithLifecycle()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { OutlinedButton(onClick = { vm.navigate(Screen.Health) }, modifier = Modifier.fillMaxWidth()) { Text("Check setup") } }
         prefs?.let { p -> item { SendingCard(p, push, vm) } }
         item {
             Button(onClick = {
@@ -428,6 +486,13 @@ fun SendingCard(p: TransferPrefsRecord, push: String, vm: AppViewModel) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Not when the battery is low", Modifier.weight(1f))
                 Switch(p.pauseOnLowBattery, { vm.setPrefs(p.copy(pauseOnLowBattery = it)) })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Remove location from photos")
+                    Text("GPS data is taken out of JPEG photos this phone shares from now on.", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(p.stripGps, { vm.setPrefs(p.copy(stripGps = it)) })
             }
             HorizontalDivider()
             Text(push, style = MaterialTheme.typography.bodySmall)

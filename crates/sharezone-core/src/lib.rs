@@ -11,6 +11,7 @@
 pub mod api;
 pub mod client;
 pub mod events;
+pub mod gps;
 pub mod meta;
 pub mod store;
 pub mod transfer;

@@ -14,10 +14,11 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, ExternalPaths, FontWeight, Image, ImageFormat, ObjectFit, PathPromptOptions, SharedString,
     Stateful, Task, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
-use sharezone_core::{CachedEntry, OwnDevice};
+use sharezone_core::transfer::{Direction, Phase};
+use sharezone_core::{CachedEntry, OwnDevice, RequestPolicy, Transfer, TransferPrefs};
 use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, KeyStorage, Paths, Role, Status, WatchState};
 use sharezone_desktop::platform;
-use sharezone_proto::{CreateInviteReq, DeviceState, EntryId, GlobalRole, Platform, UserId, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
+use sharezone_proto::{CreateInviteReq, DeviceState, EntryId, GlobalRole, Platform, RequestId, UserId, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
 use tokio::sync::watch;
 
 use input::{Submit, TextInput};
@@ -84,7 +85,12 @@ pub struct Root {
     in_invite: Entity<TextInput>,
     in_device: Entity<TextInput>,
     in_zone: Entity<TextInput>,
+    in_rename: Entity<TextInput>,
     show_members: bool,
+    /// New entries of the open zone are downloaded automatically.
+    auto_pull: bool,
+    /// Member whose removal waits for confirmation.
+    removing: Option<UserId>,
     approving: Option<String>,
     revoking: Option<String>,
     confirm_signout: bool,
@@ -95,6 +101,11 @@ pub struct Root {
     last_generation: u64,
     ui_font: SharedString,
     mono_font: SharedString,
+    /// The core's transfers (both directions), refreshed when they change.
+    transfers: Vec<Transfer>,
+    /// Where entries of the open zone were saved on this computer.
+    downloaded: HashMap<EntryId, PathBuf>,
+    transfer_watch: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -266,7 +277,10 @@ impl Root {
             in_invite: cx.new(|cx| TextInput::new(cx, "sharezone:invite:…", "")),
             in_device: cx.new(|cx| TextInput::new(cx, "Name of this computer", &device)),
             in_zone: cx.new(|cx| TextInput::new(cx, "New zone name", "")),
+            in_rename: cx.new(|cx| TextInput::new(cx, "Zone name", "")),
             show_members: false,
+            auto_pull: false,
+            removing: None,
             approving: None,
             revoking: None,
             confirm_signout: false,
@@ -277,6 +291,9 @@ impl Root {
             last_generation: 0,
             ui_font: fonts.0,
             mono_font: fonts.1,
+            transfers: Vec::new(),
+            downloaded: HashMap::new(),
+            transfer_watch: false,
         }
     }
 
@@ -381,7 +398,85 @@ impl Root {
             })
             .detach();
         }
+        if !self.transfer_watch {
+            self.transfer_watch = true;
+            let mut rx = e.transfers.subscribe();
+            let t = e.transfers.clone();
+            cx.spawn(async move |this, cx| {
+                let mut done_seen = 0usize;
+                loop {
+                    let list = t.list();
+                    let done = list.iter().filter(|x| x.direction == Direction::Receive && matches!(x.phase, Phase::Done { .. })).count();
+                    let reload = done != done_seen;
+                    done_seen = done;
+                    if this.update(cx, |this, cx| this.on_transfers(list, reload, cx)).is_err() {
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                    // Progress comes in bursts: at most a few redraws a second.
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    rx.borrow_and_update();
+                }
+            })
+            .detach();
+        }
         self.load_zones(cx);
+    }
+
+    fn on_transfers(&mut self, list: Vec<Transfer>, reload: bool, cx: &mut Context<Self>) {
+        for t in &list {
+            if t.direction == Direction::Receive
+                && let Phase::Failed(why) = &t.phase
+                && !self.transfers.iter().any(|o| o.request_id == t.request_id && o.phase == t.phase)
+                && why != "cancelled"
+            {
+                self.error(format!("Couldn't get {}: {why}", t.name));
+            }
+        }
+        self.transfers = list;
+        if reload && let Screen::Zone(z) = self.screen.clone() {
+            self.load_entries(&z);
+        }
+        cx.notify();
+    }
+
+    fn download(&mut self, zone: ZoneId, entry: EntryId, cx: &mut Context<Self>) {
+        let Some(e) = self.engine.clone() else { return };
+        let h = e.download(zone, entry);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(_)) = h.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.info("Saved in Downloads/ShareZone.");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn decide(&mut self, id: RequestId, yes: bool, cx: &mut Context<Self>) {
+        let Some(e) = self.engine.clone() else { return };
+        let h = e.decide(id, yes);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(why)) = h.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error(format!("Not sent: {why}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_prefs(&mut self, p: TransferPrefs, cx: &mut Context<Self>) {
+        if let Some(e) = &self.engine
+            && let Err(x) = e.transfers.set_prefs(p)
+        {
+            self.error(format!("Couldn't save: {x}"));
+        }
+        cx.notify();
     }
 
     fn on_status(&mut self, s: Status, cx: &mut Context<Self>) {
@@ -423,9 +518,15 @@ impl Root {
                 thumbs.insert(en.entry_id, i);
             }
         }
+        self.downloaded = entries
+            .iter()
+            .filter_map(|en| Some((en.entry_id, PathBuf::from(e.core.store().download_path(&en.entry_id).ok().flatten()?))))
+            .filter(|(_, p)| p.exists())
+            .collect();
         self.thumbs = thumbs;
         self.entries = entries;
         self.publish = e.core.store().zone_publish(zone).unwrap_or(true);
+        self.auto_pull = e.core.store().auto_pull(zone).unwrap_or(false);
     }
 
     fn load_devices(&mut self, cx: &mut Context<Self>) {
@@ -438,6 +539,7 @@ impl Root {
         self.revoking = None;
         self.confirm_signout = false;
         self.show_members = false;
+        self.removing = None;
         match &s {
             Screen::Zone(z) => {
                 self.load_entries(z);
@@ -565,7 +667,8 @@ impl Root {
         self.run(
             cx,
             async move {
-                let r = core.logout().await.map_err(err);
+                // Revokes this computer (its zones change their keys), then ends the session.
+                let r = core.sign_out().await.map_err(err);
                 // The wrapping key is useless once the database is wiped: don't leave it behind.
                 let forgot = if keyring { sharezone_desktop::engine::keys::forget(&host).await.map(|_| ()) } else { Ok(()) };
                 Ok((r, forgot))
@@ -696,6 +799,37 @@ impl Root {
     fn admit(&mut self, zone: ZoneId, user: UserId, role: ZoneRole, cx: &mut Context<Self>) {
         let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
         self.run(cx, async move { core.add_member(&zone, &user, role).await.map_err(err) }, |this, _, cx| this.load_zones(cx));
+    }
+
+    fn set_role(&mut self, zone: ZoneId, user: UserId, role: ZoneRole, cx: &mut Context<Self>) {
+        let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
+        self.run(cx, async move { core.set_role(&zone, &user, role).await.map_err(err) }, |this, _, cx| this.load_zones(cx));
+    }
+
+    fn remove_member(&mut self, zone: ZoneId, user: UserId, cx: &mut Context<Self>) {
+        let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
+        self.removing = None;
+        self.run(cx, async move { core.remove_member(&zone, &user).await.map_err(err) }, |this, _, cx| {
+            this.info("Removed; the zone's key was changed.");
+            this.load_zones(cx);
+        });
+    }
+
+    fn rename_zone(&mut self, zone: ZoneId, cx: &mut Context<Self>) {
+        let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
+        let name = self.in_rename.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.run(cx, async move { core.rename_zone(&zone, &name).await.map_err(err) }, |this, _, cx| {
+            this.in_rename.update(cx, |i, cx| i.set_text("", cx));
+            this.load_zones(cx);
+        });
+    }
+
+    fn set_zone_strip_gps(&mut self, zone: ZoneId, on: bool, cx: &mut Context<Self>) {
+        let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
+        self.run(cx, async move { core.set_zone_strip_gps(&zone, on).await.map_err(err) }, |this, _, cx| this.load_zones(cx));
     }
 
     fn set_expiry(&mut self, zone: ZoneId, days: u32, cx: &mut Context<Self>) {
@@ -889,6 +1023,9 @@ impl Root {
             Some(Err(e)) => health(false, format!("Server problem: {e}")),
             None => health(true, "Not synced yet"),
         });
+        if s.background {
+            c = c.child(if s.live { health(true, "Requests for files arrive right away") } else { health(false, "Reconnecting to the server's live updates…") });
+        }
         let paused = s.paused_until;
         c.child(
             div()
@@ -1000,6 +1137,16 @@ impl Root {
                 cx.notify();
             })));
         }
+        col = col.child(toggle("auto-pull", "Download new files automatically (follows the metered and battery rules)", self.auto_pull).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if let Some(e) = &this.engine {
+                let _ = e.core.store().set_auto_pull(&zone, !this.auto_pull);
+                this.auto_pull = !this.auto_pull;
+                if this.auto_pull {
+                    e.send(Cmd::SyncNow);
+                }
+            }
+            cx.notify();
+        })));
         if owner {
             for p in &z.pending_members {
                 let (user, role) = (p.user_id, p.role);
@@ -1013,7 +1160,46 @@ impl Root {
         if self.show_members {
             let mut m = card().child(div().font_weight(FontWeight::SEMIBOLD).child("Members"));
             for mem in &z.members {
-                m = m.child(div().text_sm().child(format!("{} · {}{}", mem.username, mem.role.as_str(), if Some(mem.user_id) == self.me { " (you)" } else { "" })));
+                let me = Some(mem.user_id) == self.me;
+                let mut row = div().flex().items_center().gap_2().child(div().flex_1().text_sm().child(format!("{} · {}{}", mem.username, mem.role.as_str(), if me { " (you)" } else { "" })));
+                if owner && !me {
+                    let user = mem.user_id;
+                    if self.removing == Some(user) {
+                        row = row
+                            .child(div().text_xs().text_color(rgb(ERROR)).child("Remove? The zone's key changes."))
+                            .child(button(format!("rm-yes-{user}"), "Remove", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_member(zone, user, cx))))
+                            .child(button(format!("rm-no-{user}"), "Cancel", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.removing = None;
+                                cx.notify();
+                            })));
+                    } else {
+                        for r in [ZoneRole::Owner, ZoneRole::Member, ZoneRole::Viewer].into_iter().filter(|r| *r != mem.role) {
+                            row = row.child(
+                                button(format!("role-{user}-{}", r.as_str()), format!("Make {}", r.as_str()), false)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_role(zone, user, r, cx))),
+                            );
+                        }
+                        row = row.child(button(format!("rm-{user}"), "Remove", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.removing = Some(user);
+                            cx.notify();
+                        })));
+                    }
+                }
+                m = m.child(row);
+            }
+            if owner {
+                m = m.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(260.)).child(self.in_rename.clone()))
+                        .child(button("rename", "Rename zone", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.rename_zone(zone, cx)))),
+                );
+                let strip = z.settings.strip_gps_default;
+                m = m.child(toggle("zone-strip-gps", "Ask everyone to remove location data from photos they share here", strip).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_zone_strip_gps(zone, !strip, cx))));
+            } else if z.settings.strip_gps_default {
+                m = m.child(label("The owner asks members to remove location data from photos; this computer does."));
             }
             if owner {
                 let mut row = div().flex().items_center().gap_2().child(label("Entries expire after"));
@@ -1057,7 +1243,8 @@ impl Root {
                     .gap_1()
                     .child(thumb)
                     .child(div().text_xs().overflow_hidden().text_ellipsis().whitespace_nowrap().child(meta.name.clone()))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} · {}", if mine { "from this computer" } else { "from another device" }, ago(e.created_at)))),
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} · {}", if mine { "from this computer" } else { "from another device" }, ago(e.created_at))))
+                    .when(!mine, |d| d.child(self.entry_action(zone, e.entry_id, cx))),
             );
         }
         if visible.is_empty() {
@@ -1073,6 +1260,56 @@ impl Root {
                     .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(ACCENT_SOFT)))
             })
             .into_any_element()
+    }
+
+    /// Download, progress (click stops it), open, or retry, for an entry from another device.
+    fn entry_action(&self, zone: ZoneId, entry: EntryId, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = self.transfers.iter().filter(|t| t.entry_id == entry && t.direction == Direction::Receive).max_by_key(|t| t.updated_at);
+        let link = |id: String, text: String| div().id(SharedString::from(id)).text_xs().text_color(rgb(ACCENT)).cursor_pointer().child(text);
+        match t.map(|t| (&t.phase, t)) {
+            Some((Phase::Requesting | Phase::Waiting(_) | Phase::Transferring, t)) => {
+                let text = match &t.phase {
+                    Phase::Waiting(w) => format!("{w} · stop"),
+                    Phase::Transferring if t.total > 0 => format!("Receiving {} % · stop", t.done * 100 / t.total),
+                    _ => "Asking the other device… · stop".into(),
+                };
+                let id = t.request_id;
+                link(format!("act-{entry}"), text).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                    if let Some(e) = &this.engine {
+                        e.cancel_transfer(id);
+                    }
+                }))
+            }
+            _ if self.downloaded.contains_key(&entry) => {
+                let path = self.downloaded[&entry].clone();
+                link(format!("act-{entry}"), "On this computer · open".into()).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&path)))
+            }
+            Some((Phase::Failed(_), _)) => link(format!("act-{entry}"), "Failed · try again".into()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(zone, entry, cx))),
+            _ => link(format!("act-{entry}"), "Download".into()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(zone, entry, cx))),
+        }
+    }
+
+    /// Requests waiting for this computer's decision ("ask" policy).
+    fn render_asks(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let asks: Vec<&Transfer> = self.transfers.iter().filter(|t| t.direction == Direction::Send && t.phase == Phase::Ask).collect();
+        if asks.is_empty() {
+            return None;
+        }
+        let mut col = div().flex().flex_col().gap_2().mb_4();
+        for t in asks {
+            let id = t.request_id;
+            let who = if t.peer.is_empty() { "Another device".to_string() } else { t.peer.clone() };
+            col = col.child(
+                card()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().child(format!("{who} wants {}", t.name)))
+                    .child(button(format!("send-{id}"), "Send", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.decide(id, true, cx))))
+                    .child(button(format!("decline-{id}"), "Decline", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.decide(id, false, cx)))),
+            );
+        }
+        Some(col)
     }
 
     fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1190,7 +1427,7 @@ impl Root {
                 }
                 cx.notify();
             })))
-            .child(toggle("notifications", "Notify me about devices waiting for approval", notifications).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(toggle("notifications", "Notify me about devices waiting for approval and requests to confirm", notifications).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(e) = &this.engine {
                     let mut s = e.settings();
                     s.notifications = !notifications;
@@ -1198,9 +1435,28 @@ impl Root {
                 }
                 cx.notify();
             })))
+            ;
+
+        let prefs = e.transfers.prefs().unwrap_or_default();
+        let mut policy = div().flex().items_center().gap_2().child(label("When another device asks for a file:"));
+        for (p, text) in [(RequestPolicy::OwnAuto, "Ask only for other people"), (RequestPolicy::AlwaysAsk, "Always ask"), (RequestPolicy::AlwaysAuto, "Never ask")] {
+            policy = policy.child(button(format!("policy-{}", p.as_str()), text, prefs.policy == p).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_prefs(TransferPrefs { policy: p, ..prefs }, cx))));
+        }
+        let sending = card()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Sending and receiving"))
+            .child(policy)
+            .child(toggle("wifi-only", "Don't send files on a metered connection", prefs.wifi_only).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_prefs(TransferPrefs { wifi_only: !prefs.wifi_only, ..prefs }, cx)
+            })))
+            .child(toggle("low-battery", "Don't send files when the battery is low", prefs.pause_on_low_battery).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_prefs(TransferPrefs { pause_on_low_battery: !prefs.pause_on_low_battery, ..prefs }, cx)
+            })))
+            .child(toggle("strip-gps", "Remove location data from JPEG photos shared from now on", prefs.strip_gps).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.set_prefs(TransferPrefs { strip_gps: !prefs.strip_gps, ..prefs }, cx)
+            })))
             .child(label(format!(
-                "Files you download from zones will be saved in {} (coming with transfers).",
-                sharezone_desktop::engine::settings::received_dir().map(|p| p.display().to_string()).unwrap_or_default()
+                "Requests reach this computer while ShareZone runs (in the tray too); when it doesn't, they fail right away as \"offline\". Files you download are saved in {}.",
+                e.paths.received().display()
             )));
 
         let account = card()
@@ -1213,7 +1469,7 @@ impl Root {
                     .flex()
                     .gap_2()
                     .items_center()
-                    .child(div().text_sm().text_color(rgb(ERROR)).child("Sign out and remove this computer's data? You'll need approval again."))
+                    .child(div().text_sm().text_color(rgb(ERROR)).child("Sign out? This computer is removed from your devices and its data deleted; you'll need approval again."))
                     .child(button("signout-yes", "Sign out", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sign_out(cx))))
                     .child(button("signout-no", "Cancel", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm_signout = false;
@@ -1225,7 +1481,7 @@ impl Root {
                     cx.notify();
                 })))
             });
-        div().flex().flex_col().gap_4().child(heading("Settings")).child(folders).child(general).child(account).into_any_element()
+        div().flex().flex_col().gap_4().child(heading("Settings")).child(folders).child(sending).child(general).child(account).into_any_element()
     }
 }
 
@@ -1260,12 +1516,14 @@ impl Render for Root {
             Screen::Setup => self.render_setup(cx),
             Screen::Pending => self.render_pending(cx),
             screen => {
+                let asks = self.render_asks(cx);
                 let content = match screen {
                     Screen::Zone(z) => self.render_zone(z, cx),
                     Screen::Devices => self.render_devices(cx),
                     Screen::Settings => self.render_settings(cx),
                     _ => self.render_home(cx),
                 };
+                let content = div().children(asks).child(content);
                 div()
                     .size_full()
                     .flex()

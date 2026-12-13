@@ -138,6 +138,14 @@ impl Paths {
         self.runtime.join("sharezone.sock")
     }
 
+    /// `Download/ShareZone` (the profile's own under [`Paths::under`]).
+    pub fn received(&self) -> PathBuf {
+        match &self.media_root {
+            Some(r) => r.join("Download").join("ShareZone"),
+            None => dirs::download_dir().unwrap_or_else(|| self.data.join("received")).join("ShareZone"),
+        }
+    }
+
     pub fn log(&self) -> PathBuf {
         self.state.join("sharezone.log")
     }
@@ -150,7 +158,14 @@ impl Paths {
     }
 }
 
+static RECEIVED: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Set by the engine to its profile's [`Paths::received`].
+pub fn set_received_dir(p: PathBuf) {
+    *RECEIVED.write().unwrap() = Some(p);
+}
+
 /// Received files land here (M6b) and are never detected as new local files.
 pub fn received_dir() -> Option<PathBuf> {
-    dirs::download_dir().map(|d| d.join("ShareZone"))
+    RECEIVED.read().unwrap().clone().or_else(|| dirs::download_dir().map(|d| d.join("ShareZone")))
 }

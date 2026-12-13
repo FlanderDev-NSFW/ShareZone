@@ -46,6 +46,10 @@ notify-rust = "4"
 qrcode = { version = "0.15", default-features = false }
 unicode-segmentation = "1.12"
 futures-lite = "2"
+# logind PrepareForSleep and NetworkManager's Metered (same version and runtime as notify-rust and oo7).
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 
 [dev-dependencies]
 tempfile = "3"
+sharezone-server = { path = "../crates/sharezone-server" }
+sharezone-crypto = { path = "../crates/sharezone-crypto" }

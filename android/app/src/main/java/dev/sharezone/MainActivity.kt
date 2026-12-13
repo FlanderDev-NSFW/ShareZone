@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
             val dark = isSystemInDarkTheme()
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                 val screen by vm.screen.collectAsStateWithLifecycle()
-                BackHandler(enabled = screen is Screen.Zone || screen == Screen.Devices) { vm.back() }
+                BackHandler(enabled = screen is Screen.Zone || screen == Screen.Devices || screen == Screen.Health) { vm.back() }
                 AppUi(vm, onRequestAccess = ::requestMediaAccess)
             }
         }
@@ -64,7 +64,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer)
         contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, observer)
-        vm.access.value = MediaScanner.access(this)
+        val access = MediaScanner.access(this)
+        // All files access was just granted or withdrawn: watch MediaStore.Files too, or stop.
+        if (access.allFiles != vm.access.value.allFiles) Work.armIndex(this, androidx.work.ExistingWorkPolicy.REPLACE)
+        vm.access.value = access
         if (vm.screen.value != Screen.Setup && vm.screen.value != Screen.Pending) {
             vm.refresh()
             vm.onVisible()

@@ -79,7 +79,18 @@ const MIGRATIONS: &[&str] = &[r#"
         path TEXT NOT NULL,
         at INTEGER NOT NULL
     );
+"#, r#"
+    -- M5: the published variant had its GPS data removed (the hash is of the stripped bytes).
+    ALTER TABLE local_files ADD COLUMN gps_stripped INTEGER NOT NULL DEFAULT 0;
+    -- M5 auto-pull: only entries created after it was switched on are fetched.
+    ALTER TABLE zone_prefs ADD COLUMN auto_pull_since INTEGER NOT NULL DEFAULT 0;
+    -- Downloads tried by auto-pull, so a failing entry isn't retried forever.
+    CREATE TABLE pull_attempts(entry_id TEXT PRIMARY KEY, tries INTEGER NOT NULL, last_at INTEGER NOT NULL);
 "#];
+
+/// Auto-pull gives up on an entry after this many tries, and waits this long between them.
+const PULL_TRIES: i64 = 3;
+const PULL_RETRY_MS: i64 = 10 * 60 * 1000;
 
 /// Volume name for files handed to ShareZone through the share sheet. They are published only to
 /// the zone the user picked ([`Store::queue_publication`]), never automatically.
@@ -120,6 +131,8 @@ pub struct LocalFile {
     pub hash: Option<[u8; 32]>,
     pub duplicate_of: Option<i64>,
     pub deleted: bool,
+    /// `hash` is of the GPS-stripped variant, which is what gets sent (see [`crate::gps`]).
+    pub gps_stripped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,6 +305,108 @@ impl Store {
             .unwrap_or(true))
     }
 
+    /// Download new entries of `zone` automatically (only those created from now on).
+    pub fn set_auto_pull(&self, zone: &ZoneId, on: bool) -> StoreResult<()> {
+        self.ensure_zone(zone)?;
+        self.c()
+            .execute(
+                "UPDATE zone_prefs SET auto_pull = ?2, auto_pull_since = CASE WHEN ?2 = 1 AND auto_pull = 0 THEN ?3 ELSE auto_pull_since END WHERE zone_id = ?1",
+                params![zone.to_string(), on, now_ms()],
+            )
+            .map(|_| ())
+    }
+
+    pub fn auto_pull(&self, zone: &ZoneId) -> StoreResult<bool> {
+        Ok(self.c().query_row("SELECT auto_pull FROM zone_prefs WHERE zone_id = ?1", [zone.to_string()], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+
+    /// Entries auto-pull should fetch now: from other devices, in zones with auto-pull on,
+    /// created since it was switched on, live, not downloaded, and not given up on or tried in
+    /// the last minutes. Returns `(zone, entry, mime)`.
+    pub fn auto_pull_candidates(&self, me: &str, limit: usize) -> StoreResult<Vec<(ZoneId, EntryId, Option<String>)>> {
+        let now = now_ms();
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT r.zone_id, r.entry_id, r.meta FROM remote_entries r JOIN zone_prefs z ON z.zone_id = r.zone_id
+             WHERE z.auto_pull = 1 AND r.created_at >= z.auto_pull_since AND r.deleted = 0 AND r.problem IS NULL
+               AND r.meta IS NOT NULL AND r.expires_at > ?1 AND r.source_device != ?2
+               AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.entry_id = r.entry_id)
+               AND NOT EXISTS (SELECT 1 FROM pull_attempts a WHERE a.entry_id = r.entry_id AND (a.tries >= ?3 OR a.last_at > ?4))
+             ORDER BY r.created_at LIMIT ?5",
+        )?;
+        let rows = q.query_map(params![now, me, PULL_TRIES, now - PULL_RETRY_MS, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (z, e, meta) = row?;
+            let (Ok(z), Ok(e)) = (Uuid::parse_str(&z), Uuid::parse_str(&e)) else { continue };
+            let mime = meta.and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok()).and_then(|v| v.get("mime")?.as_str().map(String::from));
+            out.push((z, e, mime));
+        }
+        Ok(out)
+    }
+
+    /// A download of `entry` started (counts toward auto-pull's retry limit).
+    pub fn record_pull_attempt(&self, entry: &EntryId) -> StoreResult<()> {
+        self.c()
+            .execute(
+                "INSERT INTO pull_attempts(entry_id, tries, last_at) VALUES (?1, 1, ?2)
+                 ON CONFLICT(entry_id) DO UPDATE SET tries = tries + 1, last_at = ?2",
+                params![entry.to_string(), now_ms()],
+            )
+            .map(|_| ())
+    }
+
+    /// Share-sheet copies nobody can request any more: every publication of the file was
+    /// deleted, or its entry was deleted or expired. Entries whose listing was already pruned
+    /// count as expired once older than the longest expiry (UUIDv7 ids carry their time).
+    /// Returns `(local id, path)`.
+    pub fn stale_shared_copies(&self) -> StoreResult<Vec<(i64, String)>> {
+        const LONGEST_EXPIRY_MS: i64 = 31 * 24 * 3600 * 1000;
+        let now = now_ms();
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT f.id, f.uri, p.state, p.entry_id, r.deleted, r.expires_at
+             FROM local_files f
+             LEFT JOIN publications p ON p.local_id = f.id
+             LEFT JOIN remote_entries r ON r.entry_id = p.entry_id
+             WHERE f.volume = ?1 AND f.deleted = 0",
+        )?;
+        let rows = q.query_map([SHARED_VOLUME], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<bool>>(4)?, r.get::<_, Option<i64>>(5)?))
+        })?;
+        let mut alive: std::collections::BTreeMap<i64, (String, bool)> = std::collections::BTreeMap::new();
+        for row in rows {
+            let (id, uri, state, entry, deleted, expires) = row?;
+            let live = match state.as_deref() {
+                None => false,
+                Some("pending") => true,
+                Some("published") => match (deleted, expires) {
+                    (Some(d), Some(x)) => !d && x > now,
+                    _ => entry
+                        .and_then(|e| Uuid::parse_str(&e).ok())
+                        .and_then(|u| u.get_timestamp())
+                        .map(|t| t.to_unix())
+                        .is_none_or(|(secs, _)| (secs as i64) * 1000 + LONGEST_EXPIRY_MS > now),
+                },
+                Some(_) => false,
+            };
+            let slot = alive.entry(id).or_insert((uri, false));
+            slot.1 |= live;
+        }
+        Ok(alive.into_iter().filter(|(_, (_, live))| !live).map(|(id, (uri, _))| (id, uri)).collect())
+    }
+
+    /// Forget a share-sheet copy that was removed (its publications are dropped too).
+    pub fn drop_shared_copy(&self, id: i64) -> StoreResult<()> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM publications WHERE local_id = ?1 AND state != 'delete_pending'", [id])?;
+        tx.execute("UPDATE local_files SET deleted = 1 WHERE id = ?1", [id])?;
+        tx.commit()
+    }
+
     pub fn set_zone_publish_since(&self, zone: &ZoneId, since: i64) -> StoreResult<()> {
         self.ensure_zone(zone)?;
         self.c().execute("UPDATE zone_prefs SET publish_since = ?2 WHERE zone_id = ?1", params![zone.to_string(), since]).map(|_| ())
@@ -379,6 +494,12 @@ impl Store {
     /// Record a file's BLAKE3 hash. A copy of a live file already indexed becomes a duplicate and
     /// is never published. Unique files are queued for every zone that publishes them.
     /// Returns `false` for a duplicate.
+    /// [`Store::set_hash`] for a file whose published variant may have had GPS data removed.
+    pub fn set_hash_variant(&self, id: i64, hash: &[u8; 32], gps_stripped: bool) -> StoreResult<bool> {
+        self.c().execute("UPDATE local_files SET gps_stripped = ?2 WHERE id = ?1", params![id, gps_stripped])?;
+        self.set_hash(id, hash)
+    }
+
     pub fn set_hash(&self, id: i64, hash: &[u8; 32]) -> StoreResult<bool> {
         let mut c = self.c();
         let tx = c.transaction()?;
@@ -439,7 +560,7 @@ impl Store {
     pub fn local_file(&self, id: i64) -> StoreResult<Option<LocalFile>> {
         self.c()
             .query_row(
-                "SELECT id, volume, media_id, uri, name, size, mime, kind, taken_at, added_at, hash, duplicate_of, deleted
+                "SELECT id, volume, media_id, uri, name, size, mime, kind, taken_at, added_at, hash, duplicate_of, deleted, gps_stripped
                  FROM local_files WHERE id = ?1",
                 [id],
                 |r| {
@@ -459,6 +580,7 @@ impl Store {
                         hash: r.get::<_, Option<Vec<u8>>>(10)?.and_then(|h| h.try_into().ok()),
                         duplicate_of: r.get(11)?,
                         deleted: r.get(12)?,
+                        gps_stripped: r.get(13)?,
                     })
                 },
             )
@@ -606,6 +728,7 @@ impl Store {
         c.execute("DELETE FROM publications WHERE state = 'deleted'", [])?;
         // Remember received files for a month; after that the entry is long gone anyway.
         c.execute("DELETE FROM downloads WHERE at <= ?1", [now_ms() - 30 * 24 * 3600 * 1000])?;
+        c.execute("DELETE FROM pull_attempts WHERE last_at <= ?1", [now_ms() - 30 * 24 * 3600 * 1000])?;
         Ok(())
     }
 }
@@ -692,6 +815,66 @@ mod tests {
         s.queue_publication(a, &z2).unwrap();
         assert!(s.pending_publications(&z1, 10).unwrap().is_empty());
         assert_eq!(s.pending_publications(&z2, 10).unwrap().len(), 1);
+    }
+
+    fn remote(zone: ZoneId, entry: Uuid, src: &str, created_at: i64, expires_at: i64) -> CachedEntry {
+        CachedEntry {
+            zone_id: zone,
+            entry_id: entry,
+            source_device: src.into(),
+            meta: Some(EntryMeta { name: "a.jpg".into(), size: 1, mime: "image/jpeg".into(), kind: EntryKind::Photo, blake3: "00".into(), taken_at: None }),
+            thumb: None,
+            created_at,
+            expires_at,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn auto_pull_takes_new_entries_from_other_devices() {
+        let s = Store::in_memory().unwrap();
+        let z = Uuid::now_v7();
+        let later = now_ms() + 3_600_000;
+        let old = Uuid::now_v7();
+        s.upsert_remote(&remote(z, old, "other", now_ms() - 1000, later), 1, false).unwrap();
+        assert!(s.auto_pull_candidates("me", 10).unwrap().is_empty(), "off by default");
+        s.set_auto_pull(&z, true).unwrap();
+        assert!(s.auto_pull(&z).unwrap());
+        let (new, mine) = (Uuid::now_v7(), Uuid::now_v7());
+        s.upsert_remote(&remote(z, new, "other", now_ms() + 5, later), 2, false).unwrap();
+        s.upsert_remote(&remote(z, mine, "me", now_ms() + 5, later), 3, false).unwrap();
+        // Only the new entry from another device; older ones and our own are left alone.
+        assert_eq!(s.auto_pull_candidates("me", 10).unwrap(), vec![(z, new, Some("image/jpeg".into()))]);
+        // Tried just now: wait before trying again; downloaded: never again.
+        s.record_pull_attempt(&new).unwrap();
+        assert!(s.auto_pull_candidates("me", 10).unwrap().is_empty());
+        s.c().execute("UPDATE pull_attempts SET last_at = 0", []).unwrap();
+        assert_eq!(s.auto_pull_candidates("me", 10).unwrap().len(), 1);
+        s.record_download(&z, &new, "/x").unwrap();
+        assert!(s.auto_pull_candidates("me", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_share_copies_are_found() {
+        let s = Store::in_memory().unwrap();
+        let z = Uuid::now_v7();
+        s.set_zone_publish_since(&z, 0).unwrap();
+        let mut f = file(1, 10);
+        f.volume = SHARED_VOLUME.into();
+        f.uri = "/data/shared/copy".into();
+        let DetectOutcome::New(a) = s.record_detected(&f).unwrap() else { panic!() };
+        s.set_hash(a, &[7; 32]).unwrap();
+        s.queue_publication(a, &z).unwrap();
+        assert!(s.stale_shared_copies().unwrap().is_empty(), "still to be published");
+        let entry = s.pending_publications(&z, 10).unwrap()[0].entry_id;
+        s.set_publication_state(&entry, "published").unwrap();
+        assert!(s.stale_shared_copies().unwrap().is_empty(), "published, listing not fetched yet");
+        s.upsert_remote(&remote(z, entry, "me", now_ms() - 10, now_ms() + 1000), 1, false).unwrap();
+        assert!(s.stale_shared_copies().unwrap().is_empty(), "live entry");
+        s.upsert_remote(&remote(z, entry, "me", now_ms() - 10, now_ms() - 1), 1, false).unwrap();
+        assert_eq!(s.stale_shared_copies().unwrap(), vec![(a, "/data/shared/copy".to_string())]);
+        s.drop_shared_copy(a).unwrap();
+        assert!(s.stale_shared_copies().unwrap().is_empty());
     }
 
     #[test]

@@ -205,6 +205,11 @@ async fn transfers_end_to_end() {
     phone.store().mark_deleted("fs:test", 2).unwrap();
     let e = lt.download(&zone, &two).await.unwrap_err().to_string();
     assert!(e.contains("no longer"), "{e}");
+
+    // --- 6. edited in place after it was shared (same size, other bytes): not sent
+    std::fs::write(src_dir.join("PXL_three.jpg"), data(200_000, 9)).unwrap();
+    let e = lt.download(&zone, &three).await.unwrap_err().to_string();
+    assert!(e.contains("changed"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

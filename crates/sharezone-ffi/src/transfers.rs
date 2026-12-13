@@ -74,6 +74,8 @@ pub struct TransferPrefsRecord {
     pub policy: String,
     pub wifi_only: bool,
     pub pause_on_low_battery: bool,
+    /// Remove GPS data from JPEG photos shared from now on.
+    pub strip_gps: bool,
 }
 
 fn request_id(s: &str) -> Result<RequestId, SzError> {
@@ -201,12 +203,12 @@ impl ShareZone {
 
     pub fn transfer_prefs(&self) -> Result<TransferPrefsRecord, SzError> {
         let p = self.t()?.prefs()?;
-        Ok(TransferPrefsRecord { policy: p.policy.as_str().into(), wifi_only: p.wifi_only, pause_on_low_battery: p.pause_on_low_battery })
+        Ok(TransferPrefsRecord { policy: p.policy.as_str().into(), wifi_only: p.wifi_only, pause_on_low_battery: p.pause_on_low_battery, strip_gps: p.strip_gps })
     }
 
     pub fn set_transfer_prefs(&self, prefs: TransferPrefsRecord) -> Result<(), SzError> {
         let policy = RequestPolicy::parse(&prefs.policy).ok_or_else(|| other("unknown policy"))?;
-        Ok(self.t()?.set_prefs(TransferPrefs { policy, wifi_only: prefs.wifi_only, pause_on_low_battery: prefs.pause_on_low_battery })?)
+        Ok(self.t()?.set_prefs(TransferPrefs { policy, wifi_only: prefs.wifi_only, pause_on_low_battery: prefs.pause_on_low_battery, strip_gps: prefs.strip_gps })?)
     }
 
     // ------------------------------------------------------------ push
@@ -229,6 +231,7 @@ impl ShareZone {
         self.stop_events();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let core = self.core.clone();
+        let core2 = self.core.clone();
         let transfers = self.transfers.lock().unwrap().clone();
         let task = tokio::spawn(async move {
             let stream = tokio::spawn(events::run(core, tx));
@@ -237,6 +240,11 @@ impl ShareZone {
                     StreamEvent::Connected { resync } => listener.on_connected(resync),
                     StreamEvent::Disconnected(r) => listener.on_disconnected(r),
                     StreamEvent::Event(e) => {
+                        {
+                            // Key rotation after a revocation talks to the server: off the event loop.
+                            let (c, e) = (core2.clone(), e.clone());
+                            tokio::spawn(async move { c.handle_event(&e).await });
+                        }
                         let serve = transfers.as_ref().and_then(|t| t.on_event(&e)).map(|r| r.to_string());
                         listener.on_event(kind_name(e.kind), e.zone_id.map(|z| z.to_string()), serve);
                     }

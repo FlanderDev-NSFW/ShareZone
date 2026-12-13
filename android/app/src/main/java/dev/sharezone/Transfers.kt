@@ -51,7 +51,7 @@ object Transfers {
     const val CH_ACTIVE = "transfers"
     const val CH_ASK = "requests"
     const val CH_DONE = "received"
-    private const val PREFS = "sharezone"
+    const val PREFS = "sharezone"
 
     fun channels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -100,11 +100,11 @@ object Transfers {
     /** What the device settings show about wake-ups. */
     fun pushStatus(ctx: Context): String = when {
         UnifiedPush.getDistributors(ctx).isEmpty() -> "No push app installed: requests only reach this phone while ShareZone is open. Install ntfy to fix that."
-        !ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("push_ready", false) -> "Waiting for ${appLabel(ctx, UnifiedPush.getSavedDistributor(ctx))} to register."
-        else -> "Requests wake this phone through ${appLabel(ctx, UnifiedPush.getAckDistributor(ctx))}."
+        !ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("push_ready", false) -> "Waiting for ${appName(ctx, UnifiedPush.getSavedDistributor(ctx))} to register."
+        else -> "Requests wake this phone through ${appName(ctx, UnifiedPush.getAckDistributor(ctx))}."
     }
 
-    private fun appLabel(ctx: Context, pkg: String?): String = pkg?.let {
+    fun appName(ctx: Context, pkg: String?): String = pkg?.let {
         runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(it, 0)).toString() }.getOrDefault(it)
     } ?: "the push app"
 
@@ -135,6 +135,27 @@ object Transfers {
         Intent(ctx, TransferService::class.java).setAction(TransferService.DOWNLOAD)
             .putExtra("zone", zone).putExtra("entry", entry).putExtra("mime", mime),
     )
+
+    /**
+     * Auto-pull (DESIGN.md §6.4): fetch new entries of zones set to download automatically, if
+     * this phone's Wi-Fi and battery rules allow it now. Android only lets the transfer service
+     * start while the app is in front or stay-connected mode runs; otherwise it waits for the
+     * next chance (the core retries an entry a few times, then gives up on it).
+     */
+    fun autoPull(ctx: Context) {
+        val sz = Core.get() ?: return
+        val p = runCatching { sz.transferPrefs() }.getOrNull() ?: return
+        val (metered, low) = conditions(ctx)
+        if ((p.wifiOnly && metered) || (p.pauseOnLowBattery && low)) return
+        for (c in runCatching { sz.autoPullCandidates() }.getOrDefault(emptyList())) {
+            try {
+                download(ctx, c.zoneId, c.entryId, c.mime)
+            } catch (e: Exception) {
+                Log.i(TAG, "auto-pull deferred: ${e.javaClass.simpleName}")
+                return
+            }
+        }
+    }
 
     fun cancel(ctx: Context, request: String) = ctx.startForegroundService(
         Intent(ctx, TransferService::class.java).setAction(TransferService.CANCEL).putExtra("id", request),

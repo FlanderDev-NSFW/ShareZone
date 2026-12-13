@@ -337,7 +337,112 @@ impl Core {
         for z in &zones {
             self.store.ensure_zone(&z.id)?;
         }
+        // Remembered for hashing, which runs offline: zones that ask for GPS removal.
+        let strip: Vec<ZoneId> = zones.iter().filter(|z| z.settings.strip_gps_default).map(|z| z.id).collect();
+        self.store.set(crate::gps::ZONES_KEY, &serde_json::to_vec(&strip).expect("serializes"))?;
         Ok(zones)
+    }
+
+    pub async fn rename_zone(&self, zone: &ZoneId, name: &str) -> CoreResult<()> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(state("a zone name has 1 to 80 characters"));
+        }
+        let patch = sharezone_proto::ZoneSettingsPatch { name: Some(name.into()), ..Default::default() };
+        self.api.patch_zone_settings(zone, &patch).await?;
+        Ok(())
+    }
+
+    /// Ask every member to remove GPS data from the photos they share to this zone.
+    pub async fn set_zone_strip_gps(&self, zone: &ZoneId, on: bool) -> CoreResult<()> {
+        let patch = sharezone_proto::ZoneSettingsPatch { strip_gps_default: Some(on), ..Default::default() };
+        self.api.patch_zone_settings(zone, &patch).await?;
+        self.zones().await?;
+        Ok(())
+    }
+
+    /// Whether files hashed now are published without GPS data: the device setting, or a zone
+    /// this device publishes to asks for it.
+    pub fn strip_gps_wanted(&self) -> bool {
+        if self.store.get_str(crate::gps::PREF_KEY).ok().flatten().as_deref() == Some("1") {
+            return true;
+        }
+        let zones: Vec<ZoneId> = self.store.get(crate::gps::ZONES_KEY).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        zones.iter().any(|z| self.store.zone_publish(z).unwrap_or(false))
+    }
+
+    /// Hash a local file the way it will be published: `(blake3, size, gps_stripped)`. JPEG
+    /// photos lose their GPS data when [`Core::strip_gps_wanted`]; the rest is hashed as is.
+    pub fn hash_local(&self, mime: &str, file: std::fs::File) -> std::io::Result<([u8; 32], u64, bool)> {
+        let r = std::io::BufReader::new(file);
+        if crate::gps::applies_to(mime) && self.strip_gps_wanted() {
+            let (h, n) = crate::gps::hash_stripped(r)?;
+            Ok((h, n, true))
+        } else {
+            let (h, n) = sharezone_crypto::hash::blake3_reader(r)?;
+            Ok((h, n, false))
+        }
+    }
+
+    /// React to server events that need the core itself (the apps call this for every event):
+    /// a revoked device of a zone member makes the zone's owners rotate its key, so the
+    /// revoked device can't read new entries.
+    pub async fn handle_event(&self, ev: &sharezone_proto::Event) {
+        if ev.kind != sharezone_proto::EventKind::DeviceChanged || ev.payload.get("rotate").and_then(|v| v.as_bool()) != Some(true) {
+            return;
+        }
+        let Some(zone) = ev.zone_id else { return };
+        if ev.payload.get("device_id").and_then(|v| v.as_str()) == Some(self.device_id().as_str()) {
+            return;
+        }
+        let Ok(me) = self.me() else { return };
+        let before = match self.verify_zone(&zone).await {
+            Ok((view, _)) if view.my_role(&me) == Some(ZoneRole::Owner) => view.info.current_epoch,
+            Ok(_) => return,
+            Err(e) => return tracing::debug!(zone = %zone, "checking a revocation: {e}"),
+        };
+        // Every online owner device gets this event. Each waits a different 0–7 s (from its id)
+        // and skips the rotation if another one already did it.
+        let wait = self.device_id().bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)) % 8;
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        match self.verify_zone(&zone).await {
+            Ok((view, _)) if view.info.current_epoch > before => {}
+            Ok(_) => match self.rotate_key(&zone).await {
+                Ok(epoch) => tracing::info!(zone = %zone, "rotated the zone key after a revocation (epoch {epoch})"),
+                Err(e) => tracing::warn!(zone = %zone, "rotating after a revocation: {e}"),
+            },
+            Err(e) => tracing::debug!(zone = %zone, "checking a revocation: {e}"),
+        }
+    }
+
+    /// Sign out for good: remove this device from the user's devices (its zones' owners then
+    /// rotate their keys) and end the session. The caller wipes the local state afterwards.
+    pub async fn sign_out(&self) -> CoreResult<()> {
+        let me = self.device_id();
+        if let Err(e) = self.api.revoke_device(&me).await {
+            tracing::warn!("revoking this device on sign-out: {e}");
+        }
+        // Revocation already ended the session; this only covers a failed revoke.
+        let _ = self.api.logout().await;
+        Ok(())
+    }
+
+    /// Delete share-sheet copies whose entries are gone or expired; returns how many.
+    pub fn prune_shared_copies(&self) -> usize {
+        let Ok(stale) = self.store.stale_shared_copies() else { return 0 };
+        let mut n = 0;
+        for (id, path) in stale {
+            let p = Path::new(&path);
+            if p.is_absolute() && (std::fs::remove_file(p).is_ok() || !p.exists()) && self.store.drop_shared_copy(id).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Entries auto-pull should download now (see [`Store::auto_pull_candidates`]).
+    pub fn auto_pull_candidates(&self) -> CoreResult<Vec<(ZoneId, EntryId, Option<String>)>> {
+        Ok(self.store.auto_pull_candidates(&self.device_id(), 20)?)
     }
 
     pub fn forget_zone(&self, zone: &ZoneId) -> CoreResult<()> {
@@ -470,7 +575,17 @@ impl Core {
             return Err(state("more than 256 devices in one zone"));
         }
         self.api.put_keys(zone, &PutKeysReq { epoch: key.epoch, envelopes }).await?;
-        self.store.put_zone_key(zone, &key)?;
+        // Two devices rotating at once: the server keeps the first key for an epoch and takes a
+        // second upload for the same epoch as an "add" whose envelopes it ignores. Keep what the
+        // server holds for this device, not the key generated here.
+        let held = self.api.my_keys(zone).await?.into_iter().find(|e| e.epoch == key.epoch);
+        match held.map(|e| zonekey::open(&self.key, zone, key.epoch, &e.envelope)) {
+            Some(Ok((k, _))) if k.bytes() == key.bytes() => self.store.put_zone_key(zone, &key)?,
+            _ => {
+                tracing::info!(zone = %zone, "another device rotated the key at the same time; using its key");
+                self.verify_zone(zone).await?;
+            }
+        }
         Ok(key.epoch)
     }
 

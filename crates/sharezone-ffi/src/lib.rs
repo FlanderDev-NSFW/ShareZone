@@ -15,7 +15,7 @@ use sharezone_core::{
     api::ApiError,
     store::{SHARED_VOLUME, now_ms},
 };
-use sharezone_crypto::{CryptoError, hash};
+use sharezone_crypto::CryptoError;
 use sharezone_proto::{CreateInviteReq, GlobalRole, Platform, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
 use uuid::Uuid;
 
@@ -115,6 +115,14 @@ pub struct MemberRecord {
     pub role: String,
 }
 
+/// An entry auto-pull should download now.
+#[derive(uniffi::Record)]
+pub struct PullRecord {
+    pub zone_id: String,
+    pub entry_id: String,
+    pub mime: Option<String>,
+}
+
 #[derive(uniffi::Record)]
 pub struct ZoneRecord {
     pub id: String,
@@ -124,6 +132,8 @@ pub struct ZoneRecord {
     pub expiry_days: u32,
     pub members: Vec<MemberRecord>,
     pub pending_members: Vec<MemberRecord>,
+    /// The owner asks every member to remove GPS data from shared photos.
+    pub strip_gps: bool,
 }
 
 impl From<ZoneInfo> for ZoneRecord {
@@ -139,6 +149,7 @@ impl From<ZoneInfo> for ZoneRecord {
             expiry_days: z.settings.expiry_days,
             members: m(z.members),
             pending_members: m(z.pending_members),
+            strip_gps: z.settings.strip_gps_default,
         }
     }
 }
@@ -280,6 +291,49 @@ impl ShareZone {
 
     pub async fn logout(&self) -> Result<(), SzError> {
         Ok(self.core.logout().await?)
+    }
+
+    /// Sign out for good: revoke this device (its zones change their keys), end the session.
+    pub async fn sign_out(&self) -> Result<(), SzError> {
+        self.stop_events();
+        Ok(self.core.sign_out().await?)
+    }
+
+    pub async fn set_member_role(&self, zone: String, user_id: String, role: String) -> Result<(), SzError> {
+        let user = Uuid::parse_str(&user_id).map_err(|_| other("bad user id"))?;
+        let role = ZoneRole::parse(&role).ok_or_else(|| other("unknown role"))?;
+        Ok(self.core.set_role(&zone_id(&zone)?, &user, role).await?)
+    }
+
+    pub async fn rename_zone(&self, zone: String, name: String) -> Result<(), SzError> {
+        Ok(self.core.rename_zone(&zone_id(&zone)?, &name).await?)
+    }
+
+    pub async fn set_zone_strip_gps(&self, zone: String, on: bool) -> Result<(), SzError> {
+        Ok(self.core.set_zone_strip_gps(&zone_id(&zone)?, on).await?)
+    }
+
+    pub fn auto_pull(&self, zone: String) -> Result<bool, SzError> {
+        Ok(self.core.store().auto_pull(&zone_id(&zone)?).map_err(CoreError::from)?)
+    }
+
+    /// Download new entries of `zone` automatically (from now on; see `auto_pull_candidates`).
+    pub fn set_auto_pull(&self, zone: String, on: bool) -> Result<(), SzError> {
+        Ok(self.core.store().set_auto_pull(&zone_id(&zone)?, on).map_err(CoreError::from)?)
+    }
+
+    pub fn auto_pull_candidates(&self) -> Result<Vec<PullRecord>, SzError> {
+        Ok(self
+            .core
+            .auto_pull_candidates()?
+            .into_iter()
+            .map(|(z, e, mime)| PullRecord { zone_id: z.to_string(), entry_id: e.to_string(), mime })
+            .collect())
+    }
+
+    /// Delete share-sheet copies whose entries are gone or expired; returns how many.
+    pub fn prune_shared_copies(&self) -> u32 {
+        self.core.prune_shared_copies() as u32
     }
 
     pub async fn device_state(&self) -> Result<String, SzError> {
@@ -477,8 +531,11 @@ impl ShareZone {
         }
         // SAFETY: the caller hands over an open descriptor it no longer uses.
         let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let (h, _) = hash::blake3_reader(std::io::BufReader::new(file)).map_err(other)?;
-        Ok(self.core.store().set_hash(local_id, &h).map_err(CoreError::from)?)
+        let store = self.core.store();
+        let mime = store.local_file(local_id).map_err(CoreError::from)?.map(|f| f.file.mime).unwrap_or_default();
+        // Hashed as it will be published: without GPS data when that is asked for (M5).
+        let (h, _, stripped) = self.core.hash_local(&mime, file).map_err(other)?;
+        Ok(store.set_hash_variant(local_id, &h, stripped).map_err(CoreError::from)?)
     }
 
     pub fn set_thumbnail(&self, local_id: i64, webp: Vec<u8>) -> Result<(), SzError> {
@@ -502,7 +559,7 @@ impl ShareZone {
     pub fn add_shared_file(&self, path: String, name: String, mime: String, zone: String, thumb: Option<Vec<u8>>) -> Result<bool, SzError> {
         let z = zone_id(&zone)?;
         let file = std::fs::File::open(&path).map_err(other)?;
-        let (h, size) = hash::blake3_reader(std::io::BufReader::new(file)).map_err(other)?;
+        let (h, size, stripped) = self.core.hash_local(&mime, file).map_err(other)?;
         let store = self.core.store();
         if store.publishes_hash(&z, &h).map_err(CoreError::from)? {
             return Ok(false); // already in this zone from this device: the caller drops its copy
@@ -532,7 +589,7 @@ impl ShareZone {
         if let Some(t) = thumb {
             store.set_thumbnail(id, &t).map_err(CoreError::from)?;
         }
-        store.set_hash(id, &h).map_err(CoreError::from)?;
+        store.set_hash_variant(id, &h, stripped).map_err(CoreError::from)?;
         store.queue_publication(id, &z).map_err(CoreError::from)?;
         Ok(true)
     }

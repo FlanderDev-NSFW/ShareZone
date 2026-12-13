@@ -6919,8 +6919,9 @@ dependencies = [
 
 [[package]]
 name = "sharezone-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
+ "blake3",
  "futures-util",
  "hex",
  "iroh",
@@ -6943,7 +6944,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-crypto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -6962,7 +6963,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-desktop"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6984,6 +6985,7 @@ dependencies = [
  "sharezone-core",
  "sharezone-crypto",
  "sharezone-proto",
+ "sharezone-server",
  "tempfile",
  "tokio",
  "tracing",
@@ -6991,12 +6993,13 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "walkdir",
+ "zbus 6.6.0",
  "zeroize",
 ]
 
 [[package]]
 name = "sharezone-ffi"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "sharezone-core",
@@ -7011,7 +7014,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-proto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7021,7 +7024,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-server"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

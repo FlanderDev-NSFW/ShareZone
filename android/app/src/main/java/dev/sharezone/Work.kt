@@ -98,6 +98,7 @@ class MetadataSyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWork
             val r = sz.syncAll()
             val failed = r.count { it.error != null }
             Log.i("SZ.Work", "sync: ${r.size} zone(s), published ${r.sumOf { it.published.toInt() }}, fetched ${r.sumOf { it.entriesFetched.toInt() }}, failed $failed")
+            Transfers.autoPull(applicationContext)
             Result.success()
         } catch (e: Exception) {
             Log.w("SZ.Work", "sync failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -115,6 +116,9 @@ class SafetyNetWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(
             MediaScanner.reconcile(applicationContext, sz)
             MediaScanner.hashPending(applicationContext, sz)
             if (sz.isSignedIn()) sz.syncAll()
+            // Share-sheet copies of entries that are gone or expired (M5).
+            val pruned = sz.pruneSharedCopies()
+            if (pruned > 0u) Log.i("SZ.Work", "removed $pruned old share copies")
         } catch (e: Exception) {
             Log.w("SZ.Work", "safety net failed: ${e.javaClass.simpleName}")
         } finally {

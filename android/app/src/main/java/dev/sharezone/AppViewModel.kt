@@ -28,6 +28,7 @@ sealed interface Screen {
     data object Home : Screen
     data class Zone(val id: String) : Screen
     data object Devices : Screen
+    data object Health : Screen
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -45,6 +46,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
     val prefs = MutableStateFlow<TransferPrefsRecord?>(null)
     val pushStatus = MutableStateFlow("")
+    val health = MutableStateFlow<Health.State?>(null)
+    val autoPull = MutableStateFlow(false)
+    val userId: String? get() = Core.get()?.let { runCatching { it.userId() }.getOrNull() }
     private var pendingPoll: Job? = null
     private var transferWatch: Job? = null
     private var syncSoon: Job? = null
@@ -100,6 +104,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         when (s) {
             is Screen.Zone -> openZone(s.id)
             Screen.Devices -> loadDevices()
+            Screen.Health -> health.value = Health.check(ctx)
             Screen.Home -> refresh()
             else -> {}
         }
@@ -108,6 +113,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun back() {
         when (_screen.value) {
             is Screen.Zone, Screen.Devices -> navigate(Screen.Home)
+            Screen.Health -> navigate(Screen.Devices)
             else -> {}
         }
     }
@@ -180,8 +186,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onHidden()
         Transfers.unregisterPush(ctx)
         viewModelScope.launch(Dispatchers.IO) {
+            Presence.set(ctx, false)
             runCatching { Core.get()?.clearPushEndpoint() }
-            runCatching { Core.get()?.logout() }
+            // Removes this phone from the user's devices (zones change their keys), then logs out.
+            runCatching { Core.get()?.signOut() }
             Core.reset()
             zones.value = emptyList()
             _screen.value = Screen.Setup
@@ -206,6 +214,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val sz = Core.get() ?: return
         entries.value = runCatching { sz.entries(id) }.getOrDefault(emptyList())
         publish.value = runCatching { sz.zonePublish(id) }.getOrDefault(true)
+        autoPull.value = runCatching { sz.autoPull(id) }.getOrDefault(false)
         task {
             it.syncZone(id)
             entries.value = it.entries(id)
@@ -227,6 +236,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun admit(zone: String, userId: String, role: String) = task {
         it.addMember(zone, userId, role)
+        zones.value = it.zones()
+    }
+
+    fun setAutoPull(zone: String, on: Boolean) {
+        Core.get()?.setAutoPull(zone, on)
+        autoPull.value = on
+        if (on) viewModelScope.launch(Dispatchers.IO) { Transfers.autoPull(ctx) }
+    }
+
+    fun setRole(zone: String, user: String, role: String) = task {
+        it.setMemberRole(zone, user, role)
+        zones.value = it.zones()
+    }
+
+    fun removeMember(zone: String, user: String) = task {
+        it.removeMember(zone, user)
+        zones.value = it.zones()
+    }
+
+    fun renameZone(zone: String, name: String) = task {
+        it.renameZone(zone, name)
+        zones.value = it.zones()
+    }
+
+    fun setZoneStripGps(zone: String, on: Boolean) = task {
+        it.setZoneStripGps(zone, on)
         zones.value = it.zones()
     }
 
@@ -270,8 +305,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun onVisible() {
         val sz = Core.get() ?: return
         if (!sz.isSignedIn() || _screen.value == Screen.Setup || _screen.value == Screen.Pending) return
+        health.value = Health.check(ctx)
         viewModelScope.launch(Dispatchers.IO) {
-            sz.startEvents(listener)
+            // In stay-connected mode the service owns the event stream.
+            if (Presence.enabled(ctx)) Presence.start(ctx) else sz.startEvents(listener)
             // Requests that arrived while no push could reach this phone.
             runCatching { sz.incomingRequests() }.getOrDefault(emptyList()).forEach { Transfers.serve(ctx, it) }
         }
@@ -295,7 +332,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onHidden() {
-        Core.get()?.stopEvents()
+        if (!Presence.enabled(ctx)) Core.get()?.stopEvents()
         transferWatch?.cancel()
         transferWatch = null
     }
@@ -316,6 +353,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     zones.value = sz.zones()
                 }
+                Transfers.autoPull(ctx)
             }
         }
     }
@@ -338,6 +376,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setPrefs(p: TransferPrefsRecord) {
         Core.get()?.let { runCatching { it.setTransferPrefs(p) } }
         prefs.value = p
+    }
+
+    fun setPresence(on: Boolean) {
+        Presence.set(ctx, on)
+        if (!on) Core.get()?.let { sz -> viewModelScope.launch(Dispatchers.IO) { sz.startEvents(listener) } }
+        health.value = Health.check(ctx)
     }
 
     fun setUpPush() {

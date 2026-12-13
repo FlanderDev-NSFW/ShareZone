@@ -64,6 +64,12 @@ fn err(m: impl Into<String>) -> CoreError {
 /// Opens an indexed file for reading. Errors are strings because they cross the FFI boundary.
 pub trait FileOpener: Send + Sync {
     fn open(&self, uri: &str) -> Result<std::fs::File, String>;
+
+    /// Hash the file before sending it. Files shared by path can be edited in place after they
+    /// were indexed; then the send fails with "the file changed" instead of sending other bytes.
+    fn verify_before_send(&self) -> bool {
+        false
+    }
 }
 
 /// The URI is a filesystem path (desktop, and Android's share-sheet copies).
@@ -72,6 +78,10 @@ pub struct PathOpener;
 impl FileOpener for PathOpener {
     fn open(&self, uri: &str) -> Result<std::fs::File, String> {
         std::fs::File::open(uri).map_err(|e| e.kind().to_string())
+    }
+
+    fn verify_before_send(&self) -> bool {
+        true
     }
 }
 
@@ -120,11 +130,13 @@ pub struct TransferPrefs {
     pub wifi_only: bool,
     /// Don't send while the battery is low.
     pub pause_on_low_battery: bool,
+    /// Remove GPS data from JPEG photos shared from now on (see [`crate::gps`]).
+    pub strip_gps: bool,
 }
 
 impl Default for TransferPrefs {
     fn default() -> Self {
-        Self { policy: RequestPolicy::OwnAuto, wifi_only: false, pause_on_low_battery: true }
+        Self { policy: RequestPolicy::OwnAuto, wifi_only: false, pause_on_low_battery: true, strip_gps: false }
     }
 }
 
@@ -313,6 +325,7 @@ impl Transfers {
             policy: s.get_str(kv::POLICY)?.and_then(|p| RequestPolicy::parse(&p)).unwrap_or(d.policy),
             wifi_only: flag(kv::WIFI_ONLY, d.wifi_only)?,
             pause_on_low_battery: flag(kv::LOW_BATTERY, d.pause_on_low_battery)?,
+            strip_gps: flag(crate::gps::PREF_KEY, d.strip_gps)?,
         })
     }
 
@@ -322,6 +335,7 @@ impl Transfers {
         s.set(kv::POLICY, p.policy.as_str().as_bytes())?;
         s.set(kv::WIFI_ONLY, b(p.wifi_only))?;
         s.set(kv::LOW_BATTERY, b(p.pause_on_low_battery))?;
+        s.set(crate::gps::PREF_KEY, b(p.strip_gps))?;
         Ok(())
     }
 
@@ -492,6 +506,7 @@ impl Transfers {
             return Err(err("this device is the entry's source"));
         }
         self.go_online().await?;
+        self.core.store().record_pull_attempt(entry)?;
         let info = match self.core.api().create_request(entry).await {
             Err(ApiError::Http { status: 409, .. }) => {
                 // A request from an earlier run is still open: close it and ask again.
@@ -826,6 +841,9 @@ impl Transfers {
             self.phase(id, Phase::Failed("declined".into()));
             return Ok(ServeOutcome::NotSent("declined".into()));
         }
+        if !self.unchanged(&local).await {
+            return refuse("the file changed on the other device since it was shared").await;
+        }
         if info.status != RequestStatus::Accepted {
             api.decide_request(id, true).await?;
         }
@@ -842,6 +860,23 @@ impl Transfers {
                 Ok(ServeOutcome::NotSent(e))
             }
         }
+    }
+
+    /// For openers that ask for it (files shared by path): is the file still what was indexed?
+    /// Unreadable files count as unchanged here; opening them fails with its own reason later.
+    async fn unchanged(&self, local: &LocalFile) -> bool {
+        let (true, Some(want)) = (self.opener.verify_before_send(), local.hash) else { return true };
+        let (opener, uri, size, stripped) = (self.opener.clone(), local.file.uri.clone(), local.file.size, local.gps_stripped);
+        tokio::task::spawn_blocking(move || {
+            let Ok(f) = opener.open(&uri) else { return true };
+            let hashed = if stripped { crate::gps::hash_stripped(std::io::BufReader::new(f)) } else { sharezone_crypto::hash::blake3_reader(std::io::BufReader::new(f)) };
+            match hashed {
+                Ok((got, len)) => got == want && len == size,
+                Err(_) => true,
+            }
+        })
+        .await
+        .unwrap_or(true)
     }
 
     async fn send_file(self: &Arc<Self>, info: &RequestInfo, local: &LocalFile) -> Result<(), String> {
@@ -873,11 +908,21 @@ impl Transfers {
         if offset > len {
             return Err("bad resume offset".into());
         }
-        f.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.kind().to_string())?;
         write_msg(&mut send, &Header { size: len }).await?;
         let mut done = offset;
         let mut reported = done;
         self.update(id, |t| t.done = done);
+        if local.gps_stripped {
+            // The published variant: the head with its GPS data removed, then the rest as is.
+            let mut head = vec![0u8; crate::gps::HEAD.min(len as usize)];
+            f.read_exact(&mut head).await.map_err(|e| format!("reading the file: {}", e.kind()))?;
+            crate::gps::strip_jpeg_head(&mut head);
+            if (done as usize) < head.len() {
+                send.write_all(&head[done as usize..]).await.map_err(|e| format!("connection lost: {e}"))?;
+                done = head.len() as u64;
+            }
+        }
+        f.seek(std::io::SeekFrom::Start(done)).await.map_err(|e| e.kind().to_string())?;
         let mut buf = vec![0u8; 64 * 1024];
         while done < len {
             if self.is_cancelled(id) {
