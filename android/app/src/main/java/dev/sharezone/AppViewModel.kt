@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -25,6 +26,8 @@ import uniffi.sharezone_ffi.ZoneRecord
 
 sealed interface Screen {
     data object Setup : Screen
+    /** Signed in, but the server hasn't said yet whether this phone is approved. */
+    data object Connecting : Screen
     data object Pending : Screen
     data object Home : Screen
     data class Zone(val id: String) : Screen
@@ -38,7 +41,7 @@ enum class SignOut { Checking, Normal, OnlyDevice, Offline }
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
 
-    private val _screen = MutableStateFlow<Screen>(Screen.Setup)
+    private val _screen = MutableStateFlow<Screen>(if (signedIn()) Screen.Connecting else Screen.Setup)
     val screen: StateFlow<Screen> = _screen.asStateFlow()
     val busy = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
@@ -60,6 +63,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val health = MutableStateFlow<Health.State?>(null)
     val autoPull = MutableStateFlow(false)
     val userId: String? get() = Core.get()?.let { runCatching { it.userId() }.getOrNull() }
+    /** On [Screen.Connecting]: the last attempt failed, the next one follows by itself. */
+    val unreachable = MutableStateFlow(false)
+    private var connecting: Job? = null
     private var pendingPoll: Job? = null
     private var transferWatch: Job? = null
     private var syncSoon: Job? = null
@@ -71,6 +77,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         is SzException.Other -> e.msg
         else -> e.message ?: e.javaClass.simpleName
     }
+
+    private fun signedIn() = Core.get()?.isSignedIn() == true
+
+    /** No answer from ShareZone itself: no connection, or only a proxy in front of it answers. */
+    private fun isUnreachable(e: Throwable) =
+        e is SzException.Network || (e is SzException.Server && e.status >= 500u)
 
     /** Run [block] off the main thread with a busy indicator; errors become a message. */
     private fun task(block: suspend (ShareZone) -> Unit) {
@@ -93,19 +105,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _screen.value = Screen.Setup
             return
         }
-        task {
-            when (it.deviceState()) {
-                "active" -> {
-                    if (_screen.value == Screen.Setup || _screen.value == Screen.Pending) _screen.value = Screen.Home
-                    refresh()
-                    Transfers.registerPush(ctx)
-                    onVisible()
+        if (_screen.value == Screen.Setup) _screen.value = Screen.Connecting
+        connecting?.cancel()
+        connecting = viewModelScope.launch {
+            while (isActive) {
+                busy.value = true
+                val state = try {
+                    withContext(Dispatchers.IO) { sz.deviceState() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (_screen.value != Screen.Connecting) {
+                        message.value = describe(e)
+                        return@launch
+                    }
+                    if (!isUnreachable(e)) {
+                        message.value = describe(e)
+                        _screen.value = Screen.Setup
+                        return@launch
+                    }
+                    null
+                } finally {
+                    busy.value = false
                 }
-                "pending" -> showPending()
-                else -> {
-                    message.value = "This device was revoked. Sign in again."
-                    signOut(anyway = true)
+                if (state != null) {
+                    unreachable.value = false
+                    arrived(state)
+                    return@launch
                 }
+                unreachable.value = true
+                delay(5000)
+            }
+        }
+    }
+
+    private fun arrived(state: String) {
+        when (state) {
+            "active" -> {
+                if (_screen.value == Screen.Connecting || _screen.value == Screen.Pending) _screen.value = Screen.Home
+                refresh()
+                Transfers.registerPush(ctx)
+                onVisible()
+            }
+            "pending" -> showPending()
+            else -> {
+                message.value = "This device was revoked. Sign in again."
+                signOut(anyway = true)
             }
         }
     }
@@ -198,9 +243,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val sz = Core.get() ?: return
         signOutQuestion.value = SignOut.Checking
         viewModelScope.launch(Dispatchers.IO) {
-            val only = runCatching { sz.isOnlyDevice() }.getOrNull()
+            val meaning = runCatching { sz.isOnlyDevice() }.fold(
+                { only -> if (only) SignOut.OnlyDevice else SignOut.Normal },
+                { e -> if (isUnreachable(e)) SignOut.Offline else SignOut.Normal },
+            )
             // Unless it was cancelled meanwhile.
-            signOutQuestion.compareAndSet(SignOut.Checking, if (only == true) SignOut.OnlyDevice else SignOut.Normal)
+            signOutQuestion.compareAndSet(SignOut.Checking, meaning)
         }
     }
 
@@ -355,7 +403,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** The app is in front: live events, open requests, transfer progress. */
     fun onVisible() {
         val sz = Core.get() ?: return
-        if (!sz.isSignedIn() || _screen.value == Screen.Setup || _screen.value == Screen.Pending) return
+        if (!sz.isSignedIn() || _screen.value in listOf(Screen.Setup, Screen.Connecting, Screen.Pending)) return
         health.value = Health.check(ctx)
         viewModelScope.launch(Dispatchers.IO) {
             // In stay-connected mode the service owns the event stream.
@@ -383,6 +431,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onHidden() {
+        connecting?.cancel() // MainActivity starts it again
         if (!Presence.enabled(ctx)) Core.get()?.stopEvents()
         transferWatch?.cancel()
         transferWatch = null
@@ -403,6 +452,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         sz.syncAll()
                     }
                     zones.value = sz.zones()
+                    // Someone in a zone may have started over.
+                    loadIdentities(sz)
                 }
                 Transfers.autoPull(ctx)
             }

@@ -123,6 +123,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
         Box(Modifier.padding(pad).fillMaxSize().imePadding()) {
             when (val s = screen) {
                 Screen.Setup -> SetupScreen(vm)
+                Screen.Connecting -> ConnectingScreen(vm)
                 Screen.Pending -> PendingScreen(vm)
                 Screen.Home -> HomeScreen(vm, onRequestAccess)
                 is Screen.Zone -> ZoneScreen(vm, s.id)
@@ -165,6 +166,23 @@ fun SetupScreen(vm: AppViewModel) {
             modifier = Modifier.fillMaxWidth(),
         ) { Text(if (mode == 0) "Sign in" else "Create account") }
     }
+}
+
+/** Signed in, waiting for the server's first answer. Nothing to fill in here. */
+@Composable
+fun ConnectingScreen(vm: AppViewModel) {
+    val unreachable by vm.unreachable.collectAsStateWithLifecycle()
+    Column(Modifier.padding(24.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!unreachable) {
+            Text("Connecting…", style = MaterialTheme.typography.bodyLarge)
+        } else {
+            Text("Can't reach the server", style = MaterialTheme.typography.headlineSmall)
+            Text("You're still signed in to ${Core.server() ?: "your server"}. ShareZone keeps trying and opens as soon as it answers.")
+            Button(onClick = vm::start) { Text("Try again now") }
+            TextButton(onClick = vm::askSignOut) { Text("Sign out of this device") }
+        }
+    }
+    SignOutDialog(vm)
 }
 
 @Composable

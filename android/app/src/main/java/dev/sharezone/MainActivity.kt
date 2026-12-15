@@ -68,7 +68,9 @@ class MainActivity : ComponentActivity() {
         // All files access was just granted or withdrawn: watch MediaStore.Files too, or stop.
         if (access.allFiles != vm.access.value.allFiles) Work.armIndex(this, androidx.work.ExistingWorkPolicy.REPLACE)
         vm.access.value = access
-        if (vm.screen.value != Screen.Setup && vm.screen.value != Screen.Pending) {
+        if (vm.screen.value == Screen.Connecting) {
+            vm.start()
+        } else if (vm.screen.value != Screen.Setup && vm.screen.value != Screen.Pending) {
             vm.refresh()
             vm.onVisible()
         }

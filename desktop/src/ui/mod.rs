@@ -15,7 +15,7 @@ use gpui::{
     Stateful, Task, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use sharezone_core::transfer::{Direction, Phase};
-use sharezone_core::{CachedEntry, NewIdentity, OwnDevice, RequestPolicy, Transfer, TransferPrefs};
+use sharezone_core::{CachedEntry, CoreError, NewIdentity, OwnDevice, RequestPolicy, Transfer, TransferPrefs};
 use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, KeyStorage, Paths, Role, Status, WatchState};
 use sharezone_desktop::platform;
 use sharezone_proto::{CreateInviteReq, DeviceState, EntryId, GlobalRole, Platform, RequestId, UserId, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
@@ -718,9 +718,14 @@ impl Root {
     /// Ask before signing out; what it means depends on whether there is another device.
     fn ask_sign_out(&mut self, cx: &mut Context<Self>) {
         self.confirm_signout = true;
+        self.signout_offline = false;
         self.only_device = None;
         let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
-        self.run(cx, async move { Ok(core.is_only_device().await.ok()) }, |this, only, _| this.only_device = only);
+        self.run(cx, async move { Ok(core.is_only_device().await) }, |this, only, _| match only {
+            Ok(only) => this.only_device = Some(only),
+            Err(CoreError::Api(e)) if e.is_unreachable() => this.signout_offline = this.confirm_signout,
+            Err(_) => {}
+        });
     }
 
     /// Sign out: tell the server, wipe the local state and start over in a fresh process (the

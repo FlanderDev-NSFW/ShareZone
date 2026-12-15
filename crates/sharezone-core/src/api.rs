@@ -24,6 +24,12 @@ impl ApiError {
             _ => None,
         }
     }
+
+    /// No answer from ShareZone itself: no connection, or only a proxy in front of it answers
+    /// (Cloudflare reports a server that is switched off as a 5xx).
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::Http { status: 500.., .. })
+    }
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
