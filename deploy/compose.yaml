@@ -12,8 +12,9 @@ services:
     restart: unless-stopped
 
   server:
-    build: .
-    image: sharezone-server:local
+    # The version is in .env next to this file.
+    image: ghcr.io/flanderdev-nsfw/sharezone-server:${SZ_VERSION:-latest}
+    init: true # stops at once when asked to
     environment:
       SZ_LOG: "info,tower_http=warn"
       # Post wake-ups over the Docker network instead of out through Cloudflare and back.

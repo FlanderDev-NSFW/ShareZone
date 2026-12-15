@@ -20,13 +20,13 @@ Everything is on the [releases page](https://github.com/FlanderDev-NSFW/ShareZon
 | Android | `ShareZone-<version>.apk` | Open it on the phone (64-bit ARM). For requests while the app is closed, also install [ntfy](https://ntfy.sh). |
 | Linux | `ShareZone-<version>-linux-x86_64.tar.gz` | Unpack, run `tools/install-desktop.sh` (no root needed). |
 | Windows | `ShareZone-Setup-<version>.exe` | Run it. It isn't signed, so Windows warns first. |
-| Server | `sharezone-server-<version>-linux-arm64.tar.gz` | See below. |
+| Server | `sharezone-server-<version>.tar.gz`, or the image `ghcr.io/flanderdev-nsfw/sharezone-server` | See below. |
 
 The apps suggest the author's own server, which only people with an invite can use. Enter the address of yours instead.
 
 ## Run your own server
 
-You need a 64-bit ARM Linux machine with Docker, such as a Raspberry Pi 4 or 5, and two public HTTPS names that lead to it, for example through a Cloudflare tunnel:
+You need a 64-bit Linux machine with Docker, such as a Raspberry Pi 4 or 5 or any PC, and two public HTTPS names that lead to it, for example through a Cloudflare tunnel:
 
 | Name (example) | Goes to | For |
 |---|---|---|
@@ -34,13 +34,13 @@ You need a 64-bit ARM Linux machine with Docker, such as a Raspberry Pi 4 or 5, 
 | `push.example.org` | `127.0.0.1:62550` | Waking phones (ntfy) |
 
 1. Unpack the server archive and replace `push.flander.dev` with your own name in both places in `compose.yaml`.
-2. Run `sudo docker compose up -d --build` there, or `SZ_DEPLOY_HOST=<ssh host> ./deploy.sh` from another computer.
+2. Run `sudo docker compose up -d` there, or `SZ_DEPLOY_HOST=<ssh host> ./deploy.sh` from another computer.
 3. The first start writes a one-time invite for the administrator to the log: `sudo docker compose logs server`. Use it in an app under "I have an invite".
 4. On phones, set your push name as the default server in the ntfy app.
 
 Back up the Docker volume `server-data`. If someone has lost all their devices, `sudo docker compose exec server sharezone-server reset-devices <username>` lets them sign in again.
 
-For other processors, build the server yourself with `cargo build --release -p sharezone-server`.
+To update, change the version in `.env` and run `sudo docker compose up -d` again. The changelog says when `compose.yaml` changes too.
 
 ## Build and contribute
 

@@ -2,7 +2,7 @@ name: Rust toolchain and crate cache
 description: The Rust version the project is built with, downloaded crates from the cache, and the ~/.sharezone-env the scripts in tools/ read.
 inputs:
   target:
-    description: Extra Rust target
+    description: Extra Rust targets, separated by spaces
     default: ""
 runs:
   using: composite
@@ -14,7 +14,7 @@ runs:
       run: |
         rustup toolchain install 1.100.1 --profile minimal --no-self-update
         rustup default 1.100.1
-        if [[ -n "$TARGET" ]]; then rustup target add "$TARGET"; fi
+        if [[ -n "$TARGET" ]]; then rustup target add $TARGET; fi
         cat > ~/.sharezone-env <<ENV
         export JAVA_HOME="$JAVA_HOME_21_X64"
         export ANDROID_HOME="$ANDROID_HOME"

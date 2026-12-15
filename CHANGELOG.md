@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2
+
+Only the server changes; the apps are the same as 0.4.1.
+
+- **Server:** comes as a finished Docker image for ARM and PC processors, `ghcr.io/flanderdev-nsfw/sharezone-server`. The server archive now holds just the setup around it.
+- **Server:** restarts take a second instead of ten.
+
+Updating a server set up from the 0.4.1 archive: use the new `compose.yaml` and `.env`, put your own push name back in, and run `docker compose up -d`. Your data stays.
+
 ## 0.4.1
 
 The first public release, under the GNU AGPL 3.0.
