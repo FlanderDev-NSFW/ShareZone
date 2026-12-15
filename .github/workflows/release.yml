@@ -97,7 +97,8 @@ jobs:
       - name: cargo-ndk
         run: cargo install -q --locked cargo-ndk@4.1.2
       - name: Build
-        run: tools/build-android.sh --release --unsigned
+        # Twice if need be: Gradle gives up when a repository is out of reach for a moment.
+        run: tools/build-android.sh --release --unsigned || { sleep 60; tools/build-android.sh --release --unsigned; }
       - name: Collect
         run: mkdir out && cp android/app/build/outputs/apk/release/app-release-unsigned.apk "out/ShareZone-$(tools/version.sh)-unsigned.apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
