@@ -103,3 +103,24 @@ fn unmounted_folder_keeps_its_files() {
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(live(&e, f), vec![a]);
 }
+
+#[test]
+fn signing_out_leaves_no_state() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::under(d.path());
+    let open = || Engine::open(paths.clone(), "http://127.0.0.1:9", KeySource::Fixed([3; 32]));
+    let e = open().unwrap();
+    let device = e.core.device_id();
+    // As on sign-out: the database is still open, which keeps Windows from deleting it.
+    Engine::wipe(&paths);
+    if cfg!(windows) {
+        assert!(open().is_err(), "the signed-out state is never opened again");
+    }
+    drop(e);
+    // As the next start does.
+    Engine::finish_wipe(&paths).unwrap();
+    assert!(!Engine::has_state(&paths));
+    assert_ne!(open().unwrap().core.device_id(), device, "a new device");
+    Engine::finish_wipe(&paths).unwrap();
+    assert!(Engine::has_state(&paths), "only wiped once");
+}

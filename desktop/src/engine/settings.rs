@@ -1,10 +1,12 @@
-//! Desktop settings, kept in the core's kv table (DESIGN.md §12.1), and the XDG paths.
+//! Desktop settings, kept in the core's kv table (DESIGN.md §12.1), and where the app's
+//! files go.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sharezone_core::store::Store;
+
+use crate::platform;
 
 const KEY: &str = "desktop.settings";
 
@@ -23,14 +25,14 @@ pub struct Folder {
     pub id: String,
     pub path: PathBuf,
     pub role: Role,
-    /// `st_dev` when the folder was added. A different device means an unmounted or replaced
+    /// The filesystem (`st_dev`, volume serial number) when the folder was added. A different device means an unmounted or replaced
     /// folder, which must not be reconciled (§12.2).
     pub dev: u64,
 }
 
 impl Folder {
     pub fn new(path: PathBuf, role: Role) -> Option<Self> {
-        let dev = std::fs::metadata(&path).ok().filter(|m| m.is_dir())?.dev();
+        let dev = platform::volume_of(&path).filter(|_| path.is_dir())?;
         Some(Self { id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(), path, role, dev })
     }
 
@@ -40,7 +42,7 @@ impl Folder {
 
     /// Present, a directory, and still on the same device.
     pub fn available(&self) -> bool {
-        std::fs::metadata(&self.path).is_ok_and(|m| m.is_dir() && m.dev() == self.dev)
+        self.path.is_dir() && platform::volume_of(&self.path) == Some(self.dev)
     }
 }
 
@@ -52,7 +54,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// XDG Pictures, Videos and Download (localized names come from `user-dirs.dirs`). A
+    /// The user's Pictures, Videos and Download folders (wherever they were moved or whatever
+    /// they are called: `user-dirs.dirs` on Linux, known folders on Windows). A
     /// profile under one folder ([`Paths::under`]) watches its own `Pictures`, `Videos` and
     /// `Download` instead, never the user's.
     pub fn defaults(paths: &Paths) -> Self {
@@ -97,7 +100,7 @@ impl Settings {
     }
 }
 
-/// Where the desktop app keeps its files (XDG base directories).
+/// Where the desktop app keeps its files.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub data: PathBuf,
@@ -109,7 +112,17 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn xdg() -> Self {
+    /// `%LOCALAPPDATA%\\ShareZone`: not the roaming folder, the device key belongs to this
+    /// computer.
+    #[cfg(windows)]
+    pub fn user() -> Self {
+        let root = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("ShareZone");
+        Self { data: root.join("data"), config: root.join("config"), state: root.join("logs"), runtime: root, media_root: None }
+    }
+
+    /// XDG base directories.
+    #[cfg(not(windows))]
+    pub fn user() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         Self {
             data: dirs::data_dir().unwrap_or_else(|| home.join(".local/share")).join("sharezone"),
@@ -134,6 +147,7 @@ impl Paths {
         self.config.join("server")
     }
 
+    /// Where the running instance listens (on Windows the name of its pipe is derived from this).
     pub fn socket(&self) -> PathBuf {
         self.runtime.join("sharezone.sock")
     }

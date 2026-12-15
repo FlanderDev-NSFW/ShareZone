@@ -1,11 +1,16 @@
-//! `sharezone`: the Linux desktop app (DESIGN.md §12). One process: window, tray, engine.
+//! `sharezone`: the desktop app for Linux and Windows (DESIGN.md §12). One process: window,
+//! tray, engine.
 //!
 //!     sharezone                 open the window (or bring the running one to the front)
 //!     sharezone --background    start in the tray (autostart)
 //!     sharezone --share FILE…   share files (asks which zone); bare FILE arguments too
-//!     sharezone --no-keyring    keep the device key without the Secret Service
+//!     sharezone --quit          ask the running one to exit
+//!     sharezone --no-keyring    keep the device key without the keyring / Credential Manager
 //!
 //! `SHAREZONE_HOME=<dir>` keeps all state under one folder (a second profile, tests).
+
+// A window program: no console opens with it (a terminal it was started from still gets output).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod ui;
 
@@ -25,19 +30,25 @@ use ui::{Root, UiMsg, tray};
 struct Args {
     background: bool,
     no_keyring: bool,
+    quit: bool,
+    /// Restarted after signing out: the process to wait for.
+    after: Option<u32>,
     share: Vec<PathBuf>,
 }
 
 fn args() -> Args {
-    let mut a = Args { background: false, no_keyring: false, share: Vec::new() };
+    let mut a = Args { background: false, no_keyring: false, quit: false, after: None, share: Vec::new() };
     let mut sharing = false;
-    for arg in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--background") => a.background = true,
             Some("--no-keyring") => a.no_keyring = true,
+            Some("--quit") => a.quit = true,
+            Some("--after") => a.after = args.next().and_then(|p| p.to_str()?.parse().ok()),
             Some("--share") => sharing = true,
             Some("--help" | "-h") => {
-                println!("usage: sharezone [--background] [--no-keyring] [--share FILE…]");
+                println!("usage: sharezone [--background | --quit] [--no-keyring] [--share FILE…]");
                 std::process::exit(0);
             }
             // Files from a launcher ("Open with ShareZone", %F) are shared like --share.
@@ -71,35 +82,47 @@ fn init_logging(paths: &Paths) {
 
 fn main() -> anyhow::Result<()> {
     let args = args();
-    let paths = std::env::var_os("SHAREZONE_HOME").map(|h| Paths::under(Path::new(&h))).unwrap_or_else(Paths::xdg);
+    let paths = std::env::var_os("SHAREZONE_HOME").filter(|h| !h.is_empty()).map(|h| Paths::under(Path::new(&h))).unwrap_or_else(Paths::user);
     paths.create()?;
+    if let Some(pid) = args.after {
+        platform::wait_for_exit(pid);
+    }
     init_logging(&paths);
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiMsg>();
-    let request = if args.share.is_empty() { Request::Show } else { Request::Share(args.share.clone()) };
+    let request = match (args.quit, args.share.is_empty()) {
+        (true, _) => Request::Quit,
+        (_, true) => Request::Show,
+        _ => Request::Share(args.share.clone()),
+    };
     let from_others = ui_tx.clone();
     let Some(_instance) = platform::single_instance(&paths.socket(), &request, move |r| {
         let _ = from_others.send(match r {
             Request::Show => UiMsg::Show,
             Request::Share(p) => UiMsg::Share(p),
+            Request::Quit => UiMsg::Quit,
         });
     })?
     else {
         // Handed over to the running instance.
         return Ok(());
     };
+    if args.quit {
+        return Ok(()); // nothing was running
+    }
     tracing::info!("starting (version {})", env!("CARGO_PKG_VERSION"));
 
     let keys = if args.no_keyring { KeySource::Plain } else { KeySource::Keyring };
+    let wiped = Engine::finish_wipe(&paths);
     // Without a database there is nothing to open yet: the keyring is first used at sign-in.
-    let saved = Engine::saved_server(&paths).filter(|_| Engine::has_state(&paths));
+    let saved = Engine::saved_server(&paths).filter(|_| Engine::has_state(&paths) && wiped.is_ok());
     let (engine, startup_error): (Option<Arc<Engine>>, Option<String>) = match saved {
-        None => (None, None),
+        None => (None, wiped.err().map(|e| e.to_string())),
         Some(server) => match Engine::open(paths.clone(), &server, keys) {
             Ok(e) => (Some(e), None),
             Err(e) => {
                 tracing::error!("opening the device state failed: {e}");
-                (None, Some(format!("Couldn't open this computer's ShareZone data: {e}. If the keyring is locked, unlock it and start ShareZone again.")))
+                (None, Some(format!("Couldn't open this computer's ShareZone data: {e}. If {} is locked, unlock it and start ShareZone again.", platform::KEY_STORE)))
             }
         },
     };
@@ -112,6 +135,7 @@ fn main() -> anyhow::Result<()> {
         let _ = platform::set_autostart(e.settings().autostart);
     }
 
+    platform::register_app();
     let (tray_tx, tray_rx) = watch::channel(tray::TrayState::default());
     let tray_ok = tray::spawn(ui_tx.clone(), tray_rx);
     let background = args.background && signed_in && tray_ok;
@@ -144,7 +168,8 @@ fn main() -> anyhow::Result<()> {
                 cx.update(|cx| match m {
                     UiMsg::Show => ui::show_window(&r, cx),
                     UiMsg::Quit => {
-                        let _ = std::fs::remove_file(&socket);
+                        platform::release_instance(&socket);
+                        tray::remove();
                         cx.quit();
                     }
                     m @ UiMsg::Share(_) => {

@@ -32,6 +32,9 @@ pub use settings::{Folder, Paths, Role, Settings};
 const SETTLE: Duration = Duration::from_secs(2);
 /// Deletes are reconciled a little later, so a rename's second half arrives first.
 const DELETE_DELAY: Duration = Duration::from_secs(4);
+/// How soon files that couldn't be hashed are tried again; doubled each time, up to the maximum.
+const HASH_RETRY: Duration = Duration::from_secs(5);
+const HASH_RETRY_MAX: Duration = Duration::from_secs(600);
 const SYNC_DELAY: Duration = Duration::from_secs(5);
 const SYNC_EVERY: Duration = Duration::from_secs(15 * 60);
 const WALK_EVERY: Duration = Duration::from_secs(3 * 3600);
@@ -42,7 +45,7 @@ const WALK_OVERLAP_MS: i64 = 5 * 60 * 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchState {
     Watching,
-    /// inotify couldn't watch it (the reason is shown): walked every 5 minutes instead.
+    /// The system couldn't watch it (the reason is shown): walked every 5 minutes instead.
     Polling(String),
     /// Missing or unmounted: skipped, and its files are kept.
     Missing,
@@ -99,7 +102,7 @@ const PAUSED_KEY: &str = "desktop.paused";
 /// Where the key that wraps the device seed comes from.
 #[derive(Debug, Clone, Copy)]
 pub enum KeySource {
-    /// The Secret Service (normal use).
+    /// The system's key store (normal use).
     Keyring,
     /// A given key (tests: never touch the user's keyring).
     Fixed([u8; 32]),
@@ -128,6 +131,7 @@ impl Engine {
     /// keyring: that is an error to retry.
     pub fn open(paths: Paths, server: &str, keys: KeySource) -> anyhow::Result<Arc<Self>> {
         paths.create()?;
+        Self::finish_wipe(&paths)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("sharezone").build()?;
         let host = keys::host_of(server);
         let wrapper = match keys {
@@ -168,9 +172,32 @@ impl Engine {
     /// keyring entry, which only wraps whatever seed the next database holds.
     pub fn wipe(paths: &Paths) {
         let db = paths.db();
+        let mut left = false;
         for p in [db.clone(), db.with_extension("db-wal"), db.with_extension("db-shm")] {
-            let _ = std::fs::remove_file(&p);
+            left |= std::fs::remove_file(&p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
         }
+        // Windows doesn't delete open files: the next start does it (`finish_wipe`).
+        let marker = Self::wipe_marker(paths);
+        if left {
+            let _ = std::fs::write(marker, b"");
+        } else {
+            let _ = std::fs::remove_file(marker);
+        }
+    }
+
+    fn wipe_marker(paths: &Paths) -> PathBuf {
+        paths.data.join("wipe-pending")
+    }
+
+    /// Finish a [`Engine::wipe`] that couldn't delete the open database. Call before opening.
+    pub fn finish_wipe(paths: &Paths) -> std::io::Result<()> {
+        if Self::wipe_marker(paths).exists() {
+            Self::wipe(paths);
+            if Self::wipe_marker(paths).exists() {
+                return Err(std::io::Error::other("the signed-out state couldn't be deleted: another program has it open"));
+            }
+        }
+        Ok(())
     }
 
     /// Whether this profile has device state (a database) at all.
@@ -268,6 +295,9 @@ struct Background {
     next_sync: Instant,
     next_walk: Instant,
     next_poll: Instant,
+    /// Files that couldn't be hashed (locked by another program, or just moved): try again.
+    prepare_due: Option<Instant>,
+    prepare_retry: Duration,
     notified_devices: HashSet<String>,
 }
 
@@ -289,6 +319,8 @@ impl Background {
             next_sync: now + SYNC_EVERY,
             next_walk: now + WALK_EVERY,
             next_poll: now + POLL_EVERY,
+            prepare_due: None,
+            prepare_retry: HASH_RETRY,
             notified_devices: HashSet::new(),
         }
     }
@@ -367,7 +399,7 @@ impl Background {
                         self.polled.insert(f.id.clone());
                         WatchState::Polling(match err.kind {
                             notify::ErrorKind::MaxFilesWatch => "too many folders to watch live (raise fs.inotify.max_user_watches)".into(),
-                            _ => format!("can't watch live: {err}"),
+                            _ => format!("can't watch live: {}", err),
                         })
                     }
                 }
@@ -468,6 +500,10 @@ impl Background {
                         continue;
                     }
                     if path.is_dir() {
+                        // Windows reports a folder as modified whenever something in it changes.
+                        if matches!(ev.kind, EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any)) {
+                            continue;
+                        }
                         // A folder renamed or moved in: its files must get their new paths
                         // before the reconcile that the rename's other half scheduled.
                         self.pend_tree(path, now);
@@ -501,6 +537,11 @@ impl Background {
             match p.snapshot {
                 Some((len, mtime, seen)) if (len, mtime) == cur => {
                     if now.duration_since(seen) >= Duration::from_secs(1) {
+                        // Windows gives a file its final size before the copy is done.
+                        if crate::platform::being_written(path) {
+                            (p.last_event, p.snapshot) = (now, None);
+                            return true;
+                        }
                         ready.push(path.clone());
                         false
                     } else {
@@ -519,6 +560,7 @@ impl Background {
             let new = tokio::task::spawn_blocking(move || jobs.iter().filter(|(f, p)| scan::record_one(e.core.store(), f, p)).count()).await.unwrap_or(0);
             if new > 0 {
                 tracing::info!("detected {new} new file(s)");
+                self.prepare_retry = HASH_RETRY;
                 self.prepare().await;
                 self.sync_due.get_or_insert(Instant::now() + SYNC_DELAY);
             }
@@ -537,6 +579,9 @@ impl Background {
         }
         if now >= self.next_walk {
             self.catch_up().await;
+        }
+        if self.prepare_due.is_some_and(|t| t <= now) {
+            self.prepare().await;
         }
         if now >= self.next_poll {
             self.next_poll = now + POLL_EVERY;
@@ -559,9 +604,18 @@ impl Background {
     }
 
     /// Hash and thumbnail new files (blocking threads).
-    async fn prepare(&self) {
+    async fn prepare(&mut self) {
         let e = self.e.clone();
-        let _ = tokio::task::spawn_blocking(move || prepare_files(&e.core)).await;
+        let p = tokio::task::spawn_blocking(move || prepare_files(&e.core)).await.unwrap_or_default();
+        if p.later == 0 {
+            (self.prepare_due, self.prepare_retry) = (None, HASH_RETRY);
+        } else {
+            self.prepare_due = Some(Instant::now() + self.prepare_retry);
+            self.prepare_retry = (self.prepare_retry * 2).min(HASH_RETRY_MAX);
+        }
+        if p.done > 0 {
+            self.sync_due.get_or_insert(Instant::now() + SYNC_DELAY);
+        }
     }
 
     async fn sync(&mut self) {
@@ -653,19 +707,26 @@ pub(crate) fn short(e: impl std::fmt::Display) -> String {
     if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Prepared {
+    pub done: usize,
+    /// Left for another try.
+    pub later: usize,
+}
+
 /// Hash (and thumbnail) every indexed file that has no hash yet; hashing queues publications.
-pub fn prepare_files(core: &Core) -> usize {
+pub fn prepare_files(core: &Core) -> Prepared {
     let store = core.store();
-    let mut done = 0;
+    let mut r = Prepared::default();
     let mut tried = HashSet::new();
     loop {
         // Each file is tried once per call, so a file that keeps failing can't spin this loop.
         let batch: Vec<(i64, String)> = match store.files_needing_hash(256) {
             Ok(b) => b.into_iter().filter(|(id, _)| tried.insert(*id)).take(32).collect(),
-            Err(_) => return done,
+            Err(_) => return r,
         };
         if batch.is_empty() {
-            return done;
+            return r;
         }
         for (id, uri) in batch {
             let path = Path::new(&uri);
@@ -678,10 +739,14 @@ pub fn prepare_files(core: &Core) -> usize {
                         let _ = store.set_thumbnail(id, &t);
                     }
                     let _ = store.set_hash_variant(id, &h, stripped);
-                    done += 1;
+                    r.done += 1;
                 }
+                // Another program has it open exclusively; or it was moved, or its disk removed,
+                // since it was found. Whether it is really gone is for the reconcile to say,
+                // which follows renames and knows about missing disks.
+                Err(err) if crate::platform::is_locked(&err) || err.kind() == std::io::ErrorKind::NotFound => r.later += 1,
                 Err(_) => {
-                    // Gone or unreadable: drop it from the index so it isn't retried forever.
+                    // Unreadable: drop it from the index so it isn't retried forever.
                     if let Ok(Some(f)) = store.local_file(id) {
                         let _ = store.mark_deleted(&f.file.volume, f.file.media_id);
                     }
@@ -715,9 +780,10 @@ pub fn share_paths(core: &Core, zone: &ZoneId, paths: &[PathBuf]) -> usize {
             EntryKind::Other
         };
         let (Some(uri), Some(name)) = (p.to_str(), p.file_name().and_then(|n| n.to_str())) else { continue };
+        let Some((media_id, _)) = files::identity(p, &m) else { continue };
         let f = DetectedFile {
             volume: SHARED_VOLUME.into(),
-            media_id: files::identity(&m).0,
+            media_id,
             uri: uri.into(),
             name: name.into(),
             size,

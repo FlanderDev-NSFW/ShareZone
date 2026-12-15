@@ -2,15 +2,14 @@
 //! notifications, and suspend handling. The transfer engine itself is the core's.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_lite::StreamExt;
 use sharezone_core::events::{self, StreamEvent};
 use sharezone_core::{Conditions, ServeOutcome, transfer::Phase};
 use sharezone_proto::{EventKind, RequestId};
 use tokio::sync::mpsc;
 
 use super::{Cmd, Engine};
+use crate::platform;
 
 /// Keep the WebSocket open while the app runs: serve requests, and sync on zone events.
 pub(super) async fn run(e: Arc<Engine>) {
@@ -115,25 +114,7 @@ fn ask(e: &Arc<Engine>, id: RequestId) {
     let who = if t.peer.is_empty() { "Another device".to_string() } else { t.peer.clone() };
     let e = e.clone();
     std::thread::spawn(move || {
-        let shown = notify_rust::Notification::new()
-            .appname("ShareZone")
-            .icon("dev.sharezone.ShareZone")
-            .summary(&format!("{who} wants a file"))
-            .body(&t.name)
-            .action("send", "Send")
-            .action("decline", "Decline")
-            .timeout(notify_rust::Timeout::Never)
-            .show();
-        let Ok(handle) = shown else { return };
-        let mut choice = None;
-        handle.wait_for_action(|a| {
-            choice = match a {
-                "send" => Some(true),
-                "decline" => Some(false),
-                _ => None,
-            }
-        });
-        if let Some(yes) = choice {
+        if let Some(yes) = platform::ask(&format!("{who} wants a file"), &t.name) {
             let e2 = e.clone();
             e.spawn(async move {
                 if let Err(why) = decide(&e2, id, yes).await {
@@ -144,59 +125,27 @@ fn ask(e: &Arc<Engine>, id: RequestId) {
     });
 }
 
-/// The machine's situation for the request policy: metered network (NetworkManager) and a low
-/// battery (≤ 15 % and discharging). Unknown counts as "no".
+/// The machine's situation for the request policy: metered network and a low battery (≤ 15 %
+/// and discharging). Unknown counts as "no".
 pub async fn conditions() -> Conditions {
-    Conditions { metered: metered().await, low_battery: low_battery() }
+    Conditions { metered: platform::metered().await, low_battery: platform::low_battery() }
 }
 
-async fn metered() -> bool {
-    let probe = async {
-        let conn = zbus::Connection::system().await.ok()?;
-        let nm = zbus::Proxy::new(&conn, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager").await.ok()?;
-        nm.get_property::<u32>("Metered").await.ok()
-    };
-    // NMMetered: 1 = yes, 3 = guessed yes.
-    matches!(tokio::time::timeout(Duration::from_secs(2), probe).await, Ok(Some(1 | 3)))
-}
-
-fn low_battery() -> bool {
-    let Ok(dir) = std::fs::read_dir("/sys/class/power_supply") else { return false };
-    dir.flatten().any(|d| {
-        let read = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap_or_default().trim().to_string();
-        read("type") == "Battery" && read("status") == "Discharging" && read("capacity").parse::<u32>().is_ok_and(|c| c <= 15)
-    })
-}
-
-/// logind's PrepareForSleep: close connections before suspend; after resume publish the new
-/// address and catch up (the clock-jump check in the background loop stays as a fallback).
+/// Close connections before suspend; after resume publish the new address and catch up (the
+/// clock-jump check in the background loop stays as a fallback).
 async fn watch_sleep(e: Arc<Engine>) {
-    let res: zbus::Result<()> = async {
-        let conn = zbus::Connection::system().await?;
-        let rule = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender("org.freedesktop.login1")
-            .interface("org.freedesktop.login1.Manager")
-            .member("PrepareForSleep")
-            .build()?;
-        let mut signals = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
-        while let Some(msg) = signals.next().await {
-            let Ok(sleeping) = msg?.body().deserialize::<bool>() else { continue };
-            if sleeping {
-                tracing::info!("suspending: closing connections");
-                e.transfers.shutdown().await;
-            } else {
-                tracing::info!("resumed: reconnecting");
-                if let Err(err) = e.transfers.go_online().await {
-                    tracing::warn!("going online after resume: {}", super::short(err));
-                }
-                e.send(Cmd::Resumed);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tokio::spawn(platform::watch_sleep(tx));
+    while let Some(sleeping) = rx.recv().await {
+        if sleeping {
+            tracing::info!("suspending: closing connections");
+            e.transfers.shutdown().await;
+        } else {
+            tracing::info!("resumed: reconnecting");
+            if let Err(err) = e.transfers.go_online().await {
+                tracing::warn!("going online after resume: {}", super::short(err));
             }
+            e.send(Cmd::Resumed);
         }
-        Ok(())
-    }
-    .await;
-    if let Err(err) = res {
-        tracing::info!("no suspend notifications (logind): {err}");
     }
 }

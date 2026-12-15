@@ -1,6 +1,6 @@
 # ShareZone — Design
 
-Status: **draft for review** · 2026-12-12 · M0 spikes passed ([SPIKES.md](SPIKES.md)) · M1 server core deployed (§6.1, §9) · M2 core crates done (§5, §10) · M3 Android detection and listing done (§7, §10) · M6a desktop detection and listing done (§12) · M4 transfers, M5 polish and M6b desktop transfers done (§10)
+Status: **draft for review** · 2026-12-12 · M0 spikes passed ([SPIKES.md](SPIKES.md)) · M1 server core deployed (§6.1, §9) · M2 core crates done (§5, §10) · M3 Android detection and listing done (§7, §10) · M6a desktop detection and listing done (§12) · M4 transfers, M5 polish and M6b desktop transfers done (§10) · M7 Windows desktop built, only tested under Wine so far (§12.6)
 Background research: [reports/Android reactive file detection.md](../reports/Android%20reactive%20file%20detection.md)
 
 ShareZone moves files between your devices without you having to organise anything. Each device quietly notices the files you've just created. Every device in the same **zone** sees a list of them, and any of those devices can request a file. The file then goes straight from one device to the other, through a relay on the Pi only when a direct connection fails, and it is always end-to-end encrypted.
@@ -129,6 +129,8 @@ iroh 1.x gives us, in a single library, LAN direct connections, QUIC hole-punchi
 3. An already-trusted device of the same user confirms it: the phone scans the QR code (full device id); a device without a camera, like the desktop, shows the pending device's code **and** fingerprint to compare with the new screen (64 bits, so a server can't grind a matching key, §11). Either way it signs a **device certificate** `{user_id, device_pubkey, name, created_at}`.
 4. The server stores the certificate. Every device verifies certificate chains back to the user's **first device**, which is trusted on first use and pinned by the other devices and by zone owners.
 
+If **no** active device is left (signed out of the only one, or all lost), there is nobody to approve: see §5.6.
+
 ### 5.2 Zone roster (who is in a zone)
 - The **roster** is an append-only log of signed operations (`add_member(user, role)`, `add_device`, `remove_*`, `set_role`). Each operation is signed by a device of a zone **owner** and chained by hash.
 - The server stores and serves the log, but can't forge entries. Every client verifies it before trusting a peer. A device is in the zone only if the roster lists it **and** it has a valid device certificate.
@@ -158,10 +160,30 @@ iroh 1.x gives us, in a single library, LAN direct connections, QUIC hole-punchi
 The BLAKE3 hash in the metadata lets the receiver check that it got exactly the advertised file.
 
 ### 5.5 What clients verify (M2, `sharezone-core`)
-- **Certificates:** each user's chain is verified back to their self-signed first device, which is pinned on first sight (TOFU). A different anchor later is an error. Every verified device is remembered, so a signer that is revoked afterwards still vouches for certificates it issued.
-- **Roster:** the whole log is replayed with the server's own rules (chain position, `prev_hash`, signature, signer is a certified owner device, last-owner invariants). Op hashes are stored, and a later log must extend the stored prefix, so a server that rewrites history is caught. To verify ops signed by devices that were revoked since, clients fetch `GET /zones/{id}/signers` (all devices, any state, of every user who signed an op).
+- **Certificates:** each user's chain is verified back to their self-signed first device, which is pinned on first sight (TOFU). A different anchor later is an error. The exception is a user who lost all their devices, which needs a confirmation (§5.6). Every verified device is remembered, so a signer that is revoked afterwards still vouches for certificates it issued.
+- **Roster:** the whole log is replayed with the server's own rules (chain position, `prev_hash`, signature, signer is a certified owner device, last-owner invariants). Op hashes are stored, and a later log must extend the stored prefix, so a server that rewrites history is caught. To verify ops signed by devices that were revoked since, and devices certified by one, clients fetch `GET /zones/{id}/signers` (all devices, any state, of every member and every user who signed an op).
 - **Entries:** shown only if the source device is certified and admitted by the verified roster and the blob decrypts under the zone key; anything else is cached with a `problem` and not shown as content. When a new key arrives, entries are re-fetched so earlier undecryptable ones resolve.
 - Server member lists that disagree with the roster are surfaced as warnings (§8).
+
+### 5.6 Starting over: an account without any device left
+Signing out revokes the device. When it was the only one, the next sign-in has nobody to approve it. The server makes a device active when the account has no other active device, so the new device starts a **new chain**: it signs its own certificate, like the very first device did. (Until 2026-12-15 every client refused a second self-signed certificate, so the account was locked out for good.)
+
+The server could also invent such a device, so nobody who already knows the user accepts it silently:
+
+- **A client that pinned the old chain** keeps the pin. The new chain counts as *unconfirmed*: its devices get no zone keys, their keys and entries are ignored. The app shows that Anna started over, with her new **account fingerprint**: the fingerprint of the chain's first device, which all her devices show under Devices. (Not the fingerprint of whichever device she uses: a false first device could certify her real one.) Only if hers is the same does the user confirm, and the pin moves. Everything else in the zone keeps working, unless the new device has changed the roster or the key in the meantime; that waits for the confirmation too.
+- **It's only offered when the old chain is gone**, i.e. the server reports no active device of it. Two living chains are never legitimate and stay an error.
+- **After confirming**, the old chain's devices are **history**: their signatures under roster operations still count (otherwise a zone its owner created could never be verified again), but they can't get or hand out keys or publish, even if the server calls them active again.
+- **If a chain came and went unseen** (started over twice), confirming the newest one takes the skipped ones as history too. The app says how many, because a server could slip in a false one there.
+- **A client that sees the user for the first time** pins the one living chain and takes the dead ones as history. That is the same trust on first use as always: such a server could just as well have shown a single false chain.
+- **The new device itself** is in that position for its own account, so it needs no confirmation.
+
+**Zones after that.** If no other device in the zone holds the current key, nobody can hand it over: an owner device then starts a new key epoch (older entries came from devices that are gone anyway). Otherwise it waits for a member to confirm it and hand over the key; an owner then changes the key once, because the old device still knows the previous one.
+
+**A lost or broken only device** can't revoke itself, so the server still counts it as active and the new one waits for an approval that can't come. The password alone must not be enough to throw out all devices, so this takes the person who runs the server: `sharezone-server reset-devices <username>` revokes all active devices of the account (on the Pi: `sudo docker compose exec server sharezone-server reset-devices <username>`). After that, signing in works as above. The same happened when signing out without a connection, so both apps now keep the sign-in if the server can't be reached, and only drop it when the user insists.
+
+**Tested (2026-12-15):** crypto unit tests for the rules above; `sharezone-core/tests/start_over.rs` against a real server (only device out and in again, twice; owner and member starting over with others in the zone; skipped chains; a member whose first device is gone; the operator's reset; sign-out without a connection; a server that inserts a device of its own into the database); and the desktop app by hand against a local server. The Android screens are built but not yet tried on a phone. All clients in a zone need this version: older ones still refuse a second chain.
+
+Not done: a recovery code to write down. It would spare the others the confirmation, but not the case where it's lost too.
 
 ---
 
@@ -325,6 +347,7 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 | **M5** ✅ | **Polish**. Done 2026-12-13: core unit tests for GPS stripping (both byte orders, junk left alone, hash of the stripped bytes), auto-pull candidates and stale share copies; an end-to-end test (a stripped photo arrives without its latitude, same size, image data untouched; sign-out revokes the device and the owner's phone rotates the zone key); the desktop test's auto-pull step | Onboarding and health screen, OEM guidance, presence-mode switch, auto-pull, All files access toggle, GPS stripping (§6.4); zone admin: remove members, change roles, rename zones (both apps); sign-out revokes its own device, and owners rotate a zone's key when a member's device is revoked (§11) |
 | **M6a** ✅ | **Desktop detection and listing** (§12; independent of M4). Done 2026-12-13: 7 unit tests, 2 watcher integration tests on temp folders, a Secret Service test, and the app driven end to end against a local server with simulated devices (§12.5) | GPUI app with tray and autostart, inotify on the XDG Pictures/Videos/Download folders, Secret Service key storage, listing and publishing, approval by code + fingerprint |
 | **M6b** ✅ | **Desktop transfers** (§12.4). Done 2026-12-13: an end-to-end test of the engine against a real server (§12.5) | Serve and receive through iroh, request notifications, downloads to `Download/ShareZone/`, suspend/resume, file-manager context-menu entry |
+| **M7** 🟡 | **Desktop on Windows** (§12.6). Built 2026-12-15: the same test suites pass as Windows binaries under Wine, and the app and its installer were driven there against a local server. **Not yet run on a real Windows PC** | Platform layer for Windows (tray, toasts, Credential Manager, file ids, cloud placeholders, suspend), cross-build from Linux, per-user installer |
 
 ---
 
@@ -358,7 +381,7 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 
 ---
 
-## 12. Desktop app (Linux, M6)
+## 12. Desktop app (Linux, M6; Windows, M7)
 
 Planned 2026-12-13; **M6a implemented 2026-12-13** (results and what's left in §12.5). Same core, same server, same zones as Android; only detection, key storage, background model and UI differ. Not part of the MVP (§2). It is split so the half without transfers can start before M4.
 
@@ -366,7 +389,7 @@ Planned 2026-12-13; **M6a implemented 2026-12-13** (results and what's left in �
 
 | Area | Decision |
 |---|---|
-| Platforms | Linux x86_64 (aarch64 builds for free), Wayland and X11, GNOME and KDE as the tested desktops. No Windows or macOS in M6 |
+| Platforms | Linux x86_64 (aarch64 builds for free), Wayland and X11, GNOME and KDE as the tested desktops. Windows followed as M7 (§12.6); no macOS |
 | UI toolkit | **GPUI from crates.io, pinned exactly** (`=0.3.x`; 0.3.0 was the first release from the standalone `zed-industries/gpui` repo, 2026-12-09, and releases carry breaking changes). Plain GPUI plus a few own widgets; the text input is adapted from GPUI's input example. No `gpui-component` until it has a release for the pinned GPUI |
 | Crate | `desktop/` = crate `sharezone-desktop` in the workspace. Its library (`engine/`: settings, watching, scanning, thumbnails, key storage, sync loop; `platform.rs`: single instance, autostart, notifications) has **no GPUI code** and is tested on its own; the binary (`main.rs`, `ui/` with the screens, text input and tray) sits on top. Uses `sharezone-core` directly, no FFI |
 | Process model | **One process**: window (GPUI's own executor), tray icon (own thread) and background engine (its own tokio runtime; the UI awaits tokio `JoinHandle`s and `watch` receivers, which work on any executor). Closing the window keeps it running; Quit is in the tray menu. Single instance through a socket in `$XDG_RUNTIME_DIR`: a second launch shows the running window (or hands over files to share) and exits |
@@ -414,7 +437,7 @@ Hashing, thumbnails and publishing reuse the core as on Android: BLAKE3 by strea
 
 ### 12.3 Screens
 
-Same flow as the Android app (§7, M3): setup (sign in, or redeem an invite; server field, pre-filled with the last one), pending approval (QR, code and fingerprint; polls every 3 s), home (zone cards, new zone, a "share N files to which zone?" chooser for handed-over files, and a status strip: key storage, each watched folder's state, tray, last sync or the server problem, Sync now, Pause / Resume), zone (thumbnail grid, "Share new files from this computer", Add files…, Invite (copied to the clipboard), members with admit and expiry for owners, drop target), devices (approve after comparing code and fingerprint, revoke, each behind a confirmation), settings (watched folders with add/remove, start at login, notifications, account with fingerprint and data paths, sign out). Sign-out revokes this computer (M5; before that it only logged out), deletes the keyring item, wipes the database and restarts the app on the setup screen. Entries from other devices offer **Download** from M6b on. M5 adds zone admin for owners (rename, change roles, remove with a confirmation, "remove location data" for the zone), "Download new files automatically" per zone, and the GPS setting under Sending and receiving.
+Same flow as the Android app (§7, M3): setup (sign in, or redeem an invite; server field, pre-filled with the last one), pending approval (QR, code and fingerprint; polls every 3 s), home (zone cards, new zone, a "share N files to which zone?" chooser for handed-over files, and a status strip: key storage, each watched folder's state, tray, last sync or the server problem, Sync now, Pause / Resume), zone (thumbnail grid, "Share new files from this computer", Add files…, Invite (copied to the clipboard), members with admit and expiry for owners, drop target), devices (approve after comparing code and fingerprint, revoke, each behind a confirmation), settings (watched folders with add/remove, start at login, notifications, account with fingerprint and data paths, sign out). Sign-out revokes this computer (M5; before that it only logged out), warns if it is the only device (§5.6), deletes the keyring item, wipes the database and restarts the app on the setup screen. Entries from other devices offer **Download** from M6b on. M5 adds zone admin for owners (rename, change roles, remove with a confirmation, "remove location data" for the zone), "Download new files automatically" per zone, and the GPS setting under Sending and receiving.
 
 ### 12.4 Transfers (M6b, after M4)
 
@@ -440,3 +463,39 @@ Still open from M6a: the real end to end with the phone on production (needs the
 **M6b: transfers** (after M4): serve and receive through the core's transfer engine, request prompts as notifications, download button and progress, suspend/resume handling (logind `PrepareForSleep` instead of M6a's clock-jump check), and a "Share with ShareZone" context-menu entry for Nautilus and Dolphin (the launcher's "Share files…" action and file arguments already work since M6a).
 
 **M6b results (2026-12-13).** `desktop/tests/transfer.rs` runs the real engine (own profile, fixed key, notifications off) against a local server, with a core-only "phone" and a second user: the desktop downloads a 2 MB photo into `Download/ShareZone/` and doesn't index it; a new desktop photo is published and served to the phone without a prompt; the other user's request waits as an ask until Send; a file edited in place after sharing is refused with "changed"; with auto-pull on (M5), a new photo from the phone arrives by itself. Not covered by automation: the notification buttons, the context-menu entries (checked by rendering the script), and suspend/resume (needs a real sleep).
+
+### 12.6 Windows (M7)
+
+The same program: same engine, window, features and version as on Linux, built for `x86_64-pc-windows-gnu`, for 64-bit Windows 10 and 11. Everything that talks to the system is in `desktop/src/platform/{linux,windows}.rs` and `desktop/src/ui/tray/{linux,windows}.rs`, with the same functions on both sides; nothing else has OS calls.
+
+| Area | Windows |
+|---|---|
+| Drawing | GPUI's own Windows backend (Direct3D 11, DirectWrite); Segoe UI and Consolas |
+| Single instance | Named pipe, its name derived from the profile's folder (so one per user); only that user can write to it. `--quit` asks the running app to exit (the installer uses it) |
+| Start at login | `HKCU\…\CurrentVersion\Run` value "ShareZone", so it shows up in Task Manager's startup list |
+| Tray | Notification area icon on its own thread (left click opens, right click menu as on Linux); added again when Explorer restarts. There always is a tray, so closing the window never quits |
+| Device key | Wrapping key in **Credential Manager** (generic credential per server, on this computer only, never roaming) |
+| Files | `%LOCALAPPDATA%\ShareZone\{data,config,logs}`: not the roaming folder, because the device key belongs to one computer |
+| Watched folders | The known folders Pictures, Videos and Downloads, wherever they were moved (OneDrive too). `ReadDirectoryChangesW` through `notify` |
+| File identity | Volume serial number + 128-bit file id + creation time, instead of device + inode + birth time |
+| Skipped | Also files and folders with the hidden or system attribute (`desktop.ini`, `Thumbs.db`), and cloud placeholders ("available online"): reading one would download it. It counts once its content is local |
+| Notifications | Toasts, Send / Decline included; the app registers its id (`dev.sharezone.ShareZone`) under `HKCU\Software\Classes\AppUserModelId` |
+| Conditions | Metered: WinRT connection cost. Low battery: `GetSystemPowerStatus`. Suspend and resume: `PowerRegisterSuspendResumeNotification` |
+| Thumbnails | HEIC and videos through the shell (what Explorer shows), else ffmpeg if it is in `PATH` |
+| Explorer | "Send to → ShareZone" hands over a whole selection; "Share with ShareZone" in the context menu (Windows 11: under "Show more options") starts the program once per file, and the app joins launches less than 3 s apart into one share |
+| Distribution | `ShareZone-Setup-<version>.exe` (NSIS): per user in `%LOCALAPPDATA%\Programs\ShareZone`, no administrator rights, `/S` for silent, uninstall in Settings → Apps (keeps the ShareZone data). **Not code-signed** (a certificate costs money), so SmartScreen warns at the first start |
+
+What Windows does differently and would have broken silently:
+
+- **A file being copied has its final size from the start**, so "size and time unchanged" doesn't mean finished. Before a file is indexed, the watcher opens it denying other writers; if one is still there, it waits.
+- **A folder counts as modified whenever something in it changes.** Only created and renamed folders are scanned; a changed one is ignored.
+- **An open database can't be deleted.** Signing out leaves a `wipe-pending` marker, the restarted app waits for the old process (`--after <pid>`) and deletes the state before opening anything; a marked state is never opened.
+- **Names of received files**: device names (`CON`, `NUL.txt`, …) get an underscore, trailing dots and spaces are dropped. Received files are marked as coming from the internet (`Zone.Identifier`), as browsers do, so Windows warns before it runs a received program.
+
+Bugs found on the way that also affected Linux, fixed for both: "Start at login" is on by default but was only registered at the second start (now at sign-in; sign-out removes it); a long invite or server address ran out of its text field (the field scrolls now); the sign-out question pushed its own buttons out of the window; and a file renamed (or on a disk that disappeared) between being detected and being hashed was dropped from the index for good. It now stays, and is hashed at its new path.
+
+**Building** (`tools/build-windows.sh`, on Linux without root): MinGW and NSIS from the distro's packages, unpacked under `~/opt/win`. GPUI's release build needs its shaders precompiled with Microsoft's `fxc`; the script compiles them once per GPUI version with `tools/windows/shaderc.c` and Microsoft's `d3dcompiler_47.dll` in an isolated Wine (`tools/windows/wine.sh` hides the home folder: Wine links its Pictures and Downloads to the real ones). Wine's own compiler can't handle these shaders. On Windows with Visual Studio's build tools, a plain `cargo build --release -p sharezone-desktop` should work too (untested).
+
+**Tested (2026-12-15), all under Wine 11 on Linux.** The Windows builds of the crypto, core, desktop unit, watcher, Credential Manager, sign-out and transfer tests. The window by hand: create an account, zone, detection and publishing of a photo with its thumbnail, tray menu, three `--share` launches joined into one, settings, start at login, sign-out with restart. The installer: silent install, upgrade while the app runs, uninstall while it runs. The shipped program itself was started in the tray, signed in, synced and quit. For the window, Wine needed a test build that picks fonts through an older DirectWrite call, and stand-ins for two system DLLs (`icuuc.dll`, `directmanipulation.dll`); the shipped program has none of that, which also means **the shipped window has not been seen yet**.
+
+**To check on a real Windows PC:** the window (fonts, scaling, DirectComposition, window buttons), toasts with their buttons, shell thumbnails (HEIC, video), OneDrive placeholders, suspend and resume, metered connections, the Share entries in Explorer, the firewall question at the first direct connection, SmartScreen.

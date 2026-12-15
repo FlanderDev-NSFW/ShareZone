@@ -1,11 +1,9 @@
-//! Against the session's real Secret Service, so it is ignored by default:
+//! Against the session's real key store (Secret Service, Windows Credential Manager), so it is ignored by default:
 //! `cargo test -p sharezone-desktop --test keyring -- --ignored`. It creates an item for a
 //! dummy server and deletes it again.
 
-use std::collections::HashMap;
-
 use sharezone_core::KeyWrapper;
-use sharezone_desktop::engine::keys::SecretWrapper;
+use sharezone_desktop::engine::keys::{SecretWrapper, forget};
 
 const HOST: &str = "keyring-test.sharezone.invalid";
 
@@ -18,9 +16,8 @@ fn wrapping_key_lives_in_the_keyring() {
         // A second lookup finds the same key, as the next start of the app would.
         let again = SecretWrapper::from_keyring(HOST).await.unwrap();
         assert_eq!(again.unwrap(wrapped).unwrap(), b"seed");
-        let kr = oo7::Keyring::new().await.unwrap();
-        kr.delete(&HashMap::from([("application", "sharezone"), ("purpose", "device-seed-wrap"), ("server", HOST)])).await.unwrap();
-        assert!(kr.search_items(&HashMap::from([("server", HOST)])).await.unwrap().is_empty());
+        assert_eq!(forget(HOST).await.unwrap(), 1);
+        assert_eq!(forget(HOST).await.unwrap(), 0, "nothing is left behind");
     });
 }
 
@@ -29,6 +26,6 @@ fn wrapping_key_lives_in_the_keyring() {
 #[ignore]
 fn forget_host() {
     let host = std::env::var("SZ_FORGET_HOST").expect("SZ_FORGET_HOST");
-    let n = futures_lite::future::block_on(sharezone_desktop::engine::keys::forget(&host)).unwrap();
+    let n = futures_lite::future::block_on(forget(&host)).unwrap();
     println!("removed {n} item(s)");
 }

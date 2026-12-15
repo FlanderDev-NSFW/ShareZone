@@ -15,7 +15,7 @@ use gpui::{
     Stateful, Task, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use sharezone_core::transfer::{Direction, Phase};
-use sharezone_core::{CachedEntry, OwnDevice, RequestPolicy, Transfer, TransferPrefs};
+use sharezone_core::{CachedEntry, NewIdentity, OwnDevice, RequestPolicy, Transfer, TransferPrefs};
 use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, KeyStorage, Paths, Role, Status, WatchState};
 use sharezone_desktop::platform;
 use sharezone_proto::{CreateInviteReq, DeviceState, EntryId, GlobalRole, Platform, RequestId, UserId, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
@@ -25,6 +25,8 @@ use input::{Submit, TextInput};
 use tray::TrayState;
 
 pub const DEFAULT_SERVER: &str = "https://sharezone.flander.dev";
+
+const THIS_PLATFORM: Platform = if cfg!(windows) { Platform::Windows } else { Platform::Linux };
 
 // Colors.
 const BG: u32 = 0xf4f5f7;
@@ -94,7 +96,16 @@ pub struct Root {
     approving: Option<String>,
     revoking: Option<String>,
     confirm_signout: bool,
+    /// Signing out of the last device has consequences (None: not known yet).
+    only_device: Option<bool>,
+    /// The server couldn't be told about the sign-out: offer to do it anyway.
+    signout_offline: bool,
+    /// Zone members who started over with new devices, and the ones put off for now.
+    identities: Vec<NewIdentity>,
+    identities_later: Vec<String>,
     pending_share: Option<Vec<PathBuf>>,
+    /// When the last of them were handed over.
+    shared_at: Option<std::time::Instant>,
     qr: Option<Arc<Image>>,
     tasks: Vec<Task<()>>,
     status_watch: bool,
@@ -112,12 +123,15 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "Linux PC".into())
+/// Windows' own UI and monospace fonts.
+#[cfg(windows)]
+fn system_fonts() -> (SharedString, SharedString) {
+    ("Segoe UI".into(), "Consolas".into())
 }
 
 /// The desktop's UI and monospace fonts (GNOME settings, else fontconfig): GPUI's own
 /// ".SystemUIFont" alias doesn't resolve on Linux.
+#[cfg(not(windows))]
 fn system_fonts() -> (SharedString, SharedString) {
     let gsetting = |key: &str| {
         let out = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", key]).output().ok()?;
@@ -251,7 +265,7 @@ fn field(name: &str, input: &Entity<TextInput>) -> Div {
 impl Root {
     pub fn new(cx: &mut Context<Self>, paths: Paths, keys: KeySource, engine: Option<Arc<Engine>>, tray_ok: bool, tray: watch::Sender<TrayState>, startup_error: Option<String>) -> Self {
         let server = Engine::saved_server(&paths).unwrap_or_else(|| DEFAULT_SERVER.into());
-        let device = hostname();
+        let device = platform::computer_name();
         let fonts = system_fonts();
         Self {
             paths,
@@ -284,7 +298,12 @@ impl Root {
             approving: None,
             revoking: None,
             confirm_signout: false,
+            only_device: None,
+            signout_offline: false,
+            identities: Vec::new(),
+            identities_later: Vec::new(),
             pending_share: None,
+            shared_at: None,
             qr: None,
             tasks: Vec::new(),
             status_watch: false,
@@ -493,6 +512,7 @@ impl Root {
         });
         self.status = s;
         if changed {
+            self.load_identities();
             self.load_zones(cx);
             match self.screen.clone() {
                 Screen::Zone(z) => self.load_entries(&z),
@@ -505,7 +525,14 @@ impl Root {
 
     fn load_zones(&mut self, cx: &mut Context<Self>) {
         let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
-        self.run(cx, async move { core.zones().await.map_err(err) }, |this, zones, _| this.zones = zones);
+        self.run(cx, async move { core.zones().await.map_err(err) }, |this, zones, _| {
+            this.zones = zones;
+            this.load_identities();
+        });
+    }
+
+    fn load_identities(&mut self) {
+        self.identities = self.engine.as_ref().and_then(|e| e.core.new_identities().ok()).unwrap_or_default();
     }
 
     fn load_entries(&mut self, zone: &ZoneId) {
@@ -538,6 +565,7 @@ impl Root {
         self.approving = None;
         self.revoking = None;
         self.confirm_signout = false;
+        self.signout_offline = false;
         self.show_members = false;
         self.removing = None;
         match &s {
@@ -549,6 +577,7 @@ impl Root {
                         if this.screen == Screen::Zone(z2) {
                             this.load_entries(&z2);
                         }
+                        this.load_identities();
                     });
                 }
             }
@@ -599,7 +628,7 @@ impl Root {
                 if let Some(token) = invite {
                     core.redeem_invite(&token, &user, &pass).await.map_err(err)?;
                 }
-                core.login(&user, &pass, &device, Platform::Linux).await.map_err(err)
+                core.login(&user, &pass, &device, THIS_PLATFORM).await.map_err(err)
             });
             (Some(e), r)
         });
@@ -608,6 +637,9 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 this.busy -= 1;
                 this.engine = e;
+                if matches!(r, Ok(DeviceState::Active | DeviceState::Pending)) {
+                    this.sync_autostart();
+                }
                 match r {
                     Ok(DeviceState::Active) => this.enter_active(cx),
                     Ok(DeviceState::Pending) => this.enter_pending(cx),
@@ -658,9 +690,43 @@ impl Root {
         self.tasks.push(task);
     }
 
+    /// Keep the autostart entry in line with the setting (and the program's current path).
+    /// Only for the real profile: a SHAREZONE_HOME profile must not touch it.
+    fn sync_autostart(&self) {
+        if let Some(e) = &self.engine
+            && self.paths.media_root.is_none()
+            && let Err(x) = platform::set_autostart(e.settings().autostart)
+        {
+            tracing::warn!("setting autostart failed: {x}");
+        }
+    }
+
+    /// The person confirmed the fingerprint: trust their new devices, then catch up.
+    fn confirm_identity(&mut self, n: NewIdentity, cx: &mut Context<Self>) {
+        let Some(e) = self.engine.clone() else { return };
+        match e.core.confirm_identity(&n.user_id, &n.anchor) {
+            Ok(()) => {
+                self.info("Confirmed. Their new devices get access at the next sync.");
+                e.send(Cmd::SyncNow);
+            }
+            Err(x) => self.error(err(x)),
+        }
+        self.load_identities();
+        cx.notify();
+    }
+
+    /// Ask before signing out; what it means depends on whether there is another device.
+    fn ask_sign_out(&mut self, cx: &mut Context<Self>) {
+        self.confirm_signout = true;
+        self.only_device = None;
+        let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
+        self.run(cx, async move { Ok(core.is_only_device().await.ok()) }, |this, only, _| this.only_device = only);
+    }
+
     /// Sign out: tell the server, wipe the local state and start over in a fresh process (the
-    /// engine's background work holds the old state).
-    fn sign_out(&mut self, cx: &mut Context<Self>) {
+    /// engine's background work holds the old state). If the server can't be told, only with
+    /// `anyway`: it would go on counting this computer as one of the user's devices.
+    fn sign_out(&mut self, anyway: bool, cx: &mut Context<Self>) {
         let Some(core) = self.engine.as_ref().map(|e| e.core.clone()) else { return };
         let Some(e) = self.engine.clone() else { return };
         let (keyring, host) = (matches!(e.key_source(), KeySource::Keyring), sharezone_desktop::engine::keys::host_of(&e.server));
@@ -669,22 +735,34 @@ impl Root {
             async move {
                 // Revokes this computer (its zones change their keys), then ends the session.
                 let r = core.sign_out().await.map_err(err);
+                if r.is_err() && !anyway {
+                    return Ok(None);
+                }
                 // The wrapping key is useless once the database is wiped: don't leave it behind.
                 let forgot = if keyring { sharezone_desktop::engine::keys::forget(&host).await.map(|_| ()) } else { Ok(()) };
-                Ok((r, forgot))
+                Ok(Some((r, forgot)))
             },
-            |this, (r, forgot), cx| {
+            |this, done, cx| {
+                let Some((r, forgot)) = done else {
+                    this.signout_offline = true;
+                    return;
+                };
                 if let Err(e) = r {
                     tracing::warn!("logout failed: {e}");
                 }
                 if let Err(e) = forgot {
                     tracing::warn!("removing the keyring item failed: {e}");
                 }
+                // Signed out, there is nothing to start at login; signing in adds it again.
+                if this.paths.media_root.is_none() {
+                    let _ = platform::set_autostart(false);
+                }
                 Engine::wipe(&this.paths);
-                let _ = std::fs::remove_file(this.paths.socket());
+                platform::release_instance(&this.paths.socket());
+                tray::remove();
                 if let Ok(exe) = std::env::current_exe() {
                     let keep: Vec<_> = std::env::args_os().skip(1).filter(|a| a == "--no-keyring").collect();
-                    let _ = std::process::Command::new(exe).args(keep).spawn();
+                    let _ = std::process::Command::new(exe).args(keep).arg("--after").arg(std::process::id().to_string()).spawn();
                 }
                 cx.quit();
             },
@@ -697,7 +775,19 @@ impl Root {
         let engine = self.engine.clone();
         match m {
             UiMsg::Share(paths) => {
-                self.pending_share = Some(paths);
+                // Explorer starts the program once per selected file: those launches arrive
+                // together and belong together.
+                match (&mut self.pending_share, self.shared_at) {
+                    (Some(p), Some(t)) if t.elapsed() < Duration::from_secs(3) => {
+                        for f in paths {
+                            if !p.contains(&f) {
+                                p.push(f);
+                            }
+                        }
+                    }
+                    (p, _) => *p = Some(paths),
+                }
+                self.shared_at = Some(std::time::Instant::now());
                 if matches!(self.screen, Screen::Zone(_) | Screen::Devices | Screen::Settings) {
                     self.navigate(Screen::Home, cx);
                 }
@@ -939,7 +1029,9 @@ impl Root {
                     .child(div().text_2xl().font_family(self.mono_font.clone()).font_weight(FontWeight::SEMIBOLD).child(code))
                     .child(div().text_sm().font_family(self.mono_font.clone()).text_color(rgb(MUTED)).child(format!("Fingerprint {fp}")))
                     .child(label("Waiting for approval…"))
-                    .child(button("pending-cancel", "Use another account", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sign_out(cx)))),
+                    .child(label("No signed-in device left? Ask whoever runs your server to reset your devices, then sign in again."))
+                    // Not approved yet, so nothing depends on the server hearing of it.
+                    .child(button("pending-cancel", "Use another account", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sign_out(true, cx)))),
             )
             .into_any_element()
     }
@@ -1004,8 +1096,8 @@ impl Root {
         let s = &self.status;
         let mut c = card().child(div().font_weight(FontWeight::SEMIBOLD).child("Status"));
         c = c.child(match &s.key_storage {
-            Some(KeyStorage::Keyring) => health(true, "Device key protected by the keyring"),
-            Some(KeyStorage::Plain(r)) => health(false, format!("Device key stored without keyring protection ({r})")),
+            Some(KeyStorage::Keyring) => health(true, format!("Device key protected by {}", platform::KEY_STORE)),
+            Some(KeyStorage::Plain(r)) => health(false, format!("Device key not protected by {} ({r})", platform::KEY_STORE)),
             None => health(false, "Device key: unknown"),
         });
         for f in &s.folders {
@@ -1312,10 +1404,53 @@ impl Root {
         Some(col)
     }
 
+    /// Members who started over with new devices: trusted only after comparing fingerprints.
+    fn render_identities(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let mut col = div().flex().flex_col().gap_2().pb_4();
+        let mut any = false;
+        for n in self.identities.iter().filter(|n| !self.identities_later.contains(&n.anchor)) {
+            // Only people this user still shares a zone with.
+            let Some(name) = self.zones.iter().flat_map(|z| &z.members).find(|m| m.user_id == n.user_id).map(|m| m.username.clone()) else { continue };
+            any = true;
+            let (yes, later) = (n.clone(), n.anchor.clone());
+            col = col.child(
+                card()
+                    .border_color(rgb(WARN))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Is this really {name}?")))
+                    .child(div().text_sm().child(format!(
+                        "{name} signed in on a new device, and all their earlier ones are gone. Until you confirm it, it gets nothing from you. Ask {name}, in person or on the phone, for the account fingerprint under Devices. It must be exactly:"
+                    )))
+                    .child(div().text_lg().font_family(self.mono_font.clone()).child(n.fingerprint.clone()))
+                    .when(n.skipped > 0, |c| {
+                        c.child(label(format!("They started over more than once. This also accepts {} earlier device(s) of theirs that you never confirmed, for changes made back then.", n.skipped)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button(format!("identity-yes-{later}"), "It's the same: confirm", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.confirm_identity(yes.clone(), cx))))
+                            .child(button(format!("identity-later-{later}"), "Not now", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.identities_later.push(later.clone());
+                                cx.notify();
+                            }))),
+                    ),
+            );
+        }
+        any.then_some(col)
+    }
+
     fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div().flex().flex_col().gap_4().child(heading("Your devices")).child(label(
             "Every device holds its own key. A new device can only read your zones after one of your devices approves it: compare the code and fingerprint it shows.",
         ));
+        if let Some(fp) = self.engine.as_ref().and_then(|e| e.core.account_fingerprint()) {
+            col = col.child(
+                card()
+                    .child(div().text_sm().child("Account fingerprint"))
+                    .child(div().text_sm().font_family(self.mono_font.clone()).child(fp))
+                    .child(label("The same on all your devices. If you ever start over without any of them, people in your zones ask you for it.")),
+            );
+        }
         for d in self.devices.clone() {
             let id = d.info.id.clone();
             let pending = d.info.state == DeviceState::Pending;
@@ -1462,24 +1597,31 @@ impl Root {
         let account = card()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Account"))
             .child(label(format!("Signed in to {} as this computer", e.server)))
-            .child(label(format!("Fingerprint {}", e.core.fingerprint())))
+            .child(label(format!("This computer's fingerprint {}", e.core.fingerprint())))
             .child(label(format!("Data: {} · Log: {}", self.paths.db().display(), self.paths.log().display())))
             .child(if self.confirm_signout {
                 div()
                     .flex()
                     .gap_2()
                     .items_center()
-                    .child(div().text_sm().text_color(rgb(ERROR)).child("Sign out? This computer is removed from your devices and its data deleted; you'll need approval again."))
-                    .child(button("signout-yes", "Sign out", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sign_out(cx))))
+                    .child(div().flex_1().min_w_0().text_sm().text_color(rgb(ERROR)).child(if self.signout_offline {
+                        "The server can't be reached, so it would go on counting this computer as your device. If you have no other one, you couldn't sign in again without help from whoever runs the server. Better try again later."
+                    } else if self.only_device == Some(true) {
+                        "This is your only device. You can sign in again later, but other people in your zones then have to confirm you, and what is listed in zones where you're alone is lost (the files stay). To avoid that, sign in on another device first. Sign out and delete this computer's data?"
+                    } else {
+                        "Sign out? This computer is removed from your devices and its data deleted; you'll need approval again."
+                    }))
+                    .child({
+                        let offline = self.signout_offline;
+                        button("signout-yes", if offline { "Sign out anyway" } else { "Sign out" }, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.sign_out(offline, cx)))
+                    })
                     .child(button("signout-no", "Cancel", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.confirm_signout = false;
+                        this.signout_offline = false;
                         cx.notify();
                     })))
             } else {
-                div().flex().child(button("signout", "Sign out…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.confirm_signout = true;
-                    cx.notify();
-                })))
+                div().flex().child(button("signout", "Sign out…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_sign_out(cx))))
             });
         div().flex().flex_col().gap_4().child(heading("Settings")).child(folders).child(sending).child(general).child(account).into_any_element()
     }
@@ -1516,14 +1658,14 @@ impl Render for Root {
             Screen::Setup => self.render_setup(cx),
             Screen::Pending => self.render_pending(cx),
             screen => {
-                let asks = self.render_asks(cx);
+                let (asks, identities) = (self.render_asks(cx), self.render_identities(cx));
                 let content = match screen {
                     Screen::Zone(z) => self.render_zone(z, cx),
                     Screen::Devices => self.render_devices(cx),
                     Screen::Settings => self.render_settings(cx),
                     _ => self.render_home(cx),
                 };
-                let content = div().children(asks).child(content);
+                let content = div().children(asks).children(identities).child(content);
                 div()
                     .size_full()
                     .flex()
@@ -1567,7 +1709,7 @@ pub fn show_window(root: &Entity<Root>, cx: &mut App) {
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            app_id: Some("dev.sharezone.ShareZone".into()),
+            app_id: Some(platform::APP_ID.into()),
             titlebar: Some(gpui::TitlebarOptions { title: Some("ShareZone".into()), ..Default::default() }),
             window_min_size: Some(size(px(720.), px(480.))),
             ..Default::default()

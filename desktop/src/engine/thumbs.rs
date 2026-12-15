@@ -4,10 +4,11 @@
 
 use std::io::Cursor;
 use std::path::Path;
-use std::process::Command;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageDecoder, ImageReader};
+
+use crate::platform::{self, helper};
 
 const EDGE: u32 = 256;
 const MAX_BYTES: usize = 20 * 1024;
@@ -27,17 +28,21 @@ fn decode(path: &Path) -> Option<DynamicImage> {
     Some(img)
 }
 
-/// HEIC/AVIF and videos, when `ffmpegthumbnailer` (or `ffmpeg`) is installed.
+/// HEIC/AVIF and videos: what the system itself can preview (Windows), else `ffmpegthumbnailer`
+/// or `ffmpeg` if installed.
 fn external(path: &Path) -> Option<DynamicImage> {
+    if let Some(img) = platform::system_thumbnail(path, EDGE) {
+        return Some(img);
+    }
     let out = tempfile_path()?;
-    let ok = Command::new("ffmpegthumbnailer")
+    let ok = helper("ffmpegthumbnailer")
         .args(["-s", "256", "-q", "8", "-c", "jpeg", "-i"])
         .arg(path)
         .arg("-o")
         .arg(&out)
         .output()
         .is_ok_and(|o| o.status.success())
-        || Command::new("ffmpeg")
+        || helper("ffmpeg")
             .args(["-loglevel", "error", "-y", "-ss", "1", "-i"])
             .arg(path)
             .args(["-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease"])

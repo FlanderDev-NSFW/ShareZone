@@ -2,35 +2,38 @@
 //! (DESIGN.md §12.2).
 
 use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sharezone_core::{DetectedFile, EntryKind};
 
 use super::settings::{Folder, Role};
+use crate::platform;
 
 /// Names of files that are still being written, or never meant to be shared.
 const TEMP_SUFFIXES: &[&str] = &[".part", ".partial", ".crdownload", ".download", ".opdownload", ".tmp", ".swp", ".swx", ".kate-swp"];
 
-/// Screenshot and screen-recording folders as GNOME and KDE name them (English and German).
-const SCREENSHOT_DIRS: &[&str] = &["screenshots", "bildschirmfotos"];
-const SCREENCAST_DIRS: &[&str] = &["screencasts", "bildschirmaufnahmen"];
+/// Screenshot and screen-recording folders as GNOME, KDE and Windows (Snipping Tool, Game Bar)
+/// name them, English and German.
+const SCREENSHOT_DIRS: &[&str] = &["screenshots", "bildschirmfotos", "captures"];
+const SCREENCAST_DIRS: &[&str] = &["screencasts", "bildschirmaufnahmen", "screen recordings", "captures"];
 
 /// `(media_id, birth time in ms)`. The id survives renames and moves within a filesystem
-/// (same device and inode) and doesn't collide when an inode number is reused (birth time).
-pub fn identity(m: &Metadata) -> (i64, Option<i64>) {
+/// (same device and file number) and doesn't collide when a number is reused (birth time).
+/// `None` when the system can't tell (the file can't be opened on Windows).
+pub fn identity(path: &Path, m: &Metadata) -> Option<(i64, Option<i64>)> {
+    let (volume, number) = platform::file_id(path, m)?;
     let birth = m.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     let mut h = blake3::Hasher::new();
     h.update(b"sharezone/desktop/file-identity\0");
-    h.update(&m.dev().to_le_bytes());
-    h.update(&m.ino().to_le_bytes());
+    h.update(&volume.to_le_bytes());
+    h.update(&number.to_le_bytes());
     if let Some(b) = birth {
         h.update(&b.as_nanos().to_le_bytes());
     }
     let bytes: [u8; 8] = h.finalize().as_bytes()[..8].try_into().expect("8 bytes");
     // Kept positive, like MediaStore ids.
-    (i64::from_le_bytes(bytes) & i64::MAX, birth.map(|b| b.as_millis() as i64))
+    Some((i64::from_le_bytes(bytes) & i64::MAX, birth.map(|b| b.as_millis() as i64)))
 }
 
 pub fn skip_name(name: &str) -> bool {
@@ -73,13 +76,13 @@ fn now_ms() -> i64 {
 
 /// The index record for a regular file under `folder`, or `None` if it isn't one to share.
 pub fn detected(folder: &Folder, path: &Path, m: &Metadata) -> Option<DetectedFile> {
-    if !m.is_file() || m.len() == 0 || skipped_path(&folder.path, path) {
+    if !m.is_file() || m.len() == 0 || skipped_path(&folder.path, path) || platform::hidden(m) || platform::cloud_only(m) {
         return None;
     }
     let mime = mime_of(path);
     let rel = path.strip_prefix(&folder.path).ok()?;
     let kind = classify(folder.role, rel, &mime)?;
-    let (media_id, birth) = identity(m);
+    let (media_id, birth) = identity(path, m)?;
     // Without a birth time (some filesystems) the modification time is the best guess; a fresh
     // copy has a fresh one.
     let added_at = birth.unwrap_or_else(|| m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or_else(now_ms, |d| d.as_millis() as i64));
@@ -121,11 +124,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("a.jpg");
         std::fs::write(&a, b"x").unwrap();
-        let before = identity(&std::fs::metadata(&a).unwrap()).0;
+        let id = |p: &Path| identity(p, &std::fs::metadata(p).unwrap()).unwrap().0;
+        let before = id(&a);
         let b = d.path().join("b.jpg");
         std::fs::rename(&a, &b).unwrap();
-        assert_eq!(identity(&std::fs::metadata(&b).unwrap()).0, before);
+        assert_eq!(id(&b), before);
         std::fs::write(&a, b"y").unwrap();
-        assert_ne!(identity(&std::fs::metadata(&a).unwrap()).0, before, "a new file at the old path is new");
+        assert_ne!(id(&a), before, "a new file at the old path is new");
     }
 }

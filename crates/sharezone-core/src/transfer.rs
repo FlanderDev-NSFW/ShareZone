@@ -717,6 +717,7 @@ impl Transfers {
         }
         let target = unique_path(&self.cfg.download_dir, &safe_name(&p.meta.name));
         tokio::fs::rename(&partial, &target).await.map_err(|e| format!("saving: {}", e.kind()))?;
+        mark_received(&target);
         self.core.store().record_download(&p.zone, &p.entry, &target.to_string_lossy()).map_err(|e| e.to_string())?;
         Ok(target)
     }
@@ -1000,7 +1001,33 @@ pub fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base.chars().map(|c| if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
     let trimmed = cleaned.trim().trim_start_matches('.').to_string();
-    if trimmed.is_empty() { "file".into() } else { trimmed }
+    let name = if trimmed.is_empty() { "file".into() } else { trimmed };
+    if cfg!(windows) { windows_name(name) } else { name }
+}
+
+/// Names that Windows can't store: it drops dots and spaces at the end, and `CON`, `NUL.txt`
+/// and the like are devices.
+fn windows_name(name: String) -> String {
+    let name = name.trim_end_matches(['.', ' ']);
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    if name.is_empty() {
+        "file".into()
+    } else if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
+        format!("_{name}")
+    } else {
+        name.into()
+    }
+}
+
+/// Mark a received file as coming from elsewhere, as browsers do: Windows then warns before
+/// it runs a program, and Office opens documents protected. Best effort (NTFS only).
+fn mark_received(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
 }
 
 /// `dir/name`, or `dir/stem (2).ext` and so on if taken.
@@ -1030,6 +1057,19 @@ mod tests {
         assert_eq!(safe_name(".bashrc"), "bashrc");
         assert_eq!(safe_name(""), "file");
         assert_eq!(safe_name("a\nb?.png"), "a_b_.png");
+    }
+
+    #[test]
+    fn names_windows_cannot_store() {
+        let w = |n: &str| windows_name(n.into());
+        assert_eq!(w("photo.jpg"), "photo.jpg");
+        assert_eq!(w("report. ."), "report");
+        assert_eq!(w("..."), "file");
+        assert_eq!(w("con"), "_con");
+        assert_eq!(w("NUL.tar.gz"), "_NUL.tar.gz");
+        assert_eq!(w("com1 .txt"), "_com1 .txt");
+        assert_eq!(w("COM10.txt"), "COM10.txt");
+        assert_eq!(w("console.log"), "console.log");
     }
 
     #[test]

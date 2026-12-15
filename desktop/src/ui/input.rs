@@ -44,6 +44,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// How far a text longer than the field is moved to the left.
+    scroll: Pixels,
     is_selecting: bool,
 }
 
@@ -59,6 +61,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll: px(0.),
             is_selecting: false,
         }
     }
@@ -364,6 +367,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll: Pixels,
 }
 
 impl Element for TextElement {
@@ -414,9 +418,14 @@ impl Element for TextElement {
         let line = window.text_system().shape_line(display_text, font_size, &runs, None);
         let sel = input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end);
         let cursor = input.to_display(input.cursor_offset());
+        // Longer than the field: show the part around the cursor.
+        let cursor_x = if input.content.is_empty() { px(0.) } else { line.x_for_index(cursor) };
+        let visible = bounds.size.width - px(2.);
+        let scroll = if line.width <= visible { px(0.) } else { input.scroll.min(cursor_x).max(cursor_x - visible).min(line.width - visible).max(px(0.)) };
+        // The text's own bounds: everything below (and the mouse) counts from its start.
+        let bounds = Bounds::new(point(bounds.left() - scroll, bounds.top()), bounds.size);
         let (selection, cursor) = if sel.is_empty() {
-            let x = if input.content.is_empty() { px(0.) } else { line.x_for_index(cursor) };
-            (None, Some(fill(Bounds::new(point(bounds.left() + x, bounds.top()), size(px(1.5), bounds.bottom() - bounds.top())), rgb(0x2e7d6b))))
+            (None, Some(fill(Bounds::new(point(bounds.left() + cursor_x, bounds.top()), size(px(1.5), bounds.bottom() - bounds.top())), rgb(0x2e7d6b))))
         } else {
             (
                 Some(fill(
@@ -426,7 +435,7 @@ impl Element for TextElement {
                 None,
             )
         };
-        PrepaintState { line: Some(line), cursor, selection }
+        PrepaintState { line: Some(line), cursor, selection, scroll }
     }
 
     fn paint(
@@ -440,6 +449,8 @@ impl Element for TextElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
+        let scroll = prepaint.scroll;
+        let bounds = Bounds::new(point(bounds.left() - scroll, bounds.top()), size(bounds.size.width + scroll, bounds.size.height));
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection)
@@ -454,6 +465,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll = scroll;
         });
     }
 }
@@ -489,7 +501,7 @@ impl Render for TextInput {
             .border_1()
             .border_color(if focused { rgb(0x2e7d6b) } else { rgb(0xc9ced6) })
             .bg(rgb(0xffffff))
-            .child(TextElement { input: cx.entity() })
+            .child(div().flex_1().min_w_0().overflow_hidden().child(TextElement { input: cx.entity() }))
     }
 }
 

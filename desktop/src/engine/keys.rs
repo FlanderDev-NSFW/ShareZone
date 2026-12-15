@@ -1,21 +1,22 @@
-//! Device key protection: a random key in the Secret Service wraps the device seed in the
-//! database (DESIGN.md §12.1), like the Android Keystore does on the phone.
-
-use std::collections::HashMap;
+//! Device key protection: a random key in the system's key store (Secret Service, Windows
+//! Credential Manager) wraps the device seed in the database (DESIGN.md §12.1), like the
+//! Android Keystore does on the phone.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use sharezone_core::KeyWrapper;
 use zeroize::Zeroizing;
 
+use crate::platform;
+
 const AAD: &[u8] = b"sharezone/desktop/seed-wrap\0";
 
 /// How the device key is stored, for the health strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyStorage {
-    /// Wrapped with a key from the Secret Service.
+    /// Wrapped with a key from the system's key store.
     Keyring,
-    /// Plain in the database: no Secret Service (the reason is shown).
+    /// Plain in the database: no key store (the reason is shown).
     Plain(String),
 }
 
@@ -28,41 +29,19 @@ impl SecretWrapper {
         Self { key: Zeroizing::new(key) }
     }
 
-    /// Fetch (or create) the wrapping key for `server_host` from the Secret Service. A locked
-    /// keyring asks the user to unlock it.
+    /// The wrapping key for `server_host` from the system's key store, created at first use.
     pub async fn from_keyring(server_host: &str) -> Result<Self, String> {
-        let kr = oo7::Keyring::new().await.map_err(|e| format!("no keyring: {e}"))?;
-        kr.unlock().await.map_err(|e| format!("keyring stays locked: {e}"))?;
-        let attrs = HashMap::from([("application", "sharezone"), ("purpose", "device-seed-wrap"), ("server", server_host)]);
-        let items = kr.search_items(&attrs).await.map_err(|e| format!("keyring search failed: {e}"))?;
-        if let Some(item) = items.first() {
-            item.unlock().await.map_err(|e| format!("keyring item stays locked: {e}"))?;
-            let s = item.secret().await.map_err(|e| format!("reading the key failed: {e}"))?;
-            let key: [u8; 32] = s.as_bytes().try_into().map_err(|_| "stored key has the wrong length".to_string())?;
-            return Ok(Self::from_key(key));
-        }
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).map_err(|e| e.to_string())?;
-        kr.create_item(&format!("ShareZone device key ({server_host})"), &attrs, key.to_vec(), true)
-            .await
-            .map_err(|e| format!("storing the key failed: {e}"))?;
-        Ok(Self::from_key(key))
+        platform::stored_key(server_host).await.map(|key| Self { key })
     }
 }
 
 /// Delete the wrapping key for `server_host` (after signing out: the seed it wrapped is gone).
 /// Returns how many items were removed.
 pub async fn forget(server_host: &str) -> Result<usize, String> {
-    let kr = oo7::Keyring::new().await.map_err(|e| format!("no keyring: {e}"))?;
-    let attrs = HashMap::from([("application", "sharezone"), ("purpose", "device-seed-wrap"), ("server", server_host)]);
-    let n = kr.search_items(&attrs).await.map_err(|e| e.to_string())?.len();
-    if n > 0 {
-        kr.delete(&attrs).await.map_err(|e| e.to_string())?;
-    }
-    Ok(n)
+    platform::forget_key(server_host).await
 }
 
-/// The keyring attribute for a server URL.
+/// What the key store files the key under, for a server URL.
 pub fn host_of(server: &str) -> String {
     server.split("://").nth(1).unwrap_or(server).trim_end_matches('/').to_string()
 }

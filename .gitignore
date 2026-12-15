@@ -9,3 +9,4 @@ spikes/android/app/src/main/java/uniffi/
 *.apk
 android/app/src/main/jniLibs/
 android/app/src/main/java/uniffi/
+dist/

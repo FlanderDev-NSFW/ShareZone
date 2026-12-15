@@ -8,6 +8,7 @@ use walkdir::WalkDir;
 
 use super::files::{self, identity, skip_name};
 use super::settings::{Folder, received_dir};
+use crate::platform;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WalkReport {
@@ -28,7 +29,9 @@ pub fn walk(store: &Store, folder: &Folder, cutoff_ms: i64) -> WalkReport {
     let excluded = received_dir();
     let it = WalkDir::new(&folder.path).follow_links(false).into_iter().filter_entry(|e| {
         e.depth() == 0
-            || (e.file_name().to_str().is_some_and(|n| !skip_name(n)) && excluded.as_deref().is_none_or(|x| e.path() != x))
+            || (e.file_name().to_str().is_some_and(|n| !skip_name(n))
+                && excluded.as_deref().is_none_or(|x| e.path() != x)
+                && !(e.file_type().is_dir() && e.metadata().is_ok_and(|m| platform::hidden(&m))))
     });
     for e in it.flatten() {
         if !e.file_type().is_file() {
@@ -58,6 +61,11 @@ pub fn record_one(store: &Store, folder: &Folder, path: &Path) -> bool {
     if received_dir().is_some_and(|x| path.starts_with(x)) {
         return false;
     }
+    // Folders hidden by attribute: the walk doesn't enter them either.
+    let inside = path.ancestors().skip(1).take_while(|p| *p != folder.path && p.starts_with(&folder.path));
+    if inside.into_iter().any(|p| std::fs::metadata(p).is_ok_and(|m| platform::hidden(&m))) {
+        return false;
+    }
     let Ok(m) = std::fs::symlink_metadata(path) else { return false };
     let Some(f) = files::detected(folder, path, &m) else { return false };
     matches!(store.record_detected(&f), Ok(sharezone_core::DetectOutcome::New(_)))
@@ -78,7 +86,10 @@ pub fn reconcile_volume(store: &Store, volume: &str) -> usize {
     let Ok(live) = store.live_files(volume) else { return 0 };
     let present: BTreeSet<i64> = live
         .into_iter()
-        .filter(|(id, uri)| std::fs::symlink_metadata(uri).is_ok_and(|m| m.is_file() && identity(&m).0 == *id))
+        .filter(|(id, uri)| std::fs::symlink_metadata(uri).is_ok_and(|m| {
+            // A file that is there but can't be identified right now is not a deleted one.
+            m.is_file() && identity(Path::new(uri), &m).is_none_or(|(i, _)| i == *id)
+        }))
         .map(|(id, _)| id)
         .collect();
     store.reconcile_volume(volume, &present).unwrap_or_else(|e| {
@@ -123,6 +134,22 @@ mod tests {
 
         std::fs::remove_file(root.join("renamed.png")).unwrap();
         assert_eq!(reconcile(&store, &folder), 1);
+    }
+
+    #[test]
+    fn moved_before_it_was_hashed() {
+        let d = tempfile::tempdir().unwrap();
+        let core = sharezone_core::Core::open_with(None, "http://127.0.0.1:9", None).unwrap();
+        let folder = Folder::new(d.path().to_path_buf(), Role::Media).unwrap();
+        let (a, b) = (d.path().join("a.jpg"), d.path().join("b.jpg"));
+        std::fs::write(&a, b"a").unwrap();
+        assert!(record_one(core.store(), &folder, &a));
+        std::fs::rename(&a, &b).unwrap();
+        let p = crate::engine::prepare_files(&core);
+        assert_eq!((p.done, p.later), (0, 1), "kept for another try");
+        assert!(!record_one(core.store(), &folder, &b), "still the same file");
+        assert_eq!(crate::engine::prepare_files(&core).done, 1);
+        assert_eq!(reconcile(core.store(), &folder), 0);
     }
 
     #[test]
