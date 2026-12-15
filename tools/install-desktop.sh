@@ -3,7 +3,8 @@
 # launcher with a "Share files…" action, the icon, and a "Share with ShareZone" entry in the
 # context menu of Nautilus (Scripts submenu) and Dolphin (service menu). The app adds its own autostart entry
 # (Settings → "Start ShareZone in the tray when I log in").
-# Usage: tools/install-desktop.sh [--uninstall]   (builds a release first unless SZ_BIN is set)
+# Usage: tools/install-desktop.sh [--uninstall]   (builds a release first unless SZ_BIN is set
+# or the binary is next to the tools folder, as in a downloaded release)
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -24,6 +25,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 BIN="${SZ_BIN:-}"
+[[ -z "$BIN" && -x "$REPO/sharezone" ]] && BIN="$REPO/sharezone"
 if [[ -z "$BIN" ]]; then
   BIN="$("$REPO/tools/build-desktop.sh" | tail -n1)"
 fi

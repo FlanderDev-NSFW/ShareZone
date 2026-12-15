@@ -12,6 +12,8 @@
 #           builds in github.com/mozilla/fxc2). Wine's own can't compile GPUI's shaders. Only used
 #           here, never shipped: the shaders end up in the program.
 #   rustup target add x86_64-pc-windows-gnu
+# With those packages installed for real (the release pipeline does that), set SZ_WINE=wine and
+# NSISDIR=/usr/share/nsis; then only fxc/ is needed below SZ_WIN.
 # Usage: tools/build-windows.sh [--debug]   (--debug: no installer, opens a console)
 set -euo pipefail
 [[ -f "$HOME/.sharezone-env" ]] && source "$HOME/.sharezone-env"
@@ -30,7 +32,7 @@ export PATH="$SZ_WIN/root/usr/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/sz/target-windows}"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export SZ_WIN WINEPREFIX="${WINEPREFIX:-$HOME/sz/wineprefix}"
-WINE="$REPO/tools/windows/wine.sh"
+WINE="${SZ_WINE:-$REPO/tools/windows/wine.sh}"
 cd "$REPO"
 
 # GPUI's shaders, compiled once per GPUI version.
@@ -67,6 +69,6 @@ mkdir -p dist/windows
 cp "$CARGO_TARGET_DIR/$T/release/sharezone.exe" dist/windows/
 # The newest one: cargo keeps the output folders of older builds.
 ICO="$(find "$CARGO_TARGET_DIR/$T/release/build" -name sharezone.ico -printf '%T@ %p\n' | sort -rn | head -n1 | cut -d' ' -f2-)"
-NSISDIR="$SZ_WIN/root/usr/share/nsis" makensis -V2 -DVERSION="$VERSION" -DEXE="$REPO/dist/windows/sharezone.exe" -DICON="$ICO" \
+NSISDIR="${NSISDIR:-$SZ_WIN/root/usr/share/nsis}" makensis -V2 -DVERSION="$VERSION" -DEXE="$REPO/dist/windows/sharezone.exe" -DICON="$ICO" \
   -DOUT="$REPO/dist/windows/ShareZone-Setup-$VERSION.exe" tools/windows/installer.nsi
 ls -la dist/windows

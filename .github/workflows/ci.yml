@@ -1,0 +1,45 @@
+# Tests for every push to main and every pull request; the release pipeline runs them too.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Smaller build folders; backtraces keep their function names.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    name: Tests (server, core, desktop)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Libraries the desktop app links
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libxkbcommon-x11-dev
+      - name: Server, core, protocol, cryptography
+        run: source ~/.sharezone-env && cargo test --locked -p sharezone-proto -p sharezone-crypto -p sharezone-core -p sharezone-server
+      - name: Desktop
+        run: source ~/.sharezone-env && cargo test --locked -p sharezone-desktop
+      - name: Android bindings
+        run: source ~/.sharezone-env && cargo check --locked -p sharezone-ffi
+      - name: Versions agree
+        run: tools/version.sh "v$(tools/version.sh)"

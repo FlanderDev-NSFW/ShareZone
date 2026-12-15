@@ -1,6 +1,7 @@
 target/
 **/build/
 .gradle/
+.kotlin/
 local.properties
 spikes/.bin-*
 spikes/.endpoint.json

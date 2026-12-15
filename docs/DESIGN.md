@@ -181,7 +181,7 @@ The server could also invent such a device, so nobody who already knows the user
 
 **A lost or broken only device** can't revoke itself, so the server still counts it as active and the new one waits for an approval that can't come. The password alone must not be enough to throw out all devices, so this takes the person who runs the server: `sharezone-server reset-devices <username>` revokes all active devices of the account (on the Pi: `sudo docker compose exec server sharezone-server reset-devices <username>`). After that, signing in works as above. The same happened when signing out without a connection, so both apps now keep the sign-in if the server can't be reached, and only drop it when the user insists.
 
-**Tested (2026-12-15):** crypto unit tests for the rules above; `sharezone-core/tests/start_over.rs` against a real server (only device out and in again, twice; owner and member starting over with others in the zone; skipped chains; a member whose first device is gone; the operator's reset; sign-out without a connection; a server that inserts a device of its own into the database); and the desktop app by hand against a local server. The Android screens are built but not yet tried on a phone. All clients in a zone need this version: older ones still refuse a second chain.
+**Tested (2026-12-15):** crypto unit tests for the rules above; `sharezone-core/tests/start_over.rs` against a real server (only device out and in again, twice; owner and member starting over with others in the zone; skipped chains; a member whose first device is gone; the operator's reset; sign-out without a connection; a server that inserts a device of its own into the database); and the desktop app by hand against a local server. The Android screens were tried on a phone against a local server, in both directions. Released as 0.4.1; an early build of it, still numbered 0.4.0, has run on the server, the phone and the Linux desktop since 2026-12-15. All clients in a zone need this version: older ones still refuse a second chain.
 
 Not done: a recovery code to write down. It would spare the others the confirmation, but not the case where it's lost too.
 
@@ -333,6 +333,16 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 - Debug builds install as `dev.sharezone.debug` ("-debug" version suffix) next to the release app. The build script deletes the extra `libiroh*.so` files cargo-ndk copies, keeping only `libsharezone_ffi.so`, and fails when Gradle fails.
 - Tests against a throwaway local server: `SZ_BIND=127.0.0.1:8080 SZ_DB=… SZ_SETUP_INVITE_FILE=… sharezone-server`, with `cargo run -p sharezone-core --example devsim` as further devices (`download`, `serve`, `policy` exercise transfers). For a push wake, add `SZ_PUSH_REWRITE=https://push.flander.dev=http://127.0.0.1:62550` and tunnel the Pi's ntfy to that port. Never against production.
 
+### 9.1 Pipeline and releases
+
+GitHub Actions, only with GitHub's own actions, each pinned to a commit; downloaded tools are pinned by version or checksum.
+
+- **`ci.yml`**: all tests (protocol, cryptography, core, server, desktop) for every push to `main` and every pull request.
+- **`release.yml`**: a tag `v<version>` runs the tests, builds everything with the same scripts as above and publishes a GitHub release with `SHA256SUMS`, or nothing at all if one part fails: server (`sharezone-server-<v>-linux-arm64.tar.gz`), Android (`ShareZone-<v>.apk`), desktop (`ShareZone-<v>-linux-x86_64.tar.gz`, `ShareZone-Setup-<v>.exe`). Started by hand it only builds.
+- **To release:** raise the version in `Cargo.toml` and `android/app/build.gradle.kts` (with `versionCode`), describe it in `CHANGELOG.md` (`tools/version.sh v<version>` checks all three), then `git tag v<version> && git push origin v<version>`.
+- **Signing key:** repository secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_SIGNING_PROPERTIES`. The APK is built unsigned; a separate job signs it with nothing but the Android SDK's tools (`tools/sign-android.sh`), so no dependency of the build ever runs next to the key. The script refuses any certificate but the one phones already know. The Windows installer isn't signed (§12.6).
+- **No automatic deploy:** the pipeline has no access to the Pi. Rolling out stays a step for a person: unpack the server archive and run `SZ_DEPLOY_HOST=<host> ./deploy.sh`; unpack the Linux archive and run `tools/install-desktop.sh`; install the APK over the old one.
+
 ---
 
 ## 10. Milestones
@@ -370,7 +380,7 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 | Device key seed is stored in the core's SQLite file | Done in M3 on Android: wrapped with a Keystore AES-GCM key (plain seeds are migrated). Done in M6a on the desktop: wrapped with a key from the Secret Service (§12.1); plain only as a fallback the status strip flags |
 | TLS to the server uses rustls with ring, which has no post-quantum key exchange (rustls deprecates it for that reason) | Contents are E2E encrypted anyway; iroh uses ring too. Revisit with PQ TLS later |
 | ~~No WebSocket event client in the core~~ | Done in M4: `events::run` keeps the stream open while the app is visible (cursor in the store, 75 s silence timeout, backoff up to 60 s); entry, roster, key and zone events trigger a sync, request events wake transfers |
-| Transfers through the relay are untested since M0 (the local test server has no relay) | 0.4.0 is on the phone and the desktop since 2026-12-13; test a download over mobile data against production once the user has an account there |
+| Transfers through the relay are untested since M0 (the local test server has no relay) | 0.4.0 is on the phone and the desktop since 2026-12-13; test a download over mobile data against production |
 | A release older than 0.4.0 next to a debug build re-publishes the debug build's received files (found in M4 testing) | 0.4.0 skips `Download/ShareZone/`, and the phone runs 0.4.0 since 2026-12-13 |
 | ~~Copies made by the share target in `files/shared/` are never removed~~ | Done in M5: the safety net deletes copies whose entries are deleted or expired (an entry whose listing was already pruned counts as expired 31 days after it was created) |
 | GPUI releases break their API (0.3.0 was the first standalone release, 2026-12-09) | Pin it exactly; the desktop engine has no GPUI dependency, so the UI layer could be replaced |
