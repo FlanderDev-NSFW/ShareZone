@@ -182,7 +182,9 @@ fun PendingScreen(vm: AppViewModel) {
         // Compared on devices that can't scan (the desktop app): far harder to forge than the code.
         Text("Fingerprint ${sz.fingerprint()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
         Text("Waiting for approval…", style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = vm::signOut) { Text("Cancel and sign out") }
+        Text("No signed-in device left? Ask whoever runs your server to reset your devices, then sign in again.", style = MaterialTheme.typography.bodySmall)
+        // Not approved yet, so nothing depends on the server hearing of it.
+        TextButton(onClick = { vm.signOut(anyway = true) }) { Text("Cancel and sign out") }
     }
 }
 
@@ -215,15 +217,17 @@ fun HomeScreen(vm: AppViewModel, onRequestAccess: () -> Unit) {
             }
         }
         item { AskCards(vm) }
+        item { IdentityCards(vm) }
         items(zones, key = { it.id }) { z -> ZoneCard(z) { vm.navigate(Screen.Zone(z.id)) } }
         if (zones.isEmpty()) item {
             Text("No zones yet. Create one, or ask someone to invite you to theirs.", Modifier.padding(vertical = 24.dp))
         }
         item {
             OutlinedButton(onClick = { creating = true }, modifier = Modifier.fillMaxWidth()) { Text("New zone") }
-            TextButton(onClick = vm::signOut) { Text("Sign out of this device") }
+            TextButton(onClick = vm::askSignOut) { Text("Sign out of this device") }
         }
     }
+    SignOutDialog(vm)
     if (creating) {
         var name by remember { mutableStateOf("") }
         AlertDialog(
@@ -233,6 +237,57 @@ fun HomeScreen(vm: AppViewModel, onRequestAccess: () -> Unit) {
             confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { creating = false; vm.createZone(name) }) { Text("Create") } },
             dismissButton = { TextButton(onClick = { creating = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+fun SignOutDialog(vm: AppViewModel) {
+    val q = vm.signOutQuestion.collectAsStateWithLifecycle().value ?: return
+    val dismiss = { vm.signOutQuestion.value = null }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(if (q == SignOut.Offline) "Can't reach the server" else "Sign out?") },
+        text = {
+            Text(when (q) {
+                SignOut.Checking -> "Checking your other devices…"
+                SignOut.Normal -> "This phone is removed from your devices and ShareZone's data on it deleted. To come back, one of your other devices has to approve it."
+                SignOut.OnlyDevice -> "This is your only device. You can sign in again later, but other people in your zones then have to confirm you, and what is listed in zones where you're alone is lost (the files stay). To avoid that, sign in on another device first."
+                SignOut.Offline -> "The server would go on counting this phone as your device. If you have no other one, you couldn't sign in again without help from whoever runs the server. Better try again later."
+            })
+        },
+        confirmButton = {
+            TextButton(enabled = q != SignOut.Checking, onClick = { vm.signOut(anyway = q == SignOut.Offline) }) {
+                Text(if (q == SignOut.Offline) "Sign out anyway" else "Sign out")
+            }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+    )
+}
+
+/** Members who started over with new devices: trusted only after comparing fingerprints. */
+@Composable
+fun IdentityCards(vm: AppViewModel) {
+    val identities by vm.identities.collectAsStateWithLifecycle()
+    val zones by vm.zones.collectAsStateWithLifecycle()
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        identities.forEach { n ->
+            // Only people this user still shares a zone with.
+            val name = zones.flatMap { it.members }.firstOrNull { it.userId == n.userId }?.username ?: return@forEach
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Is this really $name?", style = MaterialTheme.typography.titleMedium)
+                    Text("$name signed in on a new device, and all their earlier ones are gone. Until you confirm it, it gets nothing from you. " +
+                        "Ask $name, in person or on the phone, for the account fingerprint under Devices. It must be exactly:")
+                    Text(n.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.titleMedium)
+                    if (n.skipped > 0u) Text("They started over more than once. This also accepts ${n.skipped} earlier device(s) of theirs that you never confirmed, for changes made back then.",
+                        style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.confirmIdentity(n) }) { Text("It's the same") }
+                        OutlinedButton(onClick = { vm.laterIdentity(n) }) { Text("Not now") }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -311,6 +366,7 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AskCards(vm)
+                IdentityCards(vm)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Share new files from this device", Modifier.weight(1f))
                     Switch(publish, { vm.setPublish(zoneId, it) })
@@ -426,6 +482,7 @@ fun DevicesScreen(vm: AppViewModel) {
     var confirm by remember { mutableStateOf<String?>(null) }
     val prefs by vm.prefs.collectAsStateWithLifecycle()
     val push by vm.pushStatus.collectAsStateWithLifecycle()
+    val account by vm.accountFingerprint.collectAsStateWithLifecycle()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { OutlinedButton(onClick = { vm.navigate(Screen.Health) }, modifier = Modifier.fillMaxWidth()) { Text("Check setup") } }
         prefs?.let { p -> item { SendingCard(p, push, vm) } }
@@ -433,6 +490,17 @@ fun DevicesScreen(vm: AppViewModel) {
             Button(onClick = {
                 scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan the code on the new device").setBeepEnabled(false))
             }, modifier = Modifier.fillMaxWidth()) { Text("Scan a new device's code") }
+        }
+        account?.let { fp ->
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Account fingerprint", style = MaterialTheme.typography.titleMedium)
+                        Text(fp, fontFamily = FontFamily.Monospace)
+                        Text("The same on all your devices. If you ever start over without any of them, people in your zones ask you for it.", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
         }
         items(devices, key = { it.id }) { d ->
             Card(Modifier.fillMaxWidth()) {

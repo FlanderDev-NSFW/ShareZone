@@ -6,16 +6,18 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
-use sharezone_proto::{DeviceAddr, DeviceInfo, DeviceState, EventKind, PushEndpointReq, SignedCertificate};
+use sharezone_proto::{DeviceAddr, DeviceInfo, DeviceState, EventKind, PushEndpointReq, SignedCertificate, UserId, ZoneRole};
+use uuid::Uuid;
 
-use super::{DEVICE_COLS, device_info, map_device, user_zones};
+use super::{DEVICE_COLS, device_info, map_device, user_zones, zone_role};
 use crate::{
     AppState,
     auth::{Auth, Session},
-    error::{AppResult, bad, forbidden, not_found},
-    events, push,
+    error::{AppError, AppResult, bad, forbidden, not_found},
+    events::{self, Routed},
+    push,
     util::{check_name, now_ms, verify_sig},
 };
 
@@ -74,26 +76,28 @@ pub async fn approve(
                 Some(auth.user_id),
                 json!({ "device_id": id, "state": "active" }),
             )?];
-            if !self_anchor {
-                for zone in user_zones(&tx, &auth.user_id)? {
-                    let auto: bool =
-                        tx.query_row("SELECT auto_join_new_devices FROM zones WHERE id = ?1", [zone.to_string()], |r| r.get(0))?;
-                    if !auto {
-                        // Zone requires an explicit, owner-signed AddDevice op.
-                        tx.execute(
-                            "INSERT OR REPLACE INTO zone_devices(zone_id, device_id, allowed) VALUES (?1, ?2, 0)",
-                            params![zone.to_string(), id],
-                        )?;
-                    }
-                    // Zone devices with the key should seal it for the new device.
-                    evs.push(events::record(
-                        &tx,
-                        EventKind::DeviceChanged,
-                        Some(zone),
-                        None,
-                        json!({ "device_id": id, "user_id": auth.user_id, "state": "active", "needs_key": auto }),
-                    )?);
+            // Also for a user who lost all devices and started over: a self-signed device that
+            // finds zones (DESIGN.md §5.6).
+            for zone in user_zones(&tx, &auth.user_id)? {
+                let mut auto: bool =
+                    tx.query_row("SELECT auto_join_new_devices FROM zones WHERE id = ?1", [zone.to_string()], |r| r.get(0))?;
+                // An owner without any other device couldn't be let in by anyone.
+                auto |= self_anchor && zone_role(&tx, &zone, &auth.user_id)? == Some(ZoneRole::Owner);
+                if !auto {
+                    // Zone requires an explicit, owner-signed AddDevice op.
+                    tx.execute(
+                        "INSERT OR REPLACE INTO zone_devices(zone_id, device_id, allowed) VALUES (?1, ?2, 0)",
+                        params![zone.to_string(), id],
+                    )?;
                 }
+                // Zone devices with the key should seal it for the new device.
+                evs.push(events::record(
+                    &tx,
+                    EventKind::DeviceChanged,
+                    Some(zone),
+                    None,
+                    json!({ "device_id": id, "user_id": auth.user_id, "state": "active", "needs_key": auto }),
+                )?);
             }
             let info = device_info(&tx, &id)?.ok_or_else(|| not_found("device not found"))?;
             tx.commit()?;
@@ -102,6 +106,59 @@ pub async fn approve(
         .await?;
     st.hub.publish(evs);
     Ok(Json(info))
+}
+
+/// Mark a device revoked, end its sessions and tell its user and zones (to change their keys).
+fn revoke_device(tx: &Connection, id: &str, user_id: &UserId) -> AppResult<Vec<Routed>> {
+    tx.execute("UPDATE devices SET state = 'revoked' WHERE id = ?1", [id])?;
+    tx.execute("DELETE FROM sessions WHERE device_id = ?1", [id])?;
+    tx.execute("DELETE FROM push_endpoints WHERE device_id = ?1", [id])?;
+    tx.execute("DELETE FROM device_addrs WHERE device_id = ?1", [id])?;
+    let mut evs = vec![events::record(
+        tx,
+        EventKind::DeviceChanged,
+        None,
+        Some(*user_id),
+        json!({ "device_id": id, "state": "revoked" }),
+    )?];
+    for zone in user_zones(tx, user_id)? {
+        evs.push(events::record(
+            tx,
+            EventKind::DeviceChanged,
+            Some(zone),
+            None,
+            json!({ "device_id": id, "user_id": user_id, "state": "revoked", "rotate": true }),
+        )?);
+    }
+    Ok(evs)
+}
+
+/// Revoke all active devices of a user who lost them, so that the next sign-in starts over
+/// (DESIGN.md §5.6). Only for the person who runs the server: the password alone must not
+/// suffice to take over an account. Returns the names of the revoked devices.
+pub async fn reset_user(st: &AppState, username: &str) -> AppResult<Vec<String>> {
+    let username = username.trim().to_string();
+    let (names, evs) = st
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let user: Option<String> = tx.query_row("SELECT id FROM users WHERE username = ?1", [&username], |r| r.get(0)).optional()?;
+            let user = user.ok_or_else(|| not_found("user not found"))?;
+            let user_id = Uuid::parse_str(&user).map_err(|e| AppError::Internal(e.to_string()))?;
+            let devices = {
+                let mut q = tx.prepare("SELECT id, name FROM devices WHERE user_id = ?1 AND state = 'active' ORDER BY created_at")?;
+                q.query_map([&user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut evs = vec![];
+            for (id, _) in &devices {
+                evs.extend(revoke_device(&tx, id, &user_id)?);
+            }
+            tx.commit()?;
+            Ok((devices.into_iter().map(|(_, n)| n).collect(), evs))
+        })
+        .await?;
+    st.hub.publish(evs);
+    Ok(names)
 }
 
 /// Revoke one of your devices (admins: any device). Members of its zones are told to rotate keys.
@@ -117,26 +174,7 @@ pub async fn revoke(State(st): State<AppState>, auth: Auth, Path(id): Path<Strin
             if target.state == DeviceState::Revoked {
                 return Err(bad("device is already revoked"));
             }
-            tx.execute("UPDATE devices SET state = 'revoked' WHERE id = ?1", [&id])?;
-            tx.execute("DELETE FROM sessions WHERE device_id = ?1", [&id])?;
-            tx.execute("DELETE FROM push_endpoints WHERE device_id = ?1", [&id])?;
-            tx.execute("DELETE FROM device_addrs WHERE device_id = ?1", [&id])?;
-            let mut evs = vec![events::record(
-                &tx,
-                EventKind::DeviceChanged,
-                None,
-                Some(target.user_id),
-                json!({ "device_id": id, "state": "revoked" }),
-            )?];
-            for zone in user_zones(&tx, &target.user_id)? {
-                evs.push(events::record(
-                    &tx,
-                    EventKind::DeviceChanged,
-                    Some(zone),
-                    None,
-                    json!({ "device_id": id, "user_id": target.user_id, "state": "revoked", "rotate": true }),
-                )?);
-            }
+            let evs = revoke_device(&tx, &id, &target.user_id)?;
             let info = device_info(&tx, &id)?.ok_or_else(|| not_found("device not found"))?;
             tx.commit()?;
             Ok((info, evs))

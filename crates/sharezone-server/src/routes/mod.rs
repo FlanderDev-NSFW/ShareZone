@@ -1,5 +1,6 @@
 mod account;
 mod devices;
+pub use devices::reset_user;
 mod entries;
 mod requests;
 mod ws;

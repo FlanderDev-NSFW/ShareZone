@@ -6,6 +6,9 @@
 //!   redeem <token> <user> <password>     create an account from an invite
 //!   login <user> <password> <name>       sign this simulated device in
 //!   devices                              list this user's devices (pending ones with link codes)
+//!   signout                              revoke this device (delete the state db afterwards)
+//!   account                              the account fingerprint, and members who started over
+//!   confirm                              confirm all of those (DESIGN.md §5.6)
 //!   approve <code-or-id-or-qr>           approve a pending device of this user
 //!   create-zone <name>                   prints the zone id
 //!   zones                                list zones (pending members included)
@@ -63,6 +66,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             for d in c.own_devices().await? {
                 println!("{} {:8} {:8} code {} trusted={} {}{}", &d.info.id[..12], d.info.state.as_str(), d.info.platform.as_str(), d.link_code, d.trusted, d.info.name,
                     if d.is_this_device { " (this)" } else { "" });
+            }
+        }
+        "signout" => c.sign_out().await?,
+        "account" | "confirm" => {
+            println!("account {}", c.account_fingerprint().unwrap_or_default());
+            for n in c.new_identities()? {
+                println!("{} started over: {} (skipped {})", n.user_id, n.fingerprint, n.skipped);
+                if cmd == "confirm" {
+                    c.confirm_identity(&n.user_id, &n.anchor)?;
+                }
             }
         }
         "approve" => {

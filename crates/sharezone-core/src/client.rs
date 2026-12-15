@@ -47,6 +47,11 @@ fn state(m: impl Into<String>) -> CoreError {
     CoreError::State(m.into())
 }
 
+/// Set once this device changed a zone's key after its user started over.
+fn fresh_key_flag(zone: &ZoneId) -> String {
+    format!("fresh_key:{zone}")
+}
+
 /// Encrypts the device key seed at rest, e.g. with an Android Keystore key that never leaves
 /// the secure hardware. Errors are reported as strings because they cross the FFI boundary.
 pub trait KeyWrapper: Send + Sync {
@@ -72,6 +77,19 @@ pub struct OwnDevice {
     pub link_code: String,
     /// See [`link::fingerprint`]: compared when approving without the QR code.
     pub fingerprint: String,
+}
+
+/// A user who lost all devices and started over; this device doesn't trust the new ones until
+/// its user confirms them (DESIGN.md §5.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewIdentity {
+    pub user_id: UserId,
+    /// What [`Core::confirm_identity`] takes.
+    pub anchor: DeviceId,
+    /// Must equal the account fingerprint the person sees under Devices.
+    pub fingerprint: String,
+    /// They started over this many times before without this device confirming it.
+    pub skipped: usize,
 }
 
 /// A device in a zone, as this client judges it.
@@ -265,16 +283,19 @@ impl Core {
 
     /// Verify certificate chains for the users in `devices` and remember the result.
     fn absorb_certs<'a>(&self, devices: impl IntoIterator<Item = &'a DeviceInfo>) -> CoreResult<()> {
-        let mut by_user: BTreeMap<UserId, Vec<SignedCertificate>> = BTreeMap::new();
+        let mut by_user: BTreeMap<UserId, Vec<(SignedCertificate, bool)>> = BTreeMap::new();
         for d in devices {
             if let Some(c) = &d.certificate {
-                by_user.entry(d.user_id).or_default().push(c.clone());
+                by_user.entry(d.user_id).or_default().push((c.clone(), d.state == DeviceState::Active));
             }
         }
         for (user, certs) in by_user {
             let known = self.store.user_trust(&user)?;
             let t = cert::verify_user_devices(&user, &certs, &known)?;
             if t != known {
+                if t.unconfirmed.is_some() && t.unconfirmed != known.unconfirmed {
+                    tracing::warn!(user = %user, "a user started over with a new device; waiting for a confirmation");
+                }
                 self.store.set_user_trust(&user, &t)?;
             }
         }
@@ -283,6 +304,39 @@ impl Core {
 
     fn is_trusted(&self, user: &UserId, device: &str) -> CoreResult<bool> {
         Ok(self.store.user_trust(user)?.trusted.contains(device))
+    }
+
+    /// Users whose new devices wait for a confirmation, in no particular order.
+    pub fn new_identities(&self) -> CoreResult<Vec<NewIdentity>> {
+        self.store
+            .unconfirmed_users()?
+            .into_iter()
+            .map(|(user_id, n)| Ok(NewIdentity { user_id, fingerprint: link::fingerprint(&n.anchor)?, anchor: n.anchor, skipped: n.skipped.len() }))
+            .collect()
+    }
+
+    /// The user compared the fingerprint of a [`NewIdentity`] with the person: trust the new
+    /// devices from now on. The old ones only count for what they signed back then.
+    pub fn confirm_identity(&self, user: &UserId, anchor: &str) -> CoreResult<()> {
+        let mut t = self.store.user_trust(user)?;
+        t.confirm(anchor)?;
+        self.store.set_user_trust(user, &t)?;
+        // What the new devices published so far was set aside as untrusted.
+        self.store.refetch_entries()?;
+        Ok(())
+    }
+
+    /// The fingerprint of this account's first device, the same on all of the user's devices.
+    /// Others compare it when the user had to start over.
+    pub fn account_fingerprint(&self) -> Option<String> {
+        let anchor = self.store.user_trust(&self.user_id().ok()??).ok()?.anchor?;
+        link::fingerprint(&anchor).ok()
+    }
+
+    /// No other device of this account could approve a new one.
+    pub async fn is_only_device(&self) -> CoreResult<bool> {
+        let me = self.key.id();
+        Ok(!self.api.my_devices().await?.iter().any(|d| d.state == DeviceState::Active && d.id != me))
     }
 
     pub async fn own_devices(&self) -> CoreResult<Vec<OwnDevice>> {
@@ -417,10 +471,17 @@ impl Core {
 
     /// Sign out for good: remove this device from the user's devices (its zones' owners then
     /// rotate their keys) and end the session. The caller wipes the local state afterwards.
+    ///
+    /// Fails if the server couldn't be reached. Wiping anyway would leave a device that the
+    /// server still counts but nobody has; if it was the only one, the user can't sign in again
+    /// without help (DESIGN.md §5.6).
     pub async fn sign_out(&self) -> CoreResult<()> {
         let me = self.device_id();
-        if let Err(e) = self.api.revoke_device(&me).await {
-            tracing::warn!("revoking this device on sign-out: {e}");
+        match self.api.revoke_device(&me).await {
+            Ok(_) => {}
+            // Already revoked, or still pending.
+            Err(ApiError::Http { status: 400..=499, message, .. }) => tracing::info!("revoking this device on sign-out: {message}"),
+            Err(e) => return Err(e.into()),
         }
         // Revocation already ended the session; this only covers a failed revoke.
         let _ = self.api.logout().await;
@@ -458,7 +519,7 @@ impl Core {
         self.absorb_certs(devices.iter().map(|d| &d.device).chain(signers.iter()))?;
 
         let ops = self.api.roster(zone, 0).await?;
-        let r = Roster::from_log(*zone, &ops, |d| self.store.trusted_device_user(d).ok().flatten())?;
+        let r = Roster::from_log(*zone, &ops, |d| self.store.signer_user(d).ok().flatten())?;
         let mut hashes = Vec::with_capacity(ops.len());
         let mut prev = String::new();
         for o in &ops {
@@ -524,6 +585,7 @@ impl Core {
         self.store.ensure_zone(&id)?;
         // Files created from now on are published; nothing older floods in.
         self.store.put_zone_key(&id, &ZoneKey::generate(0))?;
+        self.store.set(&fresh_key_flag(&id), b"1")?;
         self.distribute_keys(&id).await?;
         Ok(id)
     }
@@ -764,7 +826,17 @@ impl Core {
     /// One full pass for a zone: verify, pick up keys, hand keys to devices that need them,
     /// publish local files, fetch remote entries.
     pub async fn sync_zone(&self, zone: &ZoneId) -> CoreResult<SyncReport> {
-        let (view, keys_received) = self.verify_zone(zone).await?;
+        let (mut view, mut keys_received) = self.verify_zone(zone).await?;
+        if self.wants_fresh_key(zone, &view)? {
+            match self.rotate_key(zone).await {
+                Ok(epoch) => {
+                    tracing::info!(zone = %zone, "new zone key after starting over (epoch {epoch})");
+                    self.store.set(&fresh_key_flag(zone), b"1")?;
+                    (view, keys_received) = self.verify_zone(zone).await.map(|(v, n)| (v, n + keys_received))?;
+                }
+                Err(e) => tracing::warn!(zone = %zone, "new zone key after starting over: {e}"),
+            }
+        }
         let keys_sent = if view.devices.iter().any(|d| d.admitted && !d.device.has_current_key) && view.has_current_key {
             self.distribute_keys(zone).await?
         } else {
@@ -773,6 +845,22 @@ impl Core {
         let (published, deleted) = self.publish(zone, &view).await?;
         let entries_fetched = self.fetch_entries(zone, &view).await?;
         Ok(SyncReport { keys_received, keys_sent, published, deleted, entries_fetched })
+    }
+
+    /// After this user started over (DESIGN.md §5.6), their first new device changes the key of
+    /// each zone they own once: the lost devices know the old one. If other devices still hold it, wait until one
+    /// of them trusts this device and hands it over, so existing entries stay readable.
+    fn wants_fresh_key(&self, zone: &ZoneId, view: &ZoneView) -> CoreResult<bool> {
+        let me = self.me()?;
+        let mine = self.store.user_trust(&me)?;
+        let started_over = !mine.history.is_empty() && mine.anchor.as_deref() == Some(self.key.id().as_str());
+        if !started_over || view.my_role(&me) != Some(ZoneRole::Owner) || self.store.get(&fresh_key_flag(zone))?.is_some() {
+            return Ok(false);
+        }
+        if !view.devices.iter().any(|d| d.admitted && d.device.device.id == self.key.id()) {
+            return Ok(false);
+        }
+        Ok(view.has_current_key || !view.devices.iter().any(|d| d.admitted && d.device.has_current_key))
     }
 
     /// [`Core::sync_zone`] for every zone; a failing zone doesn't stop the others.

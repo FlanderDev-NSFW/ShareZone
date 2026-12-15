@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use sharezone_proto::{
     CreateInviteReq, CreateInviteResp, DeviceState, EventKind, GlobalRole, LoginReq, LoginResp, MeResp,
@@ -269,20 +269,21 @@ pub async fn login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> App
                     return Err(forbidden("this device was revoked; reinstall to get a new device key"));
                 }
                 Some((_, s)) => {
+                    let mut state = DeviceState::parse(&s).unwrap_or(DeviceState::Pending);
+                    // It waited for an approval by devices that are all gone now.
+                    if state == DeviceState::Pending && active_devices(&tx, &user_id)? == 0 {
+                        state = DeviceState::Active;
+                    }
                     tx.execute(
-                        "UPDATE devices SET name = ?1, platform = ?2, last_seen = ?3 WHERE id = ?4",
-                        params![req.device_name.trim(), req.platform.as_str(), now, req.device_id],
+                        "UPDATE devices SET name = ?1, platform = ?2, last_seen = ?3, state = ?4 WHERE id = ?5",
+                        params![req.device_name.trim(), req.platform.as_str(), now, state.as_str(), req.device_id],
                     )?;
-                    DeviceState::parse(&s).unwrap_or(DeviceState::Pending)
+                    state
                 }
                 None => {
-                    let active: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND state = 'active'",
-                        [&user_id],
-                        |r| r.get(0),
-                    )?;
-                    // First device of an account is trusted on first use; later ones need approval.
-                    let state = if active == 0 { DeviceState::Active } else { DeviceState::Pending };
+                    // The first device of an account is trusted on first use, and so is the first
+                    // one after all were lost (DESIGN.md §5.6); later ones need approval.
+                    let state = if active_devices(&tx, &user_id)? == 0 { DeviceState::Active } else { DeviceState::Pending };
                     tx.execute(
                         "INSERT INTO devices(id, user_id, name, platform, state, created_at, last_seen)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
@@ -309,6 +310,10 @@ pub async fn login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> App
         .await?;
     st.hub.publish(evs);
     Ok(Json(LoginResp { challenge_id, nonce, device_state: state }))
+}
+
+fn active_devices(c: &Connection, user_id: &str) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COUNT(*) FROM devices WHERE user_id = ?1 AND state = 'active'", [user_id], |r| r.get(0))
 }
 
 pub async fn session(State(st): State<AppState>, Json(req): Json<SessionReq>) -> AppResult<Json<SessionResp>> {

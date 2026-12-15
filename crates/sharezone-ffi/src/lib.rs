@@ -93,6 +93,18 @@ impl KeyWrapper for Wrap {
 
 // ---------------------------------------------------------------- records
 
+/// A zone member who started over with new devices; nothing is shared with those until
+/// `confirm_identity` (DESIGN.md §5.6).
+#[derive(uniffi::Record)]
+pub struct NewIdentityRecord {
+    pub user_id: String,
+    pub anchor: String,
+    /// Must equal the account fingerprint the person sees under Devices.
+    pub fingerprint: String,
+    /// Earlier times they started over that this device never confirmed.
+    pub skipped: u32,
+}
+
 #[derive(uniffi::Record)]
 pub struct DeviceRecord {
     pub id: String,
@@ -294,9 +306,11 @@ impl ShareZone {
     }
 
     /// Sign out for good: revoke this device (its zones change their keys), end the session.
+    /// Fails if the server can't be reached; see `Core::sign_out`.
     pub async fn sign_out(&self) -> Result<(), SzError> {
+        self.core.sign_out().await?;
         self.stop_events();
-        Ok(self.core.sign_out().await?)
+        Ok(())
     }
 
     pub async fn set_member_role(&self, zone: String, user_id: String, role: String) -> Result<(), SzError> {
@@ -361,6 +375,30 @@ impl ShareZone {
                 last_seen: d.info.last_seen,
             })
             .collect())
+    }
+
+    pub fn new_identities(&self) -> Result<Vec<NewIdentityRecord>, SzError> {
+        Ok(self
+            .core
+            .new_identities()?
+            .into_iter()
+            .map(|n| NewIdentityRecord { user_id: n.user_id.to_string(), anchor: n.anchor, fingerprint: n.fingerprint, skipped: count(n.skipped) })
+            .collect())
+    }
+
+    pub fn confirm_identity(&self, user_id: String, anchor: String) -> Result<(), SzError> {
+        let user = Uuid::parse_str(&user_id).map_err(|_| other("bad user id"))?;
+        Ok(self.core.confirm_identity(&user, &anchor)?)
+    }
+
+    /// The same on all of the user's devices.
+    pub fn account_fingerprint(&self) -> Option<String> {
+        self.core.account_fingerprint()
+    }
+
+    /// No other device could approve a new one.
+    pub async fn is_only_device(&self) -> Result<bool, SzError> {
+        Ok(self.core.is_only_device().await?)
     }
 
     /// `device` is a scanned QR payload or a device id.

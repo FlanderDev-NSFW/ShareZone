@@ -16,7 +16,7 @@ pub mod meta;
 pub mod store;
 pub mod transfer;
 
-pub use client::{Core, CoreError, CoreResult, KeyWrapper, OwnDevice, PeerDevice, SyncReport, ZoneView};
+pub use client::{Core, CoreError, CoreResult, KeyWrapper, NewIdentity, OwnDevice, PeerDevice, SyncReport, ZoneView};
 pub use meta::{EntryKind, EntryMeta};
 pub use store::{CachedEntry, DetectOutcome, DetectedFile};
 pub use transfer::{Conditions, FileOpener, PathOpener, RequestPolicy, ServeOutcome, Transfer, TransferConfig, TransferPrefs, Transfers};

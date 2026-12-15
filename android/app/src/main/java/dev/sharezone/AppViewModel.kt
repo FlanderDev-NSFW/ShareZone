@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import uniffi.sharezone_ffi.DeviceRecord
 import uniffi.sharezone_ffi.EntryRecord
 import uniffi.sharezone_ffi.EventListener
+import uniffi.sharezone_ffi.NewIdentityRecord
 import uniffi.sharezone_ffi.ShareZone
 import uniffi.sharezone_ffi.SzException
 import uniffi.sharezone_ffi.TransferPrefsRecord
@@ -31,6 +32,9 @@ sealed interface Screen {
     data object Health : Screen
 }
 
+/** What signing out means right now. */
+enum class SignOut { Checking, Normal, OnlyDevice, Offline }
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
 
@@ -42,6 +46,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val entries = MutableStateFlow<List<EntryRecord>>(emptyList())
     val publish = MutableStateFlow(true)
     val devices = MutableStateFlow<List<DeviceRecord>>(emptyList())
+    /** The same on all of the user's devices; others compare it after the user started over. */
+    val accountFingerprint = MutableStateFlow<String?>(null)
+    /** Zone members who started over with new devices and aren't confirmed yet. */
+    val identities = MutableStateFlow<List<NewIdentityRecord>>(emptyList())
+    /** Anchors the user put off ("Not now") until the app restarts. */
+    private val identitiesLater = mutableSetOf<String>()
+    val signOutQuestion = MutableStateFlow<SignOut?>(null)
     val access = MutableStateFlow(MediaScanner.access(app))
     val transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
     val prefs = MutableStateFlow<TransferPrefsRecord?>(null)
@@ -93,7 +104,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 "pending" -> showPending()
                 else -> {
                     message.value = "This device was revoked. Sign in again."
-                    signOut()
+                    signOut(anyway = true)
                 }
             }
         }
@@ -182,18 +193,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun signOut() {
-        onHidden()
-        Transfers.unregisterPush(ctx)
+    /** Ask before signing out; what it means depends on whether there is another device. */
+    fun askSignOut() {
+        val sz = Core.get() ?: return
+        signOutQuestion.value = SignOut.Checking
         viewModelScope.launch(Dispatchers.IO) {
+            val only = runCatching { sz.isOnlyDevice() }.getOrNull()
+            // Unless it was cancelled meanwhile.
+            signOutQuestion.compareAndSet(SignOut.Checking, if (only == true) SignOut.OnlyDevice else SignOut.Normal)
+        }
+    }
+
+    /**
+     * Removes this phone from the user's devices (zones change their keys) and forgets everything.
+     * If the server can't be told, only with [anyway]: it would go on counting this phone, and
+     * without another device the user couldn't sign in again.
+     */
+    fun signOut(anyway: Boolean) {
+        signOutQuestion.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            busy.value = true
+            val told = runCatching { Core.get()?.signOut() }.isSuccess
+            busy.value = false
+            if (!told && !anyway) {
+                signOutQuestion.value = SignOut.Offline
+                return@launch
+            }
+            withContext(Dispatchers.Main) { onHidden() }
+            Transfers.unregisterPush(ctx)
             Presence.set(ctx, false)
-            runCatching { Core.get()?.clearPushEndpoint() }
-            // Removes this phone from the user's devices (zones change their keys), then logs out.
-            runCatching { Core.get()?.signOut() }
             Core.reset()
             zones.value = emptyList()
+            identities.value = emptyList()
             _screen.value = Screen.Setup
         }
+    }
+
+    /** The person confirmed the fingerprint: trust their new devices, then catch up. */
+    fun confirmIdentity(n: NewIdentityRecord) = task {
+        it.confirmIdentity(n.userId, n.anchor)
+        loadIdentities(it)
+        refresh()
+    }
+
+    fun laterIdentity(n: NewIdentityRecord) {
+        identitiesLater += n.anchor
+        identities.value = identities.value - n
+    }
+
+    private fun loadIdentities(sz: ShareZone) {
+        identities.value = sz.newIdentities().filter { it.anchor !in identitiesLater }
     }
 
     // ------------------------------------------------------------ zones
@@ -206,6 +255,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         MediaScanner.hashPending(ctx, sz)
         val results = sz.syncAll()
         results.firstOrNull { it.error != null }?.let { message.value = "Sync: ${it.error}" }
+        loadIdentities(sz)
         zones.value = sz.zones()
         (screen.value as? Screen.Zone)?.let { entries.value = sz.entries(it.id) }
     }
@@ -219,6 +269,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.syncZone(id)
             entries.value = it.entries(id)
             zones.value = it.zones()
+            loadIdentities(it)
         }
     }
 
@@ -392,6 +443,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ devices
 
     fun loadDevices() = task {
+        accountFingerprint.value = it.accountFingerprint()
         prefs.value = runCatching { it.transferPrefs() }.getOrNull()
         pushStatus.value = Transfers.pushStatus(ctx)
         devices.value = it.ownDevices()

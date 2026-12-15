@@ -9,7 +9,10 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
-use sharezone_crypto::{ZoneKey, cert::UserTrust};
+use sharezone_crypto::{
+    ZoneKey,
+    cert::{NewChain, UserTrust},
+};
 use sharezone_proto::{EntryId, UserId, ZoneId};
 use uuid::Uuid;
 
@@ -86,6 +89,12 @@ const MIGRATIONS: &[&str] = &[r#"
     ALTER TABLE zone_prefs ADD COLUMN auto_pull_since INTEGER NOT NULL DEFAULT 0;
     -- Downloads tried by auto-pull, so a failing entry isn't retried forever.
     CREATE TABLE pull_attempts(entry_id TEXT PRIMARY KEY, tries INTEGER NOT NULL, last_at INTEGER NOT NULL);
+"#, r#"
+    -- Users who lost all devices and started over (DESIGN.md §5.6): devices of earlier chains,
+    -- and a new chain waiting for a confirmation with the anchors skipped before it.
+    ALTER TABLE trust ADD COLUMN history TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE trust ADD COLUMN unconfirmed TEXT;
+    ALTER TABLE trust ADD COLUMN skipped TEXT NOT NULL DEFAULT '[]';
 "#];
 
 /// Auto-pull gives up on an entry after this many tries, and waits this long between them.
@@ -95,6 +104,20 @@ const PULL_RETRY_MS: i64 = 10 * 60 * 1000;
 /// Volume name for files handed to ShareZone through the share sheet. They are published only to
 /// the zone the user picked ([`Store::queue_publication`]), never automatically.
 pub const SHARED_VOLUME: &str = "shared";
+
+const TRUST_COLS: &str = "anchor, trusted, history, unconfirmed, skipped";
+
+/// `TRUST_COLS`, starting at column `at`.
+fn trust_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<UserTrust> {
+    let set = |i: usize| -> rusqlite::Result<BTreeSet<String>> { Ok(serde_json::from_str(&r.get::<_, String>(at + i)?).unwrap_or_default()) };
+    let skipped = set(4)?;
+    Ok(UserTrust {
+        anchor: r.get(at)?,
+        trusted: set(1)?,
+        history: set(2)?,
+        unconfirmed: r.get::<_, Option<String>>(at + 3)?.map(|anchor| NewChain { anchor, skipped }),
+    })
+}
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock after 1970").as_millis() as i64
@@ -209,38 +232,50 @@ impl Store {
     // ------------------------------------------------------------ trust
 
     pub fn user_trust(&self, user: &UserId) -> StoreResult<UserTrust> {
-        let row: Option<(Option<String>, String)> = self
+        Ok(self
             .c()
-            .query_row("SELECT anchor, trusted FROM trust WHERE user_id = ?1", [user.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        Ok(match row {
-            Some((anchor, trusted)) => UserTrust { anchor, trusted: serde_json::from_str(&trusted).unwrap_or_default() },
-            None => UserTrust::default(),
-        })
+            .query_row(&format!("SELECT {TRUST_COLS} FROM trust WHERE user_id = ?1"), [user.to_string()], |r| trust_row(r, 0))
+            .optional()?
+            .unwrap_or_default())
     }
 
     pub fn set_user_trust(&self, user: &UserId, t: &UserTrust) -> StoreResult<()> {
+        let set = |s: &BTreeSet<String>| serde_json::to_string(s).expect("set serializes");
+        let new = t.unconfirmed.as_ref();
         self.c()
             .execute(
-                "INSERT OR REPLACE INTO trust(user_id, anchor, trusted) VALUES (?1, ?2, ?3)",
-                params![user.to_string(), t.anchor, serde_json::to_string(&t.trusted).expect("set serializes")],
+                "INSERT OR REPLACE INTO trust(user_id, anchor, trusted, history, unconfirmed, skipped) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![user.to_string(), t.anchor, set(&t.trusted), set(&t.history), new.map(|n| &n.anchor), new.map_or("[]".into(), |n| set(&n.skipped))],
             )
             .map(|_| ())
     }
 
+    fn all_trust(&self) -> StoreResult<Vec<(UserId, UserTrust)>> {
+        let c = self.c();
+        let mut q = c.prepare(&format!("SELECT user_id, {TRUST_COLS} FROM trust"))?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, trust_row(r, 1)?)))?;
+        rows.map(|r| r.and_then(|(u, t)| Ok((uuid(u)?, t)))).collect()
+    }
+
     /// The user a device belongs to, if this client has verified its certificate.
     pub fn trusted_device_user(&self, device: &str) -> StoreResult<Option<UserId>> {
-        let c = self.c();
-        let mut q = c.prepare("SELECT user_id, trusted FROM trust")?;
-        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (user, trusted) = row?;
-            let set: BTreeSet<String> = serde_json::from_str(&trusted).unwrap_or_default();
-            if set.contains(device) {
-                return uuid(user).map(Some);
-            }
-        }
-        Ok(None)
+        Ok(self.all_trust()?.into_iter().find(|(_, t)| t.trusted.contains(device)).map(|(u, _)| u))
+    }
+
+    /// Like [`Store::trusted_device_user`], including devices from before their user started
+    /// over: only for signatures on roster ops.
+    pub fn signer_user(&self, device: &str) -> StoreResult<Option<UserId>> {
+        Ok(self.all_trust()?.into_iter().find(|(_, t)| t.may_have_signed(device)).map(|(u, _)| u))
+    }
+
+    /// Users who started over and wait for a confirmation.
+    pub fn unconfirmed_users(&self) -> StoreResult<Vec<(UserId, NewChain)>> {
+        Ok(self.all_trust()?.into_iter().filter_map(|(u, t)| Some((u, t.unconfirmed?))).collect())
+    }
+
+    /// Look at all entries again at the next sync (trust or keys changed).
+    pub fn refetch_entries(&self) -> StoreResult<()> {
+        self.c().execute("UPDATE zone_prefs SET entry_cursor = 0", []).map(|_| ())
     }
 
     // ------------------------------------------------------------ zones
