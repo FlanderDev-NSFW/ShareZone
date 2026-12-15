@@ -94,6 +94,7 @@ jobs:
     name: Server image (${{ matrix.arch }})
     needs: server
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { arch: amd64, runner: ubuntu-24.04 }

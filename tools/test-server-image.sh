@@ -23,11 +23,13 @@ echo
 # 10001:999 owns the files on existing volumes.
 [[ "$(docker exec "$NAME" id -u):$(docker exec "$NAME" id -g)" == 10001:999 ]] || fail "wrong user"
 docker exec "$NAME" test -s /etc/ssl/certs/ca-certificates.crt || fail "no certificates"
-BEFORE="$(docker exec "$NAME" sha256sum /data/setup-invite.txt)"
+# An account, made with the setup invite of this throwaway server.
+curl -fsS -o /dev/null -H 'Content-Type: application/json' -d '{"username":"image-test","password":"only-for-this-test"}' \
+  "http://127.0.0.1:18080/api/v1/invites/$(docker exec "$NAME" cat /data/setup-invite.txt)/redeem" || fail "no account"
 T=$SECONDS
 docker stop "$NAME" > /dev/null
 ((SECONDS - T < 5)) || fail "took $((SECONDS - T)) s to stop"
 docker rm "$NAME" > /dev/null
 start
-[[ "$(docker exec "$NAME" sha256sum /data/setup-invite.txt)" == "$BEFORE" ]] || fail "data lost with the container"
+docker exec "$NAME" sharezone-server reset-devices image-test > /dev/null || fail "account lost with the container"
 echo "Image works: $(docker image inspect -f '{{.Os}}/{{.Architecture}}, {{.Size}} bytes' "$IMAGE")"
