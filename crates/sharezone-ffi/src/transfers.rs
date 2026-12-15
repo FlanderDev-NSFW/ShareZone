@@ -38,6 +38,8 @@ impl FileOpener for Opener {
 }
 
 /// Live updates from the server's event stream (called on a background thread).
+/// Called on the thread that also runs the core's requests: an implementation must return quickly
+/// and never wait for another call into this library, or everything stops.
 #[uniffi::export(with_foreign)]
 pub trait EventListener: Send + Sync {
     fn on_connected(&self, resync: bool);

@@ -279,8 +279,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The person confirmed the fingerprint: trust their new devices, then catch up. */
     fun confirmIdentity(n: NewIdentityRecord) = task {
-        it.confirmIdentity(n.userId, n.anchor)
-        loadIdentities(it)
+        try {
+            it.confirmIdentity(n.userId, n.anchor)
+        } finally {
+            loadIdentities(it) // refused if they started over once more: show the current one
+        }
         refresh()
     }
 
@@ -384,6 +387,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ------------------------------------------------------------ live updates and transfers (M4)
 
+    init {
+        // In stay-connected mode the service owns the event stream.
+        viewModelScope.launch { Presence.events.collect { if (transferWatch != null) show(it) } }
+    }
+
+    /** Bring what's on screen up to date after an event. */
+    private fun show(kind: String) {
+        when (kind) {
+            "entry_added", "entry_deleted", "keys_updated", "roster_changed", "zone_updated" -> syncLater()
+            "device_changed" -> {
+                // A member's device too: they may have started over.
+                syncLater()
+                if (_screen.value == Screen.Devices) loadDevices()
+            }
+            Presence.STOPPED -> Core.get()?.let { sz -> if (!Presence.enabled(ctx)) viewModelScope.launch(Dispatchers.IO) { sz.startEvents(listener) } }
+        }
+    }
+
     private val listener = object : EventListener {
         override fun onConnected(resync: Boolean) {
             if (resync) refresh()
@@ -391,10 +412,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onEvent(kind: String, zoneId: String?, serve: String?) {
             serve?.let { Transfers.serve(ctx, it) }
-            when (kind) {
-                "entry_added", "entry_deleted", "keys_updated", "roster_changed", "zone_updated" -> syncLater()
-                "device_changed" -> if (_screen.value == Screen.Devices) loadDevices()
-            }
+            show(kind)
         }
 
         override fun onDisconnected(reason: String) {}

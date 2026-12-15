@@ -37,6 +37,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import org.unifiedpush.android.connector.UnifiedPush
 import uniffi.sharezone_ffi.EventListener
 
@@ -239,6 +245,11 @@ private fun Check(ok: Boolean?, title: String, text: String, action: @Composable
  * app. Restarted after a reboot.
  */
 object Presence {
+    /** Event kinds the service received, for the screen if one is open. */
+    val events = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    /** Among [events]: the service ended, the screen needs an event stream of its own again. */
+    const val STOPPED = "service_stopped"
+
     private const val KEY = "presence"
 
     fun enabled(ctx: Context) = ctx.getSharedPreferences(Transfers.PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
@@ -259,6 +270,8 @@ object Presence {
 }
 
 class PresenceService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -281,30 +294,32 @@ class PresenceService : Service() {
             return START_NOT_STICKY
         }
         val ctx = applicationContext
-        Thread {
-            kotlinx.coroutines.runBlocking {
-                runCatching { sz.goOnline() }
-                sz.startEvents(object : EventListener {
-                    override fun onConnected(resync: Boolean) {
-                        kotlinx.coroutines.runBlocking { runCatching { sz.incomingRequests() }.getOrDefault(emptyList()).forEach { Transfers.serve(ctx, it) } }
-                        Work.syncSoon(ctx)
-                    }
+        scope.launch {
+            runCatching { sz.goOnline() }
+            // Called on the thread that runs all of the core's requests: never wait for one here.
+            sz.startEvents(object : EventListener {
+                override fun onConnected(resync: Boolean) {
+                    scope.launch { runCatching { sz.incomingRequests() }.getOrDefault(emptyList()).forEach { Transfers.serve(ctx, it) } }
+                    Work.syncSoon(ctx)
+                }
 
-                    override fun onEvent(kind: String, zoneId: String?, serve: String?) {
-                        if (serve != null) Transfers.serve(ctx, serve)
-                        if (kind.startsWith("entry_") || kind == "roster_changed" || kind == "keys_updated" || kind == "zone_updated" || kind == "device_changed") Work.syncSoon(ctx)
-                    }
+                override fun onEvent(kind: String, zoneId: String?, serve: String?) {
+                    if (serve != null) Transfers.serve(ctx, serve)
+                    Presence.events.tryEmit(kind)
+                    if (kind.startsWith("entry_") || kind == "roster_changed" || kind == "keys_updated" || kind == "zone_updated" || kind == "device_changed") Work.syncSoon(ctx)
+                }
 
-                    override fun onDisconnected(reason: String) {}
-                })
-            }
-        }.start()
+                override fun onDisconnected(reason: String) {}
+            })
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        // The app's own screen restarts the stream while it is visible.
+        scope.cancel()
         Core.get()?.stopEvents()
+        // That also ended the stream of the app's screen, if it already started its own.
+        Presence.events.tryEmit(Presence.STOPPED)
         super.onDestroy()
     }
 
