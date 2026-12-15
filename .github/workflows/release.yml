@@ -123,6 +123,8 @@ jobs:
         run: tools/build-desktop.sh
       - name: Pack
         run: tools/package-release.sh linux ~/sz/target-desktop/release/sharezone out
+      - name: Notices of the libraries in all products
+        run: tools/third-party.py > out/THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
@@ -226,8 +228,8 @@ jobs:
           V="$(tools/version.sh)"
           cd out
           ls -la
-          # All four, or nothing.
-          FILES=("ShareZone-$V.apk" "ShareZone-$V-linux-x86_64.tar.gz" "ShareZone-Setup-$V.exe" "sharezone-server-$V-linux-arm64.tar.gz")
+          # All of them, or nothing.
+          FILES=("ShareZone-$V.apk" "ShareZone-$V-linux-x86_64.tar.gz" "ShareZone-Setup-$V.exe" "sharezone-server-$V-linux-arm64.tar.gz" THIRD-PARTY-NOTICES.txt)
           sha256sum "${FILES[@]}" | tee SHA256SUMS
           ../tools/version.sh --notes > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "ShareZone $V" \

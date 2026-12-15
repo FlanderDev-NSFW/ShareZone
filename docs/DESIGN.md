@@ -29,7 +29,7 @@ ShareZone moves files between your devices without you having to organise anythi
 
 | Area | Decision |
 |---|---|
-| Name / repo | **ShareZone**, private GitHub repo `FlanderDev-NSFW/ShareZone`, Cargo workspace; developed on Linux (§9) |
+| Name / repo | **ShareZone**, public GitHub repo [`FlanderDev-NSFW/ShareZone`](https://github.com/FlanderDev-NSFW/ShareZone) under AGPL-3.0 (private until 0.4.1), Cargo workspace; developed on Linux (§9) |
 | Stack | Rust core + Rust server; Android = Kotlin/Compose shell via **UniFFI**; desktop = **GPUI**, Linux first (§12; detection and listing done in M6a, transfers after M4) |
 | Transport | **iroh**: LAN direct, hole-punched QUIC, then a self-hosted iroh relay. Connections are authenticated to device keys |
 | UDP rendezvous / STUN | Deferred; self-host later. Until then, cross-network transfers mostly use the relay |
@@ -320,7 +320,7 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 ## 9. Deployment (Pi)
 
 - `deploy/compose.yaml` (project `sharezone`, files in `~/sharezone` on the Pi): `caddy` on 127.0.0.1:62549 routes `/api/*` to `server:8080` and everything else to `relay:3340` (iroh relay, `--dev` behind the tunnel). `ntfy` runs on 127.0.0.1:62550 with `auth-default-access: deny-all` and the declarative ACL `*:up*:rw`, so only UnifiedPush topics work and no ntfy accounts exist. Volumes `server-data` and `ntfy-data` live under Docker's data-root on the RAID. The server posts to ntfy over the Docker network (`SZ_PUSH_REWRITE=https://push.flander.dev=http://ntfy:80`), never through Cloudflare, which 403s script User-Agents.
-- Build and deploy: `tools/build-server-pi.sh` (cargo-zigbuild, aarch64, glibc 2.36+) puts binaries in `deploy/bin/`, then `deploy/deploy.sh` copies the files and runs `docker compose up -d --build`. The image is `debian:trixie-slim` plus the prebuilt binary, running as a non-root user.
+- Build and deploy: `tools/build-server-pi.sh` (cargo-zigbuild, aarch64, glibc 2.36+) puts binaries in `deploy/bin/`, then `deploy/deploy.sh` copies the files and runs `docker compose up -d --build`. A release has the same files as an archive. The image is `debian:trixie-slim` plus the prebuilt binary, running as a non-root user.
 - Server config is environment-only: `SZ_BIND`, `SZ_DB`, `SZ_PUSH_REWRITE`, `SZ_ACK_TIMEOUT_MS`, `SZ_SETUP_INVITE_FILE`, `SZ_LOG`.
 - Cloudflare public hostnames (already configured): `sharezone.flander.dev → http://127.0.0.1:62549` (API, events, `/relay`) and `push.flander.dev → http://127.0.0.1:62550`. Use `127.0.0.1`, not `localhost`, because of the IPv6 lesson from Nextcloud.
 - Respect Cloudflare's limits: small JSON or blob bodies (well under 100 MB), WebSocket heartbeats, and reconnect handling. The relay carries live QUIC-over-WebSocket. Cloudflare's terms on bulk relay traffic are accepted as a risk for now (§2) and should be revisited if relay volume grows.
@@ -338,7 +338,7 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 GitHub Actions, only with GitHub's own actions, each pinned to a commit; downloaded tools are pinned by version or checksum.
 
 - **`ci.yml`**: all tests (protocol, cryptography, core, server, desktop) for every push to `main` and every pull request.
-- **`release.yml`**: a tag `v<version>` runs the tests, builds everything with the same scripts as above and publishes a GitHub release with `SHA256SUMS`, or nothing at all if one part fails: server (`sharezone-server-<v>-linux-arm64.tar.gz`), Android (`ShareZone-<v>.apk`), desktop (`ShareZone-<v>-linux-x86_64.tar.gz`, `ShareZone-Setup-<v>.exe`). Started by hand it only builds.
+- **`release.yml`**: a tag `v<version>` runs the tests, builds everything with the same scripts as above and publishes a GitHub release with `SHA256SUMS`, or nothing at all if one part fails: server (`sharezone-server-<v>-linux-arm64.tar.gz`), Android (`ShareZone-<v>.apk`), desktop (`ShareZone-<v>-linux-x86_64.tar.gz`, `ShareZone-Setup-<v>.exe`), and `THIRD-PARTY-NOTICES.txt` (`tools/third-party.py`). Started by hand it only builds.
 - **To release:** raise the version in `Cargo.toml` and `android/app/build.gradle.kts` (with `versionCode`), describe it in `CHANGELOG.md` (`tools/version.sh v<version>` checks all three), then `git tag v<version> && git push origin v<version>`.
 - **Signing key:** repository secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_SIGNING_PROPERTIES`. The APK is built unsigned; a separate job signs it with nothing but the Android SDK's tools (`tools/sign-android.sh`), so no dependency of the build ever runs next to the key. The script refuses any certificate but the one phones already know. The Windows installer isn't signed (§12.6).
 - **No automatic deploy:** the pipeline has no access to the Pi. Rolling out stays a step for a person: unpack the server archive and run `SZ_DEPLOY_HOST=<host> ./deploy.sh`; unpack the Linux archive and run `tools/install-desktop.sh`; install the APK over the old one.

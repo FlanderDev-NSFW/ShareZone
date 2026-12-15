@@ -6,6 +6,8 @@ exclude = ["spikes"]
 [workspace.package]
 version = "0.4.1"
 edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/FlanderDev-NSFW/ShareZone"
 publish = false
 
 [profile.release]

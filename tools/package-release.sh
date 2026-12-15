@@ -16,6 +16,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 D="$TMP/$NAME"
 mkdir -p "$D" "$3"
+install -m 644 "$REPO/LICENSE" "$REPO/README.md" "$D/"
 if [[ $1 == server ]]; then
   install -D -m 755 "$2" "$D/bin/sharezone-server"
   install -m 644 "$REPO"/deploy/{Dockerfile,Caddyfile,relay.toml,compose.yaml} "$D/"
