@@ -95,6 +95,8 @@ impl Conn {
             .await?)
     }
 
+    /// Catch up from the stored events, then read the user's zones. In this order: an event that
+    /// changes them may be part of the backlog, and the live copy of it is skipped as already sent.
     async fn replay(&mut self, socket: &mut WebSocket) -> anyhow::Result<()> {
         loop {
             let batch = self.backlog().await?;
@@ -104,7 +106,7 @@ impl Conn {
                 send(socket, &WsMessage::Event { event }).await?;
             }
             if n < 500 {
-                return Ok(());
+                return self.refresh().await;
             }
         }
     }
@@ -123,7 +125,6 @@ async fn run(st: AppState, s: Session, since: Option<i64>, mut socket: WebSocket
         .call(|c| Ok(c.query_row("SELECT COALESCE(MAX(cursor), 0), COALESCE(MIN(cursor), 0) FROM events", [], |r| Ok((r.get(0)?, r.get(1)?)))?))
         .await?;
     let mut conn = Conn { st: st.clone(), s, zones: HashSet::new(), last: since.unwrap_or(head) };
-    conn.refresh().await?;
     let resync = since.is_some_and(|c| c + 1 < oldest);
     send(&mut socket, &WsMessage::Hello { head, resync }).await?;
     conn.replay(&mut socket).await?;
@@ -145,10 +146,7 @@ async fn run(st: AppState, s: Session, since: Option<i64>, mut socket: WebSocket
                         send(&mut socket, &WsMessage::Event { event: r.event }).await?;
                     }
                 }
-                Err(RecvError::Lagged(_)) => {
-                    conn.refresh().await?;
-                    conn.replay(&mut socket).await?;
-                }
+                Err(RecvError::Lagged(_)) => conn.replay(&mut socket).await?,
                 Err(RecvError::Closed) => break,
             },
             incoming = socket.recv() => match incoming {

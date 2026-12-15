@@ -6,6 +6,8 @@
 - **Windows:** the desktop app for Windows 10 and 11 (64-bit), with an installer. Tested under Wine only so far.
 - **Android:** if the server can't be reached at start, the app says so and keeps trying, instead of showing the sign-in form.
 - **Android:** "Is this really …?" appears right away when someone starts over, not only after the next sync.
+- **Android:** "stay connected" no longer freezes the app.
+- **Server:** someone added to a zone in the moment their app connects gets its live updates right away, not only after half a minute.
 - **Android and desktop:** signing out asks first, warns on your only device, and explains what happens when the server can't be reached.
 - **Linux:** start at login works from the first sign-in on; a file renamed right after it appeared is no longer missed.
 
