@@ -1,0 +1,25 @@
+[package]
+name = "sharezone-cli"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Headless ShareZone device: a terminal UI, and a background service it manages for itself."
+
+[[bin]]
+name = "sharezone-cli"
+path = "src/main.rs"
+
+[dependencies]
+sharezone-core = { path = "../sharezone-core" }
+sharezone-proto = { path = "../sharezone-proto" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+uuid = "1.29"
+blake3 = "1.8.9"
+sharezone-crypto = { version = "0.5.0", path = "../sharezone-crypto" }
+serde_json = "1.0.157"
+ratatui = "0.30"
+serde = { version = "1.0.230", features = ["derive"] }

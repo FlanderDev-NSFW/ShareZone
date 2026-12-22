@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- **New: `sharezone-cli`**, a command-line device for machines without a screen. Without arguments it opens a terminal UI. It shares new files from watched folders and can run as its own systemd user service. See `crates/sharezone-cli/README.md`.
+- The apps and the server are unchanged.
+
 ## 0.4.2
 
 Only the server changes; the apps are the same as 0.4.1.
