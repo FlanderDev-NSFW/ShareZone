@@ -46,6 +46,7 @@ notify-rust = "4"
 qrcode = { version = "0.15", default-features = false }
 unicode-segmentation = "1.12"
 futures-lite = "2"
+sharezone-update = { version = "0.5.0", path = "../crates/sharezone-update" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same runtime features as GPUI's own oo7 (async-std); its futures run on any executor.

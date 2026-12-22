@@ -81,4 +81,6 @@ dependencies {
     implementation("org.unifiedpush.android:connector:3.3.6")
     // QR codes for device linking (show and scan).
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -510,3 +510,21 @@ Bugs found on the way that also affected Linux, fixed for both: "Start at login"
 **Tested (2026-12-15), all under Wine 11 on Linux.** The Windows builds of the crypto, core, desktop unit, watcher, Credential Manager, sign-out and transfer tests. The window by hand: create an account, zone, detection and publishing of a photo with its thumbnail, tray menu, three `--share` launches joined into one, settings, start at login, sign-out with restart. The installer: silent install, upgrade while the app runs, uninstall while it runs. The shipped program itself was started in the tray, signed in, synced and quit. For the window, Wine needed a test build that picks fonts through an older DirectWrite call, and stand-ins for two system DLLs (`icuuc.dll`, `directmanipulation.dll`); the shipped program has none of that, which also means **the shipped window has not been seen yet**.
 
 **To check on a real Windows PC:** the window (fonts, scaling, DirectComposition, window buttons), toasts with their buttons, shell thumbnails (HEIC, video), OneDrive placeholders, suspend and resume, metered connections, the Share entries in Explorer, the firewall question at the first direct connection, SmartScreen.
+
+## 13. Updates from GitHub releases
+
+Every variant checks the latest GitHub release and offers the update. Nothing installs silently, and nothing replaces a running server.
+
+**Shared (`crates/sharezone-update`, no sync engine):** ask `api.github.com/repos/<repo>/releases/latest` for the tag and assets; compare versions with semver; download the asset and `SHA256SUMS`; refuse unless the asset's SHA256 is listed there; keep the previous file as `<name>.prev`. Checks are on start and on a button, never in a loop. Offline or rate-limited (60 requests/h without a token) just means "no check". Trust: the checksums come from the same release, so they prove the download matches the release, not that the release is genuine. Signing the checksums with a key kept off the build machines is the next step if that matters.
+
+| Variant | Check | Install | Restart |
+|---|---|---|---|
+| CLI (Pi service) | `sharezone-cli update --check`; the TUI Overview shows it | replace `~/.local/bin/sharezone-cli` by rename, keeping `.prev` | `service restart` when the service is running |
+| Linux desktop | a check at start (logged), `sharezone --update-check` | replace the binary under `~/.local` (as `install-desktop.sh`) | relaunch on the user's click |
+| Android | once a day in the background (WorkManager); a notification when it is ready | download the APK, verify, open the system installer from the notification; the user confirms | the system restarts the app |
+| Windows | as Linux desktop | run the new installer silently (`/S`) | relaunch |
+| Server (Pi) | `deploy/check-update.sh` (copied there by `deploy.sh`) | manual: `docker compose pull && up -d` after a data-volume backup | the container restarts (a second) |
+
+**Why the server stays manual:** it holds the real account's data, and its schema migrations run on start. Automatic updates there would make a bad release a production outage with no say.
+
+**Requirements for every variant:** same signing key (Android), SHA256 of each asset listed in `SHA256SUMS`, the previous binary kept for rollback, and no update while a transfer is in progress.

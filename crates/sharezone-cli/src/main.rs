@@ -9,6 +9,7 @@ mod device;
 mod scan;
 mod service;
 mod tui;
+mod update;
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -52,6 +53,15 @@ enum Cmd {
     },
     /// Run in the foreground (what the service runs).
     Daemon,
+    /// Update this program from the GitHub release (checksum checked; the service restarts).
+    Update {
+        /// Only check whether a newer release exists.
+        #[arg(long)]
+        check: bool,
+        /// Put back the program kept by the last update.
+        #[arg(long, conflicts_with = "check")]
+        rollback: bool,
+    },
     /// The background service for this device.
     Service {
         #[command(subcommand)]
@@ -145,6 +155,25 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Daemon => daemon::run(&paths).await?,
+        Cmd::Update { check, rollback } => {
+            if rollback {
+                if update::rollback(&paths)? {
+                    println!("back to the previous program");
+                } else {
+                    println!("nothing to roll back to");
+                }
+            } else if check {
+                match update::check().await? {
+                    Some(tag) => println!("{tag} is available; run sharezone-cli update"),
+                    None => println!("up to date ({})", sharezone_update::CURRENT),
+                }
+            } else {
+                match update::install(&paths).await? {
+                    Some(v) => println!("updated to {v}"),
+                    None => println!("up to date ({})", sharezone_update::CURRENT),
+                }
+            }
+        }
         Cmd::Service { cmd } => {
             let lines = match cmd {
                 ServiceCmd::Install => service::install(&paths, &cfg)?,

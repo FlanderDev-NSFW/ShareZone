@@ -46,6 +46,8 @@ jobs:
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-desktop
       - name: Command-line client
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-cli
+      - name: Update checks (shared by the desktop app and the CLI)
+        run: source ~/.sharezone-env && cargo test --locked -p sharezone-update
       - name: Android bindings
         run: source ~/.sharezone-env && cargo check --locked -p sharezone-ffi
       - name: Versions agree

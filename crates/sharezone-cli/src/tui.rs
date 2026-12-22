@@ -17,7 +17,7 @@ use sharezone_core::{CachedEntry, Core, OwnDevice};
 use sharezone_proto::ZoneInfo;
 
 use crate::config::{Config, DEFAULT_SERVER, Folder, Paths};
-use crate::{device, scan, service};
+use crate::{device, scan, service, update};
 
 const TABS: [&str; 5] = ["Overview", "Zones", "Folders", "Devices", "Service"];
 
@@ -45,6 +45,7 @@ enum Action {
     RemoveFolder,
     Approve(String),
     Service(&'static str),
+    Update,
 }
 
 pub struct App {
@@ -216,6 +217,14 @@ impl App {
                 self.report(r);
                 self.refresh().await;
             }
+            Action::Update => {
+                let r = update::install(&self.paths).await;
+                self.msg = match r {
+                    Ok(Some(v)) => format!("updated to {v}; quit and start sharezone-cli again to use it"),
+                    Ok(None) => format!("up to date ({})", sharezone_update::CURRENT),
+                    Err(e) => format!("{e:#}"),
+                };
+            }
             Action::Service(verb) => {
                 let r = match verb {
                     "install" => service::install(&self.paths, &self.cfg),
@@ -372,6 +381,7 @@ impl App {
             0 => match key.code {
                 KeyCode::Char('r') => return Action::Refresh,
                 KeyCode::Char('s') if self.core.is_some() => return Action::Sync,
+                KeyCode::Char('u') => return Action::Update,
                 _ => {}
             },
             1 => {
@@ -456,7 +466,7 @@ impl App {
             f.render_widget(Paragraph::new(format!("{label}: {buf}▏")).style(Style::new().add_modifier(Modifier::BOLD)), prompt);
         }
         let help = match self.tab {
-            0 => "r refresh · s sync now",
+            0 => "r refresh · s sync now · u check for and install an update",
             1 => "↑↓ zone · n new zone · s sync now · r refresh",
             2 => "↑↓ folder · ←→ zone for new folders · a add · d remove · s sync now",
             3 => "↑↓ device · a approve (code) · r refresh",

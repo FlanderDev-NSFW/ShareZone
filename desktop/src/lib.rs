@@ -5,3 +5,4 @@
 pub mod engine;
 pub mod icon;
 pub mod platform;
+pub mod update;

@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         vm.start()
+        UpdateWork.arm(this)
     }
 
     override fun onResume() {

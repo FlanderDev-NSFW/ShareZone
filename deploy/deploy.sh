@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 HOST=${SZ_DEPLOY_HOST:-pi}
 DIR=${SZ_DEPLOY_DIR:-sharezone}
-FILES=(Caddyfile relay.toml compose.yaml)
+FILES=(Caddyfile relay.toml compose.yaml check-update.sh)
 IMAGE=ghcr.io/flanderdev-nsfw/sharezone-server
 ssh "$HOST" "mkdir -p $DIR"
 if [[ "${1:-}" == --local ]]; then

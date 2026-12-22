@@ -31,13 +31,15 @@ struct Args {
     background: bool,
     no_keyring: bool,
     quit: bool,
+    update: bool,
+    update_check: bool,
     /// Restarted after signing out: the process to wait for.
     after: Option<u32>,
     share: Vec<PathBuf>,
 }
 
 fn args() -> Args {
-    let mut a = Args { background: false, no_keyring: false, quit: false, after: None, share: Vec::new() };
+    let mut a = Args { background: false, no_keyring: false, quit: false, update: false, update_check: false, after: None, share: Vec::new() };
     let mut sharing = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -45,10 +47,12 @@ fn args() -> Args {
             Some("--background") => a.background = true,
             Some("--no-keyring") => a.no_keyring = true,
             Some("--quit") => a.quit = true,
+            Some("--update") => a.update = true,
+            Some("--update-check") => a.update_check = true,
             Some("--after") => a.after = args.next().and_then(|p| p.to_str()?.parse().ok()),
             Some("--share") => sharing = true,
             Some("--help" | "-h") => {
-                println!("usage: sharezone [--background | --quit] [--no-keyring] [--share FILE…]");
+                println!("usage: sharezone [--background | --quit] [--no-keyring] [--share FILE…] [--update-check | --update]");
                 std::process::exit(0);
             }
             // Files from a launcher ("Open with ShareZone", %F) are shared like --share.
@@ -84,10 +88,14 @@ fn main() -> anyhow::Result<()> {
     let args = args();
     let paths = std::env::var_os("SHAREZONE_HOME").filter(|h| !h.is_empty()).map(|h| Paths::under(Path::new(&h))).unwrap_or_else(Paths::user);
     paths.create()?;
+    if args.update || args.update_check {
+        return sharezone_desktop::update::headless(args.update, &paths.data);
+    }
     if let Some(pid) = args.after {
         platform::wait_for_exit(pid);
     }
     init_logging(&paths);
+    sharezone_desktop::update::check_in_background();
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiMsg>();
     let request = match (args.quit, args.share.is_empty()) {

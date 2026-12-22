@@ -1,0 +1,23 @@
+[package]
+name = "sharezone-update"
+description = "Checks GitHub releases for a newer ShareZone and installs a verified download"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1.54", features = ["rt", "fs", "io-util", "macros", "time"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"

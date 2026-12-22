@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Updates:** the CLI (`sharezone-cli update`, and `u` on its Overview), the Linux desktop app (`sharezone --update-check` / `--update`, and a check at start) and the Android app (a daily check that notifies you and opens the system installer) check the GitHub release and install only a file whose SHA256 matches `SHA256SUMS`. The server gets `deploy/check-update.sh`, which only reports; updating it stays a deliberate step. See DESIGN.md §13.
+
 ## 0.5.0
 
 - **New: `sharezone-cli`**, a command-line device for machines without a screen. Without arguments it opens a terminal UI. It shares new files from watched folders and can run as its own systemd user service. See `crates/sharezone-cli/README.md`.
