@@ -25,7 +25,7 @@ env:
 
 jobs:
   test:
-    name: Tests (server, core, desktop)
+    name: Tests (server, core, desktop, CLI)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -44,6 +44,8 @@ jobs:
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-proto -p sharezone-crypto -p sharezone-core -p sharezone-server
       - name: Desktop
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-desktop
+      - name: Command-line client
+        run: source ~/.sharezone-env && cargo test --locked -p sharezone-cli
       - name: Android bindings
         run: source ~/.sharezone-env && cargo check --locked -p sharezone-ffi
       - name: Versions agree
