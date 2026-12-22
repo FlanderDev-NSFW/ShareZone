@@ -21,8 +21,8 @@ android {
         applicationId = "dev.sharezone"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.5.0"
+        versionCode = 7
+        versionName = "0.6.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         buildConfigField("String", "DEFAULT_SERVER", "\"https://sharezone.flander.dev\"")
     }

@@ -19,8 +19,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 uuid = "1.29"
 blake3 = "1.8.9"
-sharezone-crypto = { version = "0.5.0", path = "../sharezone-crypto" }
+sharezone-crypto = { version = "0.6.0", path = "../sharezone-crypto" }
 serde_json = "1.0.157"
 ratatui = "0.30"
 serde = { version = "1.0.230", features = ["derive"] }
-sharezone-update = { version = "0.5.0", path = "../sharezone-update" }
+sharezone-update = { version = "0.6.0", path = "../sharezone-update" }

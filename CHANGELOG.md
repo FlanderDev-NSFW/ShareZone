@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - **Updates:** the CLI (`sharezone-cli update`, and `u` on its Overview), the Linux desktop app (`sharezone --update-check` / `--update`, and a check at start) and the Android app (a daily check that notifies you and opens the system installer) check the GitHub release and install only a file whose SHA256 matches `SHA256SUMS`. The server gets `deploy/check-update.sh`, which only reports; updating it stays a deliberate step. See DESIGN.md §13.
 
