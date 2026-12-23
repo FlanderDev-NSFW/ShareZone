@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+- **CLI:** a file in a watched folder is shared only once it has stopped changing for two minutes, and temporary download names (`.part`, `.!qB`, `.crdownload` and similar) are skipped. Without this, a folder that a downloader writes into could share half-finished files.
+
 ## 0.6.0
 
 - **Updates:** the CLI (`sharezone-cli update`, and `u` on its Overview), the Linux desktop app (`sharezone --update-check` / `--update`, and a check at start) and the Android app (a daily check that notifies you and opens the system installer) check the GitHub release and install only a file whose SHA256 matches `SHA256SUMS`. The server gets `deploy/check-update.sh`, which only reports; updating it stays a deliberate step. See DESIGN.md §13.

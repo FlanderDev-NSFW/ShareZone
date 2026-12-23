@@ -59,6 +59,10 @@ pub fn scan_folder(core: &Core, folder: &Folder, seen: &mut BTreeSet<String>, ba
                 seen.insert(key);
                 continue;
             }
+            // Still being written (a download, a copy): look again on a later scan.
+            if !settled(&path, &entry) {
+                continue;
+            }
             if report.published + report.failed >= MAX_PER_SCAN {
                 return Ok(report);
             }
@@ -73,6 +77,33 @@ pub fn scan_folder(core: &Core, folder: &Folder, seen: &mut BTreeSet<String>, ba
         }
     }
     Ok(report)
+}
+
+/// Seconds a file must stay unchanged before it is shared. Downloaders write to a temporary name
+/// and then rename, but some (and copies over the network) write in place.
+pub const SETTLE_SECS: u64 = 120;
+
+/// Temporary names used by common downloaders and copy tools, and hidden files.
+pub fn is_temporary(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.starts_with('.')
+        || name.starts_with('~')
+        || [".part", ".crdownload", ".tmp", ".download", ".!qb"].iter().any(|suffix| lower.ends_with(suffix))
+        || lower.contains(".!qb")
+}
+
+fn settled(path: &Path, entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if is_temporary(&name) {
+        return false;
+    }
+    let Ok(meta) = entry.metadata().or_else(|_| std::fs::metadata(path)) else { return false };
+    let Ok(modified) = meta.modified() else { return false };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age.as_secs() >= SETTLE_SECS,
+        // Modified in the future (clock change): not settled yet.
+        Err(_) => false,
+    }
 }
 
 fn publish(core: &Core, zone: &Uuid, path: &Path) -> Result<()> {
@@ -123,5 +154,22 @@ fn mime_for(name: &str) -> &'static str {
         "txt" => "text/plain",
         "pdf" => "application/pdf",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_temporary;
+
+    #[test]
+    fn downloads_in_progress_are_recognised() {
+        assert!(is_temporary("movie.mkv.part"));
+        assert!(is_temporary("movie.mkv.!qB"));
+        assert!(is_temporary("movie.mkv.!qB.part"));
+        assert!(is_temporary("clip.mp4.crdownload"));
+        assert!(is_temporary("~$report.docx"));
+        assert!(is_temporary(".hidden.jpg"));
+        assert!(!is_temporary("holiday.jpg"));
+        assert!(!is_temporary("Movie (2020).mkv"));
     }
 }
