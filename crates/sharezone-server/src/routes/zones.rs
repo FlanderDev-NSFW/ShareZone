@@ -25,6 +25,7 @@ use crate::{
     auth::Auth,
     error::{AppError, AppResult, bad, conflict, forbidden, not_found},
     events::{self, Routed},
+    presence::has_address,
     util::{check_name, now_ms, sha256_hex, verify_sig},
 };
 
@@ -428,7 +429,7 @@ pub async fn devices(State(st): State<AppState>, auth: Auth, Path(id): Path<Stri
                         params![zone.to_string(), epoch, device.id],
                         |r| r.get(0),
                     )?;
-                    Ok(ZoneDevice { online: presence.is_online(&device.id), device, has_current_key })
+                    Ok(ZoneDevice { online: presence.is_online(&device.id) && has_address(c, &device.id)?, device, has_current_key })
                 })
                 .collect::<AppResult<Vec<_>>>()
         })
@@ -449,7 +450,10 @@ pub async fn put_waiting(State(st): State<AppState>, auth: Auth, Path(id): Path<
             require_device_in_zone(c, &zone, &auth.device_id)
         })
         .await?;
-    Ok(Json(WaitingResp { online: st.presence.set_waiting(zone, &me, req.devices) }))
+    // Noted first: whoever becomes reachable from here on is reported by `wake_waiting`.
+    let online = st.presence.set_waiting(zone, &me, req.devices);
+    let online = st.db.call(move |c| Ok(online.into_iter().filter(|d| has_address(c, d).unwrap_or(false)).collect())).await?;
+    Ok(Json(WaitingResp { online }))
 }
 
 /// Every device (any state) of every member and of every user who signed one of this zone's

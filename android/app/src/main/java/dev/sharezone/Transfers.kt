@@ -260,10 +260,12 @@ class SzPushService : PushService() {
     }
 
     override fun onMessage(message: PushMessage, instance: String) {
-        val id = runCatching {
-            JSONObject(String(message.content)).takeIf { it.optString("t") == "req" }?.getString("id")
-        }.getOrNull() ?: return
-        Transfers.serve(this, id)
+        val msg = runCatching { JSONObject(String(message.content)) }.getOrNull() ?: return
+        when (msg.optString("t")) {
+            "req" -> msg.optString("id").takeIf { it.isNotEmpty() }?.let { Transfers.serve(this, it) }
+            // A device that lacks news from this phone's list is online now (DESIGN.md §14).
+            "list" -> Work.syncSoon(applicationContext)
+        }
     }
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {

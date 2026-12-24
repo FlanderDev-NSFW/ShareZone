@@ -126,15 +126,16 @@ async fn run(st: AppState, s: Session, since: Option<i64>, mut socket: WebSocket
         .await?;
     let mut conn = Conn { st: st.clone(), s, zones: HashSet::new(), last: since.unwrap_or(head) };
     let resync = since.is_some_and(|c| c + 1 < oldest);
-    send(&mut socket, &WsMessage::Hello { head, resync }).await?;
-    conn.replay(&mut socket).await?;
-
+    // Before the device hears that it's connected: what it does next relies on it.
     let _online = conn.active().then(|| {
         let (st, device) = (st.clone(), conn.s.device_id.clone());
         let online = st.presence.enter(&device);
         tokio::spawn(async move { presence::wake_waiting(&st, &device).await });
         online
     });
+    send(&mut socket, &WsMessage::Hello { head, resync }).await?;
+    conn.replay(&mut socket).await?;
+
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
     loop {

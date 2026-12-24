@@ -133,7 +133,7 @@ pub struct Core {
     store: Store,
     key: DeviceKey,
     /// For servers that don't store lists: what reaches the other devices, and what happened.
-    pub(crate) swap: crate::swap::SwapState,
+    pub(crate) swap: std::sync::Arc<crate::swap::SwapState>,
 }
 
 impl Core {
@@ -823,6 +823,14 @@ impl Core {
     /// publish local files, fetch remote entries.
     pub async fn sync_zone(&self, zone: &ZoneId) -> CoreResult<SyncReport> {
         let (mut view, mut keys_received) = self.verify_zone(zone).await?;
+        // First the own address, then the look at who is online: of two devices that connect at
+        // the same time, the later one sees the other.
+        if view.info.lists_on_devices
+            && let Some(t) = self.swap.transfers()
+            && t.publish_address().await
+        {
+            (view, keys_received) = self.verify_zone(zone).await.map(|(v, n)| (v, n + keys_received))?;
+        }
         if self.wants_fresh_key(zone, &view)? {
             match self.rotate_key(zone).await {
                 Ok(epoch) => {

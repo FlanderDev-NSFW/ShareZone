@@ -236,7 +236,9 @@ impl ShareZone {
         let core2 = self.core.clone();
         let transfers = self.transfers.lock().unwrap().clone();
         let task = tokio::spawn(async move {
-            let stream = tokio::spawn(events::run(core, tx));
+            // Ends with this task, so that `stop_events` closes the connection right away.
+            let mut stream = tokio::task::JoinSet::new();
+            stream.spawn(events::run(core, tx));
             while let Some(ev) = rx.recv().await {
                 match ev {
                     StreamEvent::Connected { resync } => listener.on_connected(resync),
@@ -252,7 +254,6 @@ impl ShareZone {
                     }
                 }
             }
-            stream.abort();
         });
         *self.events.lock().unwrap() = Some(task);
     }

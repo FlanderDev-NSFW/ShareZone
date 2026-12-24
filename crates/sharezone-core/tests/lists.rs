@@ -80,13 +80,14 @@ impl Drop for Server {
 }
 
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
-    for _ in 0..600 {
+    // Well below the first retry: things have to work without one.
+    for _ in 0..400 {
         if ok() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("waited 30 s for: {what}");
+    panic!("waited 20 s for: {what}");
 }
 
 /// A device with the app: syncs when it connects and when it hears of new entries.
@@ -248,6 +249,74 @@ async fn devices_that_never_meet() {
     for a in [&mut phone, &mut boxx, &mut laptop, &mut tablet] {
         a.offline().await;
     }
+}
+
+/// As after a restart of the server: nobody sees anybody online yet when they look.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_connect_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut srv = Server::start(tmp.path(), 0, false).await;
+    let (mut phone, mut boxx, mut laptop, zone) = alice(&srv, tmp.path()).await;
+    for a in [&boxx, &laptop] {
+        a.core.sync_all().await.unwrap();
+    }
+    let mut names = vec![];
+    for round in 0..4 {
+        for (who, a) in [("phone", &mut phone), ("box", &mut boxx), ("laptop", &mut laptop)] {
+            let name = format!("{round}-{who}.jpg");
+            a.add(&name, name.as_bytes());
+            names.push(name);
+            a.online();
+        }
+        names.sort();
+        let want: Vec<&str> = names.iter().map(String::as_str).collect();
+        for a in [&phone, &boxx, &laptop] {
+            a.until_shows(&zone, &want).await;
+        }
+        for a in [&mut phone, &mut boxx, &mut laptop] {
+            a.offline().await;
+        }
+        if round == 1 {
+            srv = srv.restart(false).await;
+        }
+    }
+    drop(srv);
+}
+
+/// A phone whose app isn't open: it only syncs now and then, or when a push wakes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_in_the_background() {
+    let tmp = tempfile::tempdir().unwrap();
+    let srv = Server::start(tmp.path(), 0, false).await;
+    let (mut phone, mut boxx, mut laptop, zone) = alice(&srv, tmp.path()).await;
+    phone.add("one.jpg", b"first");
+    laptop.core.sync_all().await.unwrap(); // shares what's added after it joined
+    laptop.add("other.jpg", b"from the laptop");
+    laptop.core.sync_all().await.unwrap();
+    phone.core.sync_all().await.unwrap();
+    let box_id = boxx.core.device_id();
+    assert!(phone.core.store().has_news_for(&zone, &phone.core.device_id(), &box_id).unwrap());
+    boxx.online();
+    // The box publishes its address with its first sync; the server's push comes after that.
+    for _ in 0..200 {
+        if phone.core.api().device_addr(&box_id).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    phone.core.sync_all().await.unwrap();
+    boxx.until_shows(&zone, &["one.jpg"]).await;
+    assert!(!phone.core.store().has_news_for(&zone, &phone.core.device_id(), &box_id).unwrap());
+    laptop.core.sync_all().await.unwrap();
+    boxx.until_shows(&zone, &["one.jpg", "other.jpg"]).await;
+    // One visit works both ways: the laptop heard of the phone's file, and the phone hears of
+    // the laptop's as soon as it has news itself.
+    assert_eq!(laptop.shows(&zone), ["one.jpg", "other.jpg"]);
+    phone.add("two.jpg", b"second");
+    phone.core.sync_all().await.unwrap();
+    assert_eq!(phone.shows(&zone).iter().filter(|n| *n == "other.jpg").count(), 1);
+    boxx.until_shows(&zone, &["one.jpg", "other.jpg", "two.jpg"]).await;
+    boxx.offline().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

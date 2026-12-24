@@ -19,7 +19,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -45,18 +45,19 @@ const STEP: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(12);
 const WHOLE: Duration = Duration::from_secs(180);
 const REVISIT: Duration = Duration::from_secs(15 * 60);
-/// A device that couldn't be reached isn't tried again before this.
-const RETRY: Duration = Duration::from_secs(60);
+/// A device that is online but couldn't be reached is tried again after this, and after twice
+/// as long each further time.
+const RETRY: Duration = Duration::from_secs(30);
 const AT_ONCE: usize = 8;
 
 /// What [`Core`] keeps about swapping, for as long as the process runs.
 pub(crate) struct SwapState {
     transfers: Mutex<Weak<Transfers>>,
     visits: Mutex<HashMap<(ZoneId, DeviceId), Visit>>,
-    /// Zones whose lists changed because another device called.
+    /// Zones to sync: another device called and brought news, or one is to be tried again.
     changed: broadcast::Sender<ZoneId>,
-    /// The event stream is open: the server tells others that this device is online.
-    live: AtomicBool,
+    /// Which event stream is open (0: none): the server tells others that this device is online.
+    live: AtomicU64,
     /// A server that doesn't store lists was seen.
     in_use: AtomicBool,
     /// This device's address isn't known to the server (any more).
@@ -67,7 +68,14 @@ pub(crate) struct SwapState {
 #[derive(Clone, Copy)]
 struct Visit {
     at: Instant,
-    ok: bool,
+    /// Failed attempts in a row.
+    failed: u32,
+}
+
+impl Visit {
+    fn pause(&self) -> Duration {
+        (RETRY * 2u32.pow(self.failed.clamp(1, 6) - 1)).min(REVISIT)
+    }
 }
 
 impl Default for SwapState {
@@ -76,7 +84,7 @@ impl Default for SwapState {
             transfers: Default::default(),
             visits: Default::default(),
             changed: broadcast::channel(64).0,
-            live: AtomicBool::new(false),
+            live: AtomicU64::new(0),
             in_use: AtomicBool::new(false),
             address_due: AtomicBool::new(true),
             running: AtomicUsize::new(0),
@@ -98,12 +106,19 @@ impl SwapState {
     }
 
     /// Newly connected: others may have changed meanwhile, and the server may have restarted.
-    pub fn set_live(&self, on: bool) {
-        self.live.store(on, Ordering::SeqCst);
-        if on {
-            self.visits.lock().unwrap().clear();
-            self.address_due.store(true, Ordering::SeqCst);
-        }
+    pub fn connected(&self, stream: u64) {
+        self.live.store(stream, Ordering::SeqCst);
+        self.visits.lock().unwrap().clear();
+        self.address_due.store(true, Ordering::SeqCst);
+    }
+
+    /// Ignored if another stream has taken over since.
+    pub fn disconnected(&self, stream: u64) {
+        let _ = self.live.compare_exchange(stream, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::SeqCst) != 0
     }
 
     /// The endpoint closed; the next one has another address.
@@ -112,17 +127,37 @@ impl SwapState {
     }
 
     pub fn expects_visits(&self) -> bool {
-        self.live.load(Ordering::SeqCst) && self.in_use.load(Ordering::SeqCst)
+        self.is_live() && self.in_use.load(Ordering::SeqCst)
     }
 
-    fn note(&self, zone: &ZoneId, peer: &str, ok: bool) {
-        self.visits.lock().unwrap().insert((*zone, peer.into()), Visit { at: Instant::now(), ok });
+    /// The server says that a device which couldn't be reached can be now.
+    pub fn retry(&self, zone: &ZoneId) {
+        self.visits.lock().unwrap().retain(|(z, _), v| z != zone || v.failed == 0);
+    }
+
+    fn note(self: &Arc<Self>, zone: &ZoneId, peer: &str, ok: bool) {
+        let v = {
+            let mut visits = self.visits.lock().unwrap();
+            let v = visits.entry((*zone, peer.into())).or_insert(Visit { at: Instant::now(), failed: 0 });
+            *v = Visit { at: Instant::now(), failed: if ok { 0 } else { v.failed + 1 } };
+            *v
+        };
+        if !ok && self.is_live() {
+            // Nothing else may lead to a sync by then.
+            let (this, zone) = (Arc::downgrade(self), *zone);
+            tokio::spawn(async move {
+                tokio::time::sleep(v.pause() + Duration::from_millis(200)).await;
+                if let Some(this) = this.upgrade().filter(|s| s.is_live()) {
+                    let _ = this.changed.send(zone);
+                }
+            });
+        }
     }
 
     fn due(&self, zone: &ZoneId, peer: &str, has_news: bool) -> bool {
         match self.visits.lock().unwrap().get(&(*zone, peer.into())) {
             None => true,
-            Some(v) if !v.ok => v.at.elapsed() > RETRY,
+            Some(v) if v.failed > 0 => v.at.elapsed() > v.pause(),
             Some(v) => has_news || v.at.elapsed() > REVISIT,
         }
     }
@@ -166,21 +201,29 @@ enum Msg {
 }
 
 impl Transfers {
+    /// If connected and the server may not know this device's address: publish it, so that others
+    /// can visit. Returns whether it did.
+    pub(crate) async fn publish_address(self: &Arc<Self>) -> bool {
+        let state = &self.core().swap;
+        state.in_use.store(true, Ordering::SeqCst);
+        if !state.is_live() || !state.address_due.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        if let Err(e) = self.go_online().await {
+            state.address_due.store(true, Ordering::SeqCst);
+            tracing::debug!("publishing the address: {e}");
+            return false;
+        }
+        true
+    }
+
     /// Visit the devices of a zone that are online and due. Returns how many items were news.
     /// Devices that can't be reached are left for later; the server wakes this one for them.
     pub(crate) async fn swap_lists(self: &Arc<Self>, view: &ZoneView) -> usize {
         let core = self.core().clone();
         let state = &core.swap;
-        state.in_use.store(true, Ordering::SeqCst);
         let _running = Running::new(&state.running);
         let (zone, me) = (view.info.id, core.device_id());
-        if state.live.load(Ordering::SeqCst)
-            && state.address_due.swap(false, Ordering::SeqCst)
-            && let Err(e) = self.go_online().await
-        {
-            state.address_due.store(true, Ordering::SeqCst);
-            tracing::debug!("publishing the address: {e}");
-        }
         let news_for = |d: &str| core.store().has_news_for(&zone, &me, d).unwrap_or(false);
         let others: Vec<(DeviceId, bool)> =
             view.devices.iter().filter(|d| d.admitted && d.device.device.id != me).map(|d| (d.device.device.id.clone(), d.device.online)).collect();

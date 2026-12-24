@@ -4,7 +4,13 @@
 //! Used while an app is visible, by the desktop app all the time (it has no push wake-up), and
 //! by the requester side of a transfer.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use sharezone_proto::{Event, EventKind, WsMessage};
@@ -35,17 +41,19 @@ pub enum StreamEvent {
 /// abort the task to stop earlier. The cursor is stored after each event is handed over.
 pub async fn run(core: Arc<Core>, tx: mpsc::UnboundedSender<StreamEvent>) {
     let mut backoff = Duration::from_secs(1);
-    let _live = LiveGuard(core.clone());
+    static STREAMS: AtomicU64 = AtomicU64::new(1);
+    let stream = STREAMS.fetch_add(1, Ordering::Relaxed);
+    let _live = LiveGuard(core.clone(), stream);
     loop {
         if tx.is_closed() {
             return;
         }
         let started = tokio::time::Instant::now();
-        let reason = match connect_once(&core, &tx).await {
+        let reason = match connect_once(&core, stream, &tx).await {
             Ok(()) => return, // receiver gone
             Err(e) => e,
         };
-        core.swap.set_live(false);
+        core.swap.disconnected(stream);
         tracing::debug!("event stream: {reason}");
         if tx.send(StreamEvent::Disconnected(reason)).is_err() {
             return;
@@ -60,16 +68,16 @@ pub async fn run(core: Arc<Core>, tx: mpsc::UnboundedSender<StreamEvent>) {
 }
 
 /// The stream ends by aborting its task, too.
-struct LiveGuard(Arc<Core>);
+struct LiveGuard(Arc<Core>, u64);
 
 impl Drop for LiveGuard {
     fn drop(&mut self) {
-        self.0.swap.set_live(false);
+        self.0.swap.disconnected(self.1);
     }
 }
 
 /// `Ok(())` only when the receiver is gone; any connection problem is an `Err` with a reason.
-async fn connect_once(core: &Core, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<(), String> {
+async fn connect_once(core: &Core, stream: u64, tx: &mpsc::UnboundedSender<StreamEvent>) -> Result<(), String> {
     let Some(token) = core.api().token() else {
         return Err("not signed in".into());
     };
@@ -88,8 +96,8 @@ async fn connect_once(core: &Core, tx: &mpsc::UnboundedSender<StreamEvent>) -> R
         let next = tokio::select! {
             m = tokio::time::timeout(SILENCE, ws.next()) => m,
             zone = lists.recv() => {
-                // Another device handed over its list. To the apps that's what a server that
-                // stores lists would tell them.
+                // Another device handed over its list (or is to be asked again). To the apps
+                // that's what a server that stores lists would tell them.
                 if let Ok(zone) = zone {
                     let event = Event { cursor: 0, kind: EventKind::EntryAdded, zone_id: Some(zone), payload: serde_json::json!({}), at: now_ms() };
                     if tx.send(StreamEvent::Event(event)).is_err() {
@@ -123,13 +131,16 @@ async fn connect_once(core: &Core, tx: &mpsc::UnboundedSender<StreamEvent>) -> R
                 if since.is_none() || resync {
                     save_cursor(core, head);
                 }
-                core.swap.set_live(true);
+                core.swap.connected(stream);
                 if tx.send(StreamEvent::Connected { resync }).is_err() {
                     return Ok(());
                 }
             }
             WsMessage::Event { event } => {
                 let cursor = event.cursor;
+                if let (0, EventKind::EntryAdded, Some(zone)) = (cursor, event.kind, &event.zone_id) {
+                    core.swap.retry(zone);
+                }
                 if tx.send(StreamEvent::Event(event)).is_err() {
                     return Ok(());
                 }

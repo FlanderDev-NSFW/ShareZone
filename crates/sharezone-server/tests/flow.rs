@@ -502,11 +502,18 @@ async fn a_server_that_only_passes_on() {
     let w = srv.ok(Method::PUT, &format!("/zones/{zone}/waiting"), &phone.token, Some(waiting)).await;
     assert_eq!(w["online"], json!([]));
     assert!(tokio::time::timeout(Duration::from_millis(300), pushes.recv()).await.is_err(), "not before");
-    let mut pc_ws = ws(&srv, &pc.token, None).await;
+    // The tablet has no address yet: too early for the phone to try it.
+    srv.ok(Method::POST, &format!("/devices/{}/approve", tablet.id), &phone.token, Some(cert(&phone, alice, &tablet.id, "tablet"))).await;
+    srv.ok(Method::PUT, &format!("/zones/{zone}/waiting"), &phone.token, Some(json!({"devices": [pc.id, tablet.id]}))).await;
+    let mut tablet_ws = ws(&srv, &tablet.token, None).await;
+    wait_for(&mut tablet_ws, "hello", |v| v["type"] == "hello").await;
+    assert!(tokio::time::timeout(Duration::from_millis(300), pushes.recv()).await.is_err(), "no address yet");
+    srv.ok(Method::PUT, "/devices/me/addr", &tablet.token, Some(json!({"relay_url": null, "direct_addrs": ["203.0.113.78:1"]}))).await;
     let (_, _, body) = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
     let plain: Value = serde_json::from_slice(&push::decrypt(&ua, &auth_secret, &body)).unwrap();
     assert_eq!(plain, json!({"t": "list", "id": zone}));
-    let _ = pc_ws.close(None).await;
+    let _pc_ws = ws(&srv, &pc.token, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(300), pushes.recv()).await.is_err(), "not again right after");
 
     let disk = on_disk(srv.dir.path());
     for trace in [entry.to_string(), id, "203.0.113.78".into(), "request_incoming".into(), "request_updated".into()] {

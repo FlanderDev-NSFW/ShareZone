@@ -17,7 +17,7 @@ use crate::{
     auth::{Auth, Session},
     error::{AppError, AppResult, bad, forbidden, not_found},
     events::{self, Routed},
-    push,
+    presence, push,
     util::{check_name, now_ms, verify_sig},
 };
 
@@ -215,6 +215,7 @@ pub async fn put_addr(State(st): State<AppState>, auth: Auth, Json(mut addr): Js
     }
     addr.updated_at = now_ms();
     let json = serde_json::to_string(&addr)?;
+    let me = auth.device_id.clone();
     st.db
         .call(move |c| {
             Ok(c.execute(
@@ -224,6 +225,7 @@ pub async fn put_addr(State(st): State<AppState>, auth: Auth, Json(mut addr): Js
             )?)
         })
         .await?;
+    tokio::spawn(async move { presence::wake_waiting(&st, &me).await });
     Ok(StatusCode::NO_CONTENT)
 }
 

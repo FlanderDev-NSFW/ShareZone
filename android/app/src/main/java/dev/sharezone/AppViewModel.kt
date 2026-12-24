@@ -424,7 +424,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val listener = object : EventListener {
         override fun onConnected(resync: Boolean) {
-            if (resync) refresh()
+            // Also without a gap in the events: with lists kept on the devices, the others are asked.
+            if (resync) refresh() else syncLater()
         }
 
         override fun onEvent(kind: String, zoneId: String?, serve: String?) {
