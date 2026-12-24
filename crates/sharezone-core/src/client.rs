@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     api::{Api, ApiError},
     meta::EntryMeta,
-    store::{CachedEntry, Store, now_ms},
+    store::{CachedEntry, PendingPublication, Store, now_ms},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -209,7 +209,7 @@ impl Core {
         Ok(self.store.get_str(kv::USER_ID)?.and_then(|s| Uuid::parse_str(&s).ok()))
     }
 
-    fn me(&self) -> CoreResult<UserId> {
+    pub(crate) fn me(&self) -> CoreResult<UserId> {
         self.user_id()?.ok_or_else(|| state("not signed in"))
     }
 
@@ -709,7 +709,6 @@ impl Core {
         if view.my_role(&me) < Some(ZoneRole::Member) {
             return Ok((0, 0));
         }
-        let source = self.key.id();
         let mut published = 0;
         if let Some(key) = self.store.zone_key(zone, view.info.current_epoch)? {
             loop {
@@ -719,22 +718,8 @@ impl Core {
                 }
                 let mut batch = Vec::with_capacity(pending.len());
                 for p in &pending {
-                    let (entry, thumb) = (&p.entry_id, &p.thumb);
-                    let f = self.store.local_file(p.local_id)?.ok_or_else(|| state("indexed file vanished"))?;
-                    let meta = EntryMeta {
-                        name: f.file.name.clone(),
-                        size: f.file.size,
-                        mime: f.file.mime.clone(),
-                        kind: f.file.kind,
-                        blake3: hex::encode(f.hash.ok_or_else(|| state("unhashed file queued"))?),
-                        taken_at: f.file.taken_at,
-                    };
-                    let meta_ct = blob::encrypt(&key, BlobKind::Meta, zone, entry, &source, &meta.to_bytes())?;
-                    let thumb_ct = match thumb {
-                        Some(t) if t.len() + blob::OVERHEAD <= limits::MAX_THUMB_CT => Some(blob::encrypt(&key, BlobKind::Thumb, zone, entry, &source, t)?),
-                        _ => None,
-                    };
-                    batch.push(NewEntry { id: *entry, epoch: key.epoch, meta_ct, thumb_ct });
+                    let (meta_ct, thumb_ct) = self.seal_entry(zone, &key, p)?;
+                    batch.push(NewEntry { id: p.entry_id, epoch: key.epoch, meta_ct, thumb_ct });
                 }
                 let ids: Vec<EntryId> = batch.iter().map(|e| e.id).collect();
                 self.api.post_entries(zone, batch).await?;
@@ -755,6 +740,26 @@ impl Core {
             }
         }
         Ok((published, deleted))
+    }
+
+    /// Encrypt a file's details and preview for a zone: `(meta_ct, thumb_ct)`.
+    pub(crate) fn seal_entry(&self, zone: &ZoneId, key: &ZoneKey, p: &PendingPublication) -> CoreResult<(Vec<u8>, Option<Vec<u8>>)> {
+        let (entry, source) = (&p.entry_id, self.key.id());
+        let f = self.store.local_file(p.local_id)?.ok_or_else(|| state("indexed file vanished"))?;
+        let meta = EntryMeta {
+            name: f.file.name.clone(),
+            size: f.file.size,
+            mime: f.file.mime.clone(),
+            kind: f.file.kind,
+            blake3: hex::encode(f.hash.ok_or_else(|| state("unhashed file queued"))?),
+            taken_at: f.file.taken_at,
+        };
+        let meta_ct = blob::encrypt(key, BlobKind::Meta, zone, entry, &source, &meta.to_bytes())?;
+        let thumb_ct = match &p.thumb {
+            Some(t) if t.len() + blob::OVERHEAD <= limits::MAX_THUMB_CT => Some(blob::encrypt(key, BlobKind::Thumb, zone, entry, &source, t)?),
+            _ => None,
+        };
+        Ok((meta_ct, thumb_ct))
     }
 
     /// Fetch new entries and tombstones and decrypt them into the local cache. Entries from
@@ -791,19 +796,8 @@ impl Core {
                     let admitted = user.is_some_and(|u| view.roster.role(&u) >= Some(ZoneRole::Member) && view.roster.admits_device(&u, &e.source_device));
                     if !admitted {
                         c.problem = Some("untrusted source".into());
-                    } else if let Some(key) = self.store.zone_key(zone, e.epoch)? {
-                        match blob::decrypt(&key, BlobKind::Meta, zone, &e.id, &e.source_device, &e.meta_ct) {
-                            Ok(plain) => match EntryMeta::from_bytes(&plain) {
-                                Some(m) => c.meta = Some(m),
-                                None => c.problem = Some("unreadable metadata".into()),
-                            },
-                            Err(_) => c.problem = Some("decryption failed".into()),
-                        }
-                        if c.problem.is_none() {
-                            c.thumb = e.thumb_ct.as_ref().and_then(|t| blob::decrypt(&key, BlobKind::Thumb, zone, &e.id, &e.source_device, t).ok());
-                        }
                     } else {
-                        c.problem = Some(format!("no key for epoch {}", e.epoch));
+                        self.open_entry(&mut c, e.epoch, &e.meta_ct, e.thumb_ct.as_deref())?;
                     }
                 }
                 self.store.upsert_remote(&c, e.seq, e.deleted)?;

@@ -32,6 +32,7 @@ pub mod sign_ctx {
     pub const SESSION: &[u8] = b"sharezone/v1/session\0";
     pub const DEVICE_CERT: &[u8] = b"sharezone/v1/device-cert\0";
     pub const ROSTER: &[u8] = b"sharezone/v1/roster\0";
+    pub const LIST_ITEM: &[u8] = b"sharezone/v1/list-item\0";
 }
 
 /// serde helper: `Vec<u8>` as base64url without padding.
@@ -419,6 +420,69 @@ pub struct Entry {
 pub struct EntriesPage {
     pub entries: Vec<Entry>,
     pub next_cursor: i64,
+}
+
+// ---------------------------------------------------------------- lists kept on the devices
+
+/// One line of a device's own list of shared files, for servers that don't store lists
+/// (DESIGN.md §14). Devices hand these to each other directly and pass on those of others, so
+/// each is signed by the device that shares the file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListItem {
+    pub source_device: DeviceId,
+    /// Grows with every item of this device in the zone; "send me what comes after N".
+    pub seq: i64,
+    pub entry_id: EntryId,
+    pub created_at: i64,
+    pub expires_at: i64,
+    /// `None`: the file was removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<ListBody>,
+    #[serde(with = "b64")]
+    pub signature: Vec<u8>,
+}
+
+/// The same ciphertexts as in [`NewEntry`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListBody {
+    pub epoch: u32,
+    #[serde(with = "b64")]
+    pub meta_ct: Vec<u8>,
+    #[serde(default, with = "b64::opt", skip_serializing_if = "Option::is_none")]
+    pub thumb_ct: Option<Vec<u8>>,
+}
+
+impl ListItem {
+    /// Every field but the signature. The source device isn't in it: the signature only fits
+    /// that device's key.
+    pub fn signing_bytes(&self, zone_id: &ZoneId) -> Vec<u8> {
+        fn part(v: &mut Vec<u8>, b: &[u8]) {
+            v.extend((b.len() as u64).to_be_bytes());
+            v.extend(b);
+        }
+        let mut v = sign_ctx::LIST_ITEM.to_vec();
+        v.extend(zone_id.as_bytes());
+        v.extend(self.seq.to_be_bytes());
+        v.extend(self.entry_id.as_bytes());
+        v.extend(self.created_at.to_be_bytes());
+        v.extend(self.expires_at.to_be_bytes());
+        match &self.body {
+            None => v.push(0),
+            Some(b) => {
+                v.push(1);
+                v.extend(b.epoch.to_be_bytes());
+                part(&mut v, &b.meta_ct);
+                match &b.thumb_ct {
+                    None => v.push(0),
+                    Some(t) => {
+                        v.push(1);
+                        part(&mut v, t);
+                    }
+                }
+            }
+        }
+        v
+    }
 }
 
 // ---------------------------------------------------------------- requests

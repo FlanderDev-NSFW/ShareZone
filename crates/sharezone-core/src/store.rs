@@ -95,6 +95,37 @@ const MIGRATIONS: &[&str] = &[r#"
     ALTER TABLE trust ADD COLUMN history TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE trust ADD COLUMN unconfirmed TEXT;
     ALTER TABLE trust ADD COLUMN skipped TEXT NOT NULL DEFAULT '[]';
+"#, r#"
+    -- Servers that don't store lists (DESIGN.md §14): every device keeps the signed items of
+    -- all devices it knows of, its own included, and passes them on.
+    CREATE TABLE list_items(
+        zone_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        source_device TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        removed INTEGER NOT NULL,
+        -- as this device sees it: a source can't make its files stay longer than the zone allows
+        expires_at INTEGER NOT NULL,
+        item TEXT NOT NULL,
+        PRIMARY KEY(zone_id, entry_id)
+    );
+    CREATE INDEX list_items_seq ON list_items(zone_id, source_device, seq);
+    -- How much of each device's list arrived: from anyone, and from that device itself (a third
+    -- device could leave something out).
+    CREATE TABLE list_cursors(
+        zone_id TEXT NOT NULL,
+        source_device TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        direct_seq INTEGER NOT NULL,
+        PRIMARY KEY(zone_id, source_device)
+    );
+    -- How much of this device's own list each other device has.
+    CREATE TABLE list_peers(
+        zone_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        own_seq INTEGER NOT NULL,
+        PRIMARY KEY(zone_id, device_id)
+    );
 "#];
 
 /// Auto-pull gives up on an entry after this many tries, and waits this long between them.
@@ -181,7 +212,7 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-fn uuid(s: String) -> rusqlite::Result<Uuid> {
+pub(crate) fn uuid(s: String) -> rusqlite::Result<Uuid> {
     Uuid::parse_str(&s).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))
 }
 
@@ -207,7 +238,7 @@ impl Store {
         Ok(Self { conn: Mutex::new(c) })
     }
 
-    fn c(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn c(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -451,7 +482,7 @@ impl Store {
         let mut c = self.c();
         let tx = c.transaction()?;
         let z = zone.to_string();
-        for t in ["zone_keys", "roster_hashes", "zone_prefs", "publications", "remote_entries"] {
+        for t in ["zone_keys", "roster_hashes", "zone_prefs", "publications", "remote_entries", "list_items", "list_cursors", "list_peers"] {
             tx.execute(&format!("DELETE FROM {t} WHERE zone_id = ?1"), [&z])?;
         }
         tx.commit()
@@ -766,6 +797,8 @@ impl Store {
     pub fn prune(&self) -> StoreResult<()> {
         let c = self.c();
         c.execute("DELETE FROM remote_entries WHERE expires_at <= ?1 OR deleted = 1", [now_ms()])?;
+        // Removals stay until the file would have expired: until then others may still list it.
+        c.execute("DELETE FROM list_items WHERE expires_at <= ?1", [now_ms()])?;
         c.execute("DELETE FROM publications WHERE state = 'deleted'", [])?;
         // Remember received files for a month; after that the entry is long gone anyway.
         c.execute("DELETE FROM downloads WHERE at <= ?1", [now_ms() - 30 * 24 * 3600 * 1000])?;
