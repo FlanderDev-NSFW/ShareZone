@@ -233,6 +233,13 @@ object Transfers {
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         ctx.startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
+
+    /** The share sheet, with the file attached. */
+    fun send(ctx: Context, uri: String, mime: String?) {
+        val i = Intent(Intent.ACTION_SEND).setType(mime ?: "*/*").putExtra(Intent.EXTRA_STREAM, Uri.parse(uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        i.clipData = android.content.ClipData.newRawUri(null, Uri.parse(uri)) // the grant follows the clip data
+        ctx.startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 }
 
 /** UnifiedPush delivery: the server's payload is `{"t":"req","id":<request id>}` (DESIGN.md §6.3). */

@@ -56,6 +56,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions.unitTests.isIncludeAndroidResources = true
     packaging {
         // cargo-ndk output only; nothing else ships native code.
         jniLibs.useLegacyPackaging = false
@@ -83,4 +84,9 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     testImplementation("junit:junit:4.13.2")
+    // Compose screens on the JVM, drawn for real (FilesTest).
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

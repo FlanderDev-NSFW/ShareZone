@@ -6,7 +6,8 @@ use std::io::Cursor;
 use std::path::Path;
 
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 
 use crate::platform::{self, helper};
 
@@ -14,8 +15,15 @@ const EDGE: u32 = 256;
 const MAX_BYTES: usize = 20 * 1024;
 
 pub fn make(path: &Path, mime: &str) -> Option<Vec<u8>> {
-    let img = if mime.starts_with("image/") { decode(path).or_else(|| external(path)) } else if mime.starts_with("video/") { external(path) } else { None }?;
+    let img = if mime.starts_with("image/") { decode(path).or_else(|| external(path, EDGE)) } else if mime.starts_with("video/") { external(path, EDGE) } else { None }?;
     encode(&img.thumbnail(EDGE, EDGE))
+}
+
+/// A picture of the file for the gallery, at most `edge` pixels on the long side, upright: the
+/// image itself, or a frame of a video. `None` when nothing here can show it.
+pub fn view(path: &Path, mime: &str, edge: u32) -> Option<RgbaImage> {
+    let img = if mime.starts_with("image/") { decode(path).or_else(|| external(path, edge)) } else if mime.starts_with("video/") { external(path, edge) } else { None }?;
+    Some(if img.width().max(img.height()) > edge { img.resize(edge, edge, FilterType::Triangle) } else { img }.into_rgba8())
 }
 
 fn decode(path: &Path) -> Option<DynamicImage> {
@@ -30,13 +38,13 @@ fn decode(path: &Path) -> Option<DynamicImage> {
 
 /// HEIC/AVIF and videos: what the system itself can preview (Windows), else `ffmpegthumbnailer`
 /// or `ffmpeg` if installed.
-fn external(path: &Path) -> Option<DynamicImage> {
-    if let Some(img) = platform::system_thumbnail(path, EDGE) {
+fn external(path: &Path, edge: u32) -> Option<DynamicImage> {
+    if let Some(img) = platform::system_thumbnail(path, edge) {
         return Some(img);
     }
     let out = tempfile_path()?;
     let ok = helper("ffmpegthumbnailer")
-        .args(["-s", "256", "-q", "8", "-c", "jpeg", "-i"])
+        .args(["-s", &edge.to_string(), "-q", "8", "-c", "jpeg", "-i"])
         .arg(path)
         .arg("-o")
         .arg(&out)
@@ -45,7 +53,7 @@ fn external(path: &Path) -> Option<DynamicImage> {
         || helper("ffmpeg")
             .args(["-loglevel", "error", "-y", "-ss", "1", "-i"])
             .arg(path)
-            .args(["-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease"])
+            .args(["-frames:v", "1", "-vf", &format!("scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease")])
             .arg(&out)
             .output()
             .is_ok_and(|o| o.status.success());

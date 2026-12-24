@@ -1,0 +1,4 @@
+<resources>
+    <!-- Only the window behind Compose, seen for a moment at start; the app draws its own theme. -->
+    <style name="Theme.ShareZone" parent="@android:style/Theme.Material.Light.NoActionBar" />
+</resources>

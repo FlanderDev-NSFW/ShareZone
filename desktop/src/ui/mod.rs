@@ -2,7 +2,9 @@
 //! devices, settings. One `Root` entity lives for the whole process; closing the window only
 //! drops the window, so reopening it from the tray shows the same state.
 
+mod files;
 pub mod input;
+mod theme;
 pub mod tray;
 
 use std::collections::HashMap;
@@ -11,34 +13,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, ExternalPaths, FontWeight, Image, ImageFormat, ObjectFit, PathPromptOptions, SharedString,
-    Stateful, Task, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
+    AnyElement, App, ClickEvent, Context, Div, Entity, ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, PathPromptOptions, SharedString,
+    Stateful, Task, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, size,
 };
 use sharezone_core::transfer::{Direction, Phase};
 use sharezone_core::{CachedEntry, CoreError, NewIdentity, OwnDevice, RequestPolicy, Transfer, TransferPrefs};
-use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, KeyStorage, Paths, Role, Status, WatchState};
+use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, KeyStorage, Paths, Role, Status, Theme, WatchState};
 use sharezone_desktop::platform;
 use sharezone_proto::{CreateInviteReq, DeviceState, EntryId, GlobalRole, Platform, RequestId, UserId, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
 use tokio::sync::watch;
 
+use files::{Gallery, View};
 use input::{Submit, TextInput};
+use theme::*;
 use tray::TrayState;
 
 pub const DEFAULT_SERVER: &str = "https://sharezone.flander.dev";
 
 const THIS_PLATFORM: Platform = if cfg!(windows) { Platform::Windows } else { Platform::Linux };
-
-// Colors.
-const BG: u32 = 0xf4f5f7;
-const SIDEBAR: u32 = 0xe9ecef;
-const CARD: u32 = 0xffffff;
-const BORDER: u32 = 0xd6dae0;
-const TEXT: u32 = 0x1f2328;
-const MUTED: u32 = 0x5f6b7a;
-const ACCENT: u32 = 0x2e7d6b;
-const ACCENT_SOFT: u32 = 0xdcefe9;
-const WARN: u32 = 0xa15c00;
-const ERROR: u32 = 0xb42318;
 
 /// Messages from the tray and from other launches (single instance).
 #[derive(Debug)]
@@ -114,8 +106,16 @@ pub struct Root {
     mono_font: SharedString,
     /// The core's transfers (both directions), refreshed when they change.
     transfers: Vec<Transfer>,
-    /// Where entries of the open zone were saved on this computer.
-    downloaded: HashMap<EntryId, PathBuf>,
+    /// Where files of the open zone are on this computer (downloaded, or its own).
+    local: HashMap<EntryId, PathBuf>,
+    /// Names of the open zone's devices by id, as the server lists them.
+    device_names: HashMap<String, String>,
+    /// How many files of the open zone are listed.
+    shown: usize,
+    gallery: Option<Gallery>,
+    gallery_focus: FocusHandle,
+    /// Files decoded for the gallery: the open one and its neighbors.
+    views: HashMap<EntryId, View>,
     transfer_watch: bool,
 }
 
@@ -206,8 +206,8 @@ fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, primary: 
         .text_sm()
         .cursor_pointer()
         .flex_shrink_0()
-        .when(primary, |d| d.bg(rgb(ACCENT)).text_color(rgb(0xffffff)).hover(|s| s.bg(rgb(0x256a5a))))
-        .when(!primary, |d| d.bg(rgb(CARD)).border_1().border_color(rgb(BORDER)).text_color(rgb(TEXT)).hover(|s| s.bg(rgb(0xf0f2f4))))
+        .when(primary, |d| d.bg(rgb(ACCENT_FILL)).text_color(rgb(ON_ACCENT)).hover(|s| s.bg(rgb(ACCENT_FILL_HOVER))))
+        .when(!primary, |d| d.bg(rgb(CARD)).border_1().border_color(rgb(BORDER)).text_color(rgb(TEXT)).hover(|s| s.bg(rgb(HOVER))))
         .child(label.into())
 }
 
@@ -238,9 +238,9 @@ fn toggle(id: impl Into<SharedString>, text: impl Into<SharedString>, on: bool) 
                 .rounded(px(10.))
                 .p(px(2.))
                 .flex()
-                .when(on, |d| d.bg(rgb(ACCENT)).justify_end())
-                .when(!on, |d| d.bg(rgb(0xb8bec7)))
-                .child(div().w(px(16.)).h(px(16.)).rounded(px(8.)).bg(rgb(0xffffff))),
+                .when(on, |d| d.bg(rgb(ACCENT_FILL)).justify_end())
+                .when(!on, |d| d.bg(rgb(TOGGLE_OFF)))
+                .child(div().w(px(16.)).h(px(16.)).rounded(px(8.)).bg(rgb(ON_ACCENT))),
         )
         .child(div().text_sm().text_color(rgb(TEXT)).child(text.into()))
 }
@@ -311,7 +311,12 @@ impl Root {
             ui_font: fonts.0,
             mono_font: fonts.1,
             transfers: Vec::new(),
-            downloaded: HashMap::new(),
+            local: HashMap::new(),
+            device_names: HashMap::new(),
+            shown: files::PAGE,
+            gallery: None,
+            gallery_focus: cx.focus_handle(),
+            views: HashMap::new(),
             transfer_watch: false,
         }
     }
@@ -515,7 +520,10 @@ impl Root {
             self.load_identities();
             self.load_zones(cx);
             match self.screen.clone() {
-                Screen::Zone(z) => self.load_entries(&z),
+                Screen::Zone(z) => {
+                    self.load_entries(&z);
+                    self.load_device_names(z, cx);
+                }
                 Screen::Devices => self.load_devices(cx),
                 _ => {}
             }
@@ -545,15 +553,29 @@ impl Root {
                 thumbs.insert(en.entry_id, i);
             }
         }
-        self.downloaded = entries
-            .iter()
-            .filter_map(|en| Some((en.entry_id, PathBuf::from(e.core.store().download_path(&en.entry_id).ok().flatten()?))))
-            .filter(|(_, p)| p.exists())
-            .collect();
+        self.local = files::local_paths(&e.core, &entries);
         self.thumbs = thumbs;
         self.entries = entries;
         self.publish = e.core.store().zone_publish(zone).unwrap_or(true);
         self.auto_pull = e.core.store().auto_pull(zone).unwrap_or(false);
+    }
+
+    /// Who the files are from. Quietly: without an answer they are from "another device".
+    fn load_device_names(&mut self, zone: ZoneId, cx: &mut Context<Self>) {
+        let Some(e) = self.engine.clone() else { return };
+        let core = e.core.clone();
+        let h = e.spawn(async move { core.api().zone_devices(&zone).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(devices)) = h.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.screen == Screen::Zone(zone) {
+                        this.device_names = files::device_names(devices);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn load_devices(&mut self, cx: &mut Context<Self>) {
@@ -568,9 +590,15 @@ impl Root {
         self.signout_offline = false;
         self.show_members = false;
         self.removing = None;
+        self.close_gallery(cx);
         match &s {
             Screen::Zone(z) => {
+                if self.screen != s {
+                    self.shown = files::PAGE;
+                    self.device_names.clear();
+                }
                 self.load_entries(z);
+                self.load_device_names(*z, cx);
                 let (core, z2) = (self.engine.as_ref().map(|e| e.core.clone()), *z);
                 if let Some(core) = core {
                     self.run(cx, async move { core.sync_zone(&z2).await.map_err(err) }, move |this, _, _| {
@@ -1054,7 +1082,7 @@ impl Root {
                 .text_ellipsis()
                 .whitespace_nowrap()
                 .when(active, |d| d.bg(rgb(CARD)).text_color(rgb(ACCENT)).font_weight(FontWeight::SEMIBOLD))
-                .when(!active, |d| d.text_color(rgb(TEXT)).hover(|s| s.bg(rgb(0xdfe3e7))))
+                .when(!active, |d| d.text_color(rgb(TEXT)).hover(|s| s.bg(rgb(SIDEBAR_HOVER))))
                 .child(text)
         };
         let mut zones = div().flex().flex_col().gap_0p5();
@@ -1202,9 +1230,8 @@ impl Root {
         };
         let owner = z.my_role == ZoneRole::Owner;
         let can_post = z.my_role != ZoneRole::Viewer;
-        let visible: Vec<&CachedEntry> = self.entries.iter().filter(|e| e.problem.is_none() && e.meta.is_some()).collect();
-        let hidden = self.entries.len() - visible.len();
-        let me = self.engine.as_ref().map(|e| e.core.device_id());
+        let visible = self.entries.iter().filter(|e| e.problem.is_none() && e.meta.is_some()).count();
+        let hidden = self.entries.len() - visible;
 
         let mut header = div()
             .flex()
@@ -1313,77 +1340,20 @@ impl Root {
         if hidden > 0 {
             col = col.child(label(format!("{hidden} item(s) can't be shown yet (waiting for a key, or from a device that isn't verified).")));
         }
-        let mut grid = div().flex().flex_wrap().gap_3();
-        for e in &visible {
-            let meta = e.meta.as_ref().expect("filtered");
-            let mine = Some(&e.source_device) == me.as_ref();
-            let thumb: AnyElement = match self.thumbs.get(&e.entry_id) {
-                Some(i) => img(i.clone()).w(px(140.)).h(px(140.)).rounded_md().object_fit(ObjectFit::Cover).into_any_element(),
-                None => div()
-                    .w(px(140.))
-                    .h(px(140.))
-                    .rounded_md()
-                    .bg(rgb(0xe6e9ed))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(meta.kind.as_str().replace('_', " "))
-                    .into_any_element(),
-            };
-            grid = grid.child(
-                div()
-                    .w(px(140.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(thumb)
-                    .child(div().text_xs().overflow_hidden().text_ellipsis().whitespace_nowrap().child(meta.name.clone()))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{} · {}", if mine { "from this computer" } else { "from another device" }, ago(e.created_at))))
-                    .when(!mine, |d| d.child(self.entry_action(zone, e.entry_id, cx))),
-            );
-        }
-        if visible.is_empty() {
-            grid = grid.child(label(if can_post {
+        let mut list = self.render_files(cx);
+        if visible == 0 {
+            list = list.child(label(if can_post {
                 "Nothing here yet. New photos, videos, screenshots and downloads from members' devices show up here. Drop files here to share them."
             } else {
                 "Nothing here yet."
             }));
         }
-        col.child(grid)
+        col.child(list)
             .when(can_post, |d| {
                 d.on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.share(zone, paths.paths().to_vec(), cx)))
                     .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(ACCENT_SOFT)))
             })
             .into_any_element()
-    }
-
-    /// Download, progress (click stops it), open, or retry, for an entry from another device.
-    fn entry_action(&self, zone: ZoneId, entry: EntryId, cx: &mut Context<Self>) -> Stateful<Div> {
-        let t = self.transfers.iter().filter(|t| t.entry_id == entry && t.direction == Direction::Receive).max_by_key(|t| t.updated_at);
-        let link = |id: String, text: String| div().id(SharedString::from(id)).text_xs().text_color(rgb(ACCENT)).cursor_pointer().child(text);
-        match t.map(|t| (&t.phase, t)) {
-            Some((Phase::Requesting | Phase::Waiting(_) | Phase::Transferring, t)) => {
-                let text = match &t.phase {
-                    Phase::Waiting(w) => format!("{w} · stop"),
-                    Phase::Transferring if t.total > 0 => format!("Receiving {} % · stop", t.done * 100 / t.total),
-                    _ => "Asking the other device… · stop".into(),
-                };
-                let id = t.request_id;
-                link(format!("act-{entry}"), text).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
-                    if let Some(e) = &this.engine {
-                        e.cancel_transfer(id);
-                    }
-                }))
-            }
-            _ if self.downloaded.contains_key(&entry) => {
-                let path = self.downloaded[&entry].clone();
-                link(format!("act-{entry}"), "On this computer · open".into()).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&path)))
-            }
-            Some((Phase::Failed(_), _)) => link(format!("act-{entry}"), "Failed · try again".into()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(zone, entry, cx))),
-            _ => link(format!("act-{entry}"), "Download".into()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(zone, entry, cx))),
-        }
     }
 
     /// Requests waiting for this computer's decision ("ask" policy).
@@ -1552,8 +1522,20 @@ impl Root {
 
         let autostart = s.autostart;
         let notifications = s.notifications;
+        let mut look = div().flex().items_center().gap_2().child(label("Colors:"));
+        for (t, id, text) in [(Theme::System, "theme-system", "Same as the system"), (Theme::Light, "theme-light", "Light"), (Theme::Dark, "theme-dark", "Dark")] {
+            look = look.child(button(id, text, s.theme == t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(e) = &this.engine {
+                    let mut s = e.settings();
+                    s.theme = t;
+                    e.set_settings(s);
+                }
+                cx.notify();
+            })));
+        }
         let general = card()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("General"))
+            .child(look)
             .child(toggle("autostart", "Start ShareZone in the tray when I log in", autostart).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(e) = this.engine.clone() {
                     let mut s = e.settings();
@@ -1574,8 +1556,7 @@ impl Root {
                     e.set_settings(s);
                 }
                 cx.notify();
-            })))
-            ;
+            })));
 
         let prefs = e.transfers.prefs().unwrap_or_default();
         let mut policy = div().flex().items_center().gap_2().child(label("When another device asks for a file:"));
@@ -1633,7 +1614,9 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.engine.as_ref().map(|e| e.settings().theme).unwrap_or_default();
+        set_dark(wants_dark(theme, window.appearance()));
         if self.message.as_ref().is_some_and(|(_, is_err, at)| !is_err && at.elapsed() > Duration::from_secs(8)) {
             self.message = None;
         }
@@ -1647,7 +1630,7 @@ impl Render for Root {
                 .rounded_md()
                 .text_sm()
                 .cursor_pointer()
-                .bg(rgb(if is_err { 0xfde8e7 } else { ACCENT_SOFT }))
+                .bg(rgb(if is_err { ERROR_SOFT } else { ACCENT_SOFT }))
                 .text_color(rgb(if is_err { ERROR } else { ACCENT }))
                 .child(format!("{m}   ✕"))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1658,6 +1641,9 @@ impl Render for Root {
         let busy = self.busy > 0;
         let full_screen = matches!(self.screen, Screen::Setup | Screen::Pending | Screen::Loading);
         let (mut outer_banner, inner_banner) = if full_screen { (banner, None) } else { (None, banner) };
+        // Over the gallery, messages belong to it.
+        let (inner_banner, gallery_banner) = if self.gallery.is_some() { (None, inner_banner) } else { (inner_banner, None) };
+        let gallery = self.render_gallery(gallery_banner, window, cx);
         let body: AnyElement = match self.screen.clone() {
             Screen::Loading => div().size_full().flex().items_center().justify_center().child(label("Starting…")).into_any_element(),
             Screen::Setup => self.render_setup(cx),
@@ -1683,7 +1669,8 @@ impl Render for Root {
                             .flex()
                             .flex_col()
                             .children(inner_banner)
-                            .child(div().id("content").flex_1().overflow_y_scroll().p_6().child(content)),
+                            // Its own id per screen: each one starts at the top.
+                            .child(div().id(SharedString::from(format!("content-{:?}", self.screen))).flex_1().overflow_y_scroll().p_6().child(content)),
                     )
                     .into_any_element()
             }
@@ -1698,6 +1685,7 @@ impl Render for Root {
             .relative()
             .children(outer_banner.take())
             .child(div().flex_1().min_h_0().child(body))
+            .children(gallery)
             .when(busy, |d| d.child(div().absolute().top_2().right_3().text_xs().text_color(rgb(MUTED)).child("Working…")))
     }
 }
@@ -1719,7 +1707,22 @@ pub fn show_window(root: &Entity<Root>, cx: &mut App) {
             window_min_size: Some(size(px(720.), px(480.))),
             ..Default::default()
         },
-        move |_, _| r,
+        move |window, cx| {
+            // "Same as the system" follows along while the window is open.
+            let on_change = r.downgrade();
+            window
+                .observe_window_appearance(move |_, cx| {
+                    let _ = on_change.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            // The window goes to the tray; the pictures needn't stay in memory.
+            let on_close = r.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = on_close.update(cx, |r, cx| r.close_gallery(cx));
+                true
+            });
+            r
+        },
     );
     let root = root.clone();
     cx.spawn(async move |cx| {

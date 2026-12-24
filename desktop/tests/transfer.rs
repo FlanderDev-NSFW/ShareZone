@@ -109,7 +109,7 @@ fn desktop_sends_and_receives() {
     std::fs::create_dir_all(&pics).unwrap();
     std::fs::create_dir_all(&downloads).unwrap();
     let folders = vec![Folder::new(pics.clone(), Role::Media).unwrap(), Folder::new(downloads.clone(), Role::Downloads).unwrap()];
-    e.set_settings(Settings { folders: folders.clone(), autostart: false, notifications: false });
+    e.set_settings(Settings { folders: folders.clone(), autostart: false, notifications: false, theme: Default::default() });
     // The machine's real battery and network must not decide the test: no metered/battery rules.
     e.transfers.set_prefs(TransferPrefs { wifi_only: false, pause_on_low_battery: false, ..e.transfers.prefs().unwrap() }).unwrap();
     e.start_background();

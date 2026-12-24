@@ -26,7 +26,7 @@ use sharezone_proto::{DeviceState, EntryId, RequestId, ZoneId};
 use tokio::sync::{mpsc, watch};
 
 pub use keys::KeyStorage;
-pub use settings::{Folder, Paths, Role, Settings};
+pub use settings::{Folder, Paths, Role, Settings, Theme};
 
 /// Quiet time before a changed file is looked at (§12.2).
 const SETTLE: Duration = Duration::from_secs(2);

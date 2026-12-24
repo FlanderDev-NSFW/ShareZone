@@ -448,7 +448,22 @@ Hashing, thumbnails and publishing reuse the core as on Android: BLAKE3 by strea
 
 ### 12.3 Screens
 
-Same flow as the Android app (§7, M3): setup (sign in, or redeem an invite; server field, pre-filled with the last one), pending approval (QR, code and fingerprint; polls every 3 s), home (zone cards, new zone, a "share N files to which zone?" chooser for handed-over files, and a status strip: key storage, each watched folder's state, tray, last sync or the server problem, Sync now, Pause / Resume), zone (thumbnail grid, "Share new files from this computer", Add files…, Invite (copied to the clipboard), members with admit and expiry for owners, drop target), devices (approve after comparing code and fingerprint, revoke, each behind a confirmation), settings (watched folders with add/remove, start at login, notifications, account with fingerprint and data paths, sign out). Sign-out revokes this computer (M5; before that it only logged out), warns if it is the only device (§5.6), deletes the keyring item, wipes the database and restarts the app on the setup screen. Entries from other devices offer **Download** from M6b on. M5 adds zone admin for owners (rename, change roles, remove with a confirmation, "remove location data" for the zone), "Download new files automatically" per zone, and the GPS setting under Sending and receiving.
+Same flow as the Android app (§7, M3): setup (sign in, or redeem an invite; server field, pre-filled with the last one), pending approval (QR, code and fingerprint; polls every 3 s), home (zone cards, new zone, a "share N files to which zone?" chooser for handed-over files, and a status strip: key storage, each watched folder's state, tray, last sync or the server problem, Sync now, Pause / Resume), zone (file list and gallery, below; "Share new files from this computer", Add files…, Invite (copied to the clipboard), members with admit and expiry for owners, drop target), devices (approve after comparing code and fingerprint, revoke, each behind a confirmation), settings (watched folders with add/remove, start at login, notifications, account with fingerprint and data paths, sign out). Sign-out revokes this computer (M5; before that it only logged out), warns if it is the only device (§5.6), deletes the keyring item, wipes the database and restarts the app on the setup screen. Entries from other devices offer **Download** from M6b on. M5 adds zone admin for owners (rename, change roles, remove with a confirmation, "remove location data" for the zone), "Download new files automatically" per zone, and the GPS setting under Sending and receiving.
+
+**Files and gallery** (both apps). Each file of a zone is a row: preview, name, kind, size, which device it is from, age, time left, and a button for what fits right now (Download; progress with Stop; Open, on the desktop also Show in folder; Try again). Device names come from the server, unverified, and are for display only. A click on the row opens the gallery over the whole window:
+
+| | Desktop | Android |
+|---|---|---|
+| Turn | arrow keys, buttons, drag, touchpad swipe, wheel, preview strip | swipe |
+| Zoom | double-click, `+` `−` `0`, Ctrl + wheel, touchpad pinch; drag moves | double-tap, pinch; drag moves |
+| Close | Esc (leaves the zoom first), ✕ | back, swipe down, ✕ |
+| Rest | `I` details, `D` download, Enter open | tap hides the buttons, details sheet, send to another app |
+
+It shows the file itself once it is on the device (this device's own files right away), else the small preview, and says so. Nothing is downloaded just by looking. Pictures are decoded upright to at most 3072 px, for the open file and one neighbor on each side only; videos show a frame and play in the system's player. The gallery is dark in both themes. If the open entry expires or is withdrawn, the next one takes its place.
+
+**Colors**: Settings has System (default), Light and Dark. On the desktop the choice is part of the settings in the database, so before sign-in the window follows the system; Android keeps it outside the account's data, so it survives signing out.
+
+**Tray click on Linux**: the app answers `Activate` by opening the window, which is what a left click sends on KDE and most panels. GNOME's AppIndicator extension (Zorin's too) opens the menu on a single left click by design and sends `Activate` only for a double click; an app can't change that.
 
 ### 12.4 Transfers (M6b, after M4)
 

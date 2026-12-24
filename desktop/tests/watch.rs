@@ -28,7 +28,7 @@ fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
 fn engine(root: &Path, folders: &[(&Path, Role)]) -> (Arc<Engine>, Vec<Folder>) {
     let e = Engine::open(Paths::under(&root.join("app")), "http://127.0.0.1:9", KeySource::Fixed([3; 32])).unwrap();
     let folders: Vec<Folder> = folders.iter().map(|(p, r)| Folder::new(p.to_path_buf(), *r).unwrap()).collect();
-    e.set_settings(Settings { folders: folders.clone(), autostart: false, notifications: false });
+    e.set_settings(Settings { folders: folders.clone(), autostart: false, notifications: false, theme: Default::default() });
     e.start_background();
     (e, folders)
 }

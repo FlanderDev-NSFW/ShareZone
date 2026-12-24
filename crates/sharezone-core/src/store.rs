@@ -678,6 +678,12 @@ impl Store {
         self.c().query_row("SELECT local_id FROM publications WHERE entry_id = ?1", [entry.to_string()], |r| r.get(0)).optional()
     }
 
+    /// Where this device's own file behind an entry is (content URI or path), if it's still there.
+    pub fn own_file(&self, entry: &EntryId) -> StoreResult<Option<String>> {
+        let Some(id) = self.local_file_for_entry(entry)? else { return Ok(None) };
+        Ok(self.local_file(id)?.filter(|f| !f.deleted).map(|f| f.file.uri))
+    }
+
     // ------------------------------------------------------------ remote entries
 
     pub fn upsert_remote(&self, e: &CachedEntry, seq: i64, deleted: bool) -> StoreResult<()> {
@@ -813,6 +819,8 @@ mod tests {
         assert_eq!(pend.len(), 1, "duplicate and pre-join file are not published");
         assert_eq!(pend[0].local_id, a);
         assert_eq!(s.local_file_for_entry(&pend[0].entry_id).unwrap(), Some(a));
+        assert_eq!(s.own_file(&pend[0].entry_id).unwrap().as_deref(), Some("/home/u/Pictures/again.jpg"));
+        assert_eq!(s.own_file(&Uuid::now_v7()).unwrap(), None, "someone else's entry");
 
         s.set_publication_state(&pend[0].entry_id, "published").unwrap();
         assert!(s.publishes_hash(&zone, &[1; 32]).unwrap(), "sharing a's bytes again is skipped");

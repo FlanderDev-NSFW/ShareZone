@@ -10,6 +10,7 @@ import java.io.File
 class ShareZoneApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        Look.init(this)
         Transfers.channels(this)
         Core.init(this)
         if (Core.get() != null) Work.armAll(this)

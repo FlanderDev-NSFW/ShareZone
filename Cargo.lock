@@ -7602,6 +7602,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "jiff",
  "ksni",
  "mime_guess",
  "notify",

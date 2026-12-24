@@ -4,7 +4,7 @@
 //! `async` methods become `suspend` functions run on a tokio runtime.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     os::fd::{FromRawFd, OwnedFd},
     path::Path,
     sync::Arc,
@@ -186,6 +186,8 @@ pub struct EntryRecord {
     pub problem: Option<String>,
     /// Where this device saved the file, if it downloaded it (M4).
     pub downloaded: Option<String>,
+    /// For this device's own entries: its file (content URI or path), if it's still there.
+    pub own_file: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -416,6 +418,12 @@ impl ShareZone {
         Ok(self.core.zones().await?.into_iter().map(Into::into).collect())
     }
 
+    /// Names of the devices in a zone by device id, as the server lists them (for display only).
+    pub async fn device_names(&self, zone: String) -> Result<HashMap<String, String>, SzError> {
+        let devices = self.core.api().zone_devices(&zone_id(&zone)?).await.map_err(CoreError::from)?;
+        Ok(devices.into_iter().map(|d| (d.device.id, d.device.name)).collect())
+    }
+
     pub async fn create_zone(&self, name: String) -> Result<String, SzError> {
         Ok(self.core.create_zone(name.trim()).await?.to_string())
     }
@@ -516,6 +524,7 @@ impl ShareZone {
                 created_at: e.created_at,
                 expires_at: e.expires_at,
                 downloaded: self.core.store().download_path(&e.entry_id).ok().flatten(),
+                own_file: self.core.store().own_file(&e.entry_id).ok().flatten(),
                 problem: e.problem,
             })
             .collect())

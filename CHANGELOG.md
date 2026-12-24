@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Desktop and Android:** the files of a zone are a list now: preview, name, size, where it is from, how long it stays, and a button to download or open it.
+- **Desktop and Android:** clicking a file opens a gallery: turn with a swipe or the arrow keys, zoom, details, download and open from there. Files that are on the device show in full, others as their small preview.
+- **Desktop and Android:** light and dark colors, following the system unless you choose one in the settings.
+- **Android:** a Settings screen with colors, sending rules and the setup check, which used to be under Devices.
+
 ## 0.6.1
 
 - **CLI:** a file in a watched folder is shared only once it has stopped changing for two minutes, and temporary download names (`.part`, `.!qB`, `.crdownload` and similar) are skipped. Without this, a folder that a downloader writes into could share half-finished files.

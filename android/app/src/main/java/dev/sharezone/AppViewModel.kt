@@ -32,7 +32,11 @@ sealed interface Screen {
     data object Home : Screen
     data class Zone(val id: String) : Screen
     data object Devices : Screen
+    data object Settings : Screen
     data object Health : Screen
+
+    /** Somewhere to go back to inside the app. */
+    val hasBack get() = this is Zone || this == Devices || this == Settings || this == Health
 }
 
 /** What signing out means right now. */
@@ -47,6 +51,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val message = MutableStateFlow<String?>(null)
     val zones = MutableStateFlow<List<ZoneRecord>>(emptyList())
     val entries = MutableStateFlow<List<EntryRecord>>(emptyList())
+    /** Names of the open zone's devices by id. */
+    val deviceNames = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** The entry open in the gallery. */
+    val viewing = MutableStateFlow<String?>(null)
+    val fileActions = FileActions(download = ::download, stop = { cancelTransfer(it.requestId) }, open = ::open, share = ::send)
     val publish = MutableStateFlow(true)
     val devices = MutableStateFlow<List<DeviceRecord>>(emptyList())
     /** The same on all of the user's devices; others compare it after the user started over. */
@@ -156,10 +165,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun navigate(s: Screen) {
+        viewing.value = null
         _screen.value = s
         when (s) {
             is Screen.Zone -> openZone(s.id)
             Screen.Devices -> loadDevices()
+            Screen.Settings -> loadSettings()
             Screen.Health -> health.value = Health.check(ctx)
             Screen.Home -> refresh()
             else -> {}
@@ -168,8 +179,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun back() {
         when (_screen.value) {
-            is Screen.Zone, Screen.Devices -> navigate(Screen.Home)
-            Screen.Health -> navigate(Screen.Devices)
+            is Screen.Zone, Screen.Devices, Screen.Settings -> navigate(Screen.Home)
+            Screen.Health -> navigate(Screen.Settings)
             else -> {}
         }
     }
@@ -273,6 +284,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Core.reset()
             zones.value = emptyList()
             identities.value = emptyList()
+            viewing.value = null
             _screen.value = Screen.Setup
         }
     }
@@ -316,6 +328,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         entries.value = runCatching { sz.entries(id) }.getOrDefault(emptyList())
         publish.value = runCatching { sz.zonePublish(id) }.getOrDefault(true)
         autoPull.value = runCatching { sz.autoPull(id) }.getOrDefault(false)
+        deviceNames.value = emptyMap()
+        // Quietly: without an answer the files are from "another device".
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { sz.deviceNames(id) }.onSuccess { if (screen.value == Screen.Zone(id)) deviceNames.value = it }
+        }
         task {
             it.syncZone(id)
             entries.value = it.entries(id)
@@ -485,11 +502,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun decide(id: String, accept: Boolean) = Transfers.decide(ctx, id, accept)
 
     fun open(e: EntryRecord) {
-        val uri = e.downloaded ?: return
+        val uri = e.sharedUri() ?: return
         try {
             Transfers.open(ctx, uri, e.mime)
         } catch (ex: Exception) {
             message.value = "Can't open it (was it deleted?)"
+        }
+    }
+
+    /** Hand the file to another app through the share sheet. */
+    private fun send(e: EntryRecord) {
+        val uri = e.sharedUri() ?: return
+        try {
+            Transfers.send(ctx, uri, e.mime)
+        } catch (ex: Exception) {
+            message.value = "Can't send it (was it deleted?)"
         }
     }
 
@@ -513,9 +540,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadDevices() = task {
         accountFingerprint.value = it.accountFingerprint()
-        prefs.value = runCatching { it.transferPrefs() }.getOrNull()
-        pushStatus.value = Transfers.pushStatus(ctx)
         devices.value = it.ownDevices()
+    }
+
+    private fun loadSettings() {
+        prefs.value = Core.get()?.let { runCatching { it.transferPrefs() }.getOrNull() }
+        pushStatus.value = Transfers.pushStatus(ctx)
     }
 
     fun approve(deviceOrQr: String, name: String) = task {

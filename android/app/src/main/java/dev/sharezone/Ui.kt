@@ -1,9 +1,6 @@
 package dev.sharezone
 
 import android.content.Intent
-import android.graphics.BitmapFactory
-import android.text.format.DateUtils
-import android.text.format.Formatter
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,10 +18,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -45,7 +37,6 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,12 +51,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -75,7 +64,6 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
 import uniffi.sharezone_ffi.MemberRecord
-import uniffi.sharezone_ffi.EntryRecord
 import uniffi.sharezone_ffi.TransferPrefsRecord
 import uniffi.sharezone_ffi.TransferRecord
 import uniffi.sharezone_ffi.ZoneRecord
@@ -97,6 +85,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
     val title = when (val s = screen) {
         is Screen.Zone -> zones.firstOrNull { it.id == s.id }?.name ?: "Zone"
         Screen.Devices -> "My devices"
+        Screen.Settings -> "Settings"
         Screen.Health -> "Check setup"
         else -> "ShareZone"
     }
@@ -106,11 +95,12 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
                 TopAppBar(
                     title = { Text(title) },
                     navigationIcon = {
-                        if (screen is Screen.Zone || screen == Screen.Devices || screen == Screen.Health) TextButton(onClick = vm::back) { Text("Back") }
+                        if (screen.hasBack) TextButton(onClick = vm::back) { Text("Back") }
                     },
                     actions = {
                         if (screen == Screen.Home) {
                             TextButton(onClick = { vm.navigate(Screen.Devices) }) { Text("Devices") }
+                            TextButton(onClick = { vm.navigate(Screen.Settings) }) { Text("Settings") }
                             TextButton(onClick = vm::refresh) { Text("Sync") }
                         }
                     },
@@ -128,9 +118,18 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
                 Screen.Home -> HomeScreen(vm, onRequestAccess)
                 is Screen.Zone -> ZoneScreen(vm, s.id)
                 Screen.Devices -> DevicesScreen(vm)
+                Screen.Settings -> SettingsScreen(vm)
                 Screen.Health -> HealthScreen(vm, onRequestAccess)
             }
         }
+    }
+    val viewing by vm.viewing.collectAsStateWithLifecycle()
+    viewing?.let { id ->
+        val entries by vm.entries.collectAsStateWithLifecycle()
+        val transfers by vm.transfers.collectAsStateWithLifecycle()
+        val names by vm.deviceNames.collectAsStateWithLifecycle()
+        Gallery(entries.filter { it.problem == null }, transfers, names, id, vm.fileActions, onTurn = { vm.viewing.value = it }, onClose = { vm.viewing.value = null },
+            messages = { SnackbarHost(snack) })
     }
 }
 
@@ -375,13 +374,13 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
     val publish by vm.publish.collectAsStateWithLifecycle()
     val transfers by vm.transfers.collectAsStateWithLifecycle()
     val autoPull by vm.autoPull.collectAsStateWithLifecycle()
+    val names by vm.deviceNames.collectAsStateWithLifecycle()
     val zone = zones.firstOrNull { it.id == zoneId }
     val owner = zone?.myRole == "owner"
     var showSettings by remember { mutableStateOf(false) }
     val visible = entries.filter { it.problem == null }
-    LazyVerticalGrid(GridCells.Adaptive(110.dp), Modifier.fillMaxSize().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AskCards(vm)
                 IdentityCards(vm)
@@ -419,17 +418,9 @@ fun ZoneScreen(vm: AppViewModel, zoneId: String) {
             }
         }
         items(visible, key = { it.id }) { e ->
-            // The latest transfer of this entry to this device, if any.
-            val t = transfers.firstOrNull { it.entryId == e.id && it.direction == "receive" }
-            EntryTile(e, t, onClick = {
-                when {
-                    e.mine -> {}
-                    t != null && !t.isFinal() -> vm.cancelTransfer(t.requestId)
-                    e.downloaded != null -> vm.open(e)
-                    else -> vm.download(e)
-                }
-            })
+            FileRow(e, transfers.of(e), names, vm.fileActions) { vm.viewing.value = e.id }
         }
+        item { Spacer(Modifier.navigationBarsPadding()) }
     }
     if (showSettings && zone != null) {
         AlertDialog(
@@ -462,35 +453,6 @@ fun AskCards(vm: AppViewModel) {
     }
 }
 
-@Composable
-fun EntryTile(e: EntryRecord, t: TransferRecord?, onClick: () -> Unit) {
-    val ctx = LocalContext.current
-    val bmp = remember(e.id) { e.thumb?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
-    Column(Modifier.clickable(enabled = !e.mine, onClick = onClick)) {
-        Surface(Modifier.fillMaxWidth().aspectRatio(1f), color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
-            if (bmp != null) Image(bmp, e.name, contentScale = ContentScale.Crop)
-            else Box(contentAlignment = Alignment.Center) { Text((e.kind ?: "file").replace('_', ' '), style = MaterialTheme.typography.labelMedium) }
-        }
-        Text(e.name ?: "?", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-        val who = if (e.mine) "this device" else Formatter.formatShortFileSize(ctx, e.size.toLong())
-        Text("${DateUtils.getRelativeTimeSpanString(e.createdAt)} · $who", maxLines = 1, style = MaterialTheme.typography.labelSmall)
-        when {
-            e.mine -> {}
-            t != null && t.phase == "transferring" && t.total > 0uL -> {
-                LinearProgressIndicator(progress = { (t.done.toDouble() / t.total.toDouble()).toFloat() }, modifier = Modifier.fillMaxWidth())
-                Text("Receiving · tap to stop", style = MaterialTheme.typography.labelSmall)
-            }
-            t != null && !t.isFinal() -> {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(t.detail ?: "Asking…", maxLines = 2, style = MaterialTheme.typography.labelSmall)
-            }
-            e.downloaded != null -> Text("On this phone · tap to open", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            t != null && t.phase == "failed" -> Text("Failed · tap to retry", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-            else -> Text("Tap to download", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-        }
-    }
-}
-
 // ---------------------------------------------------------------- devices
 
 @Composable
@@ -498,12 +460,8 @@ fun DevicesScreen(vm: AppViewModel) {
     val devices by vm.devices.collectAsStateWithLifecycle()
     val scan = rememberLauncherForActivityResult(ScanContract()) { r -> r.contents?.let { vm.approve(it, "New device") } }
     var confirm by remember { mutableStateOf<String?>(null) }
-    val prefs by vm.prefs.collectAsStateWithLifecycle()
-    val push by vm.pushStatus.collectAsStateWithLifecycle()
     val account by vm.accountFingerprint.collectAsStateWithLifecycle()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { OutlinedButton(onClick = { vm.navigate(Screen.Health) }, modifier = Modifier.fillMaxWidth()) { Text("Check setup") } }
-        prefs?.let { p -> item { SendingCard(p, push, vm) } }
         item {
             Button(onClick = {
                 scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan the code on the new device").setBeepEnabled(false))
@@ -545,6 +503,37 @@ fun DevicesScreen(vm: AppViewModel) {
             confirmButton = { TextButton(onClick = { confirm = null; vm.approve(id, d?.name ?: "Device") }) { Text("Approve") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
         )
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+@Composable
+fun SettingsScreen(vm: AppViewModel) {
+    val ctx = LocalContext.current
+    val theme by Look.theme.collectAsStateWithLifecycle()
+    val prefs by vm.prefs.collectAsStateWithLifecycle()
+    val push by vm.pushStatus.collectAsStateWithLifecycle()
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { ThemeCard(theme) { Look.set(ctx, it) } }
+        prefs?.let { p -> item { SendingCard(p, push, vm) } }
+        item { OutlinedButton(onClick = { vm.navigate(Screen.Health) }, modifier = Modifier.fillMaxWidth()) { Text("Check setup") } }
+        item { Text("ShareZone ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall) }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ThemeCard(theme: Theme, onChoose: (Theme) -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Colors", style = MaterialTheme.typography.titleMedium)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                Theme.entries.forEachIndexed { i, t ->
+                    SegmentedButton(selected = t == theme, onClick = { onChoose(t) }, shape = SegmentedButtonDefaults.itemShape(i, Theme.entries.size)) { Text(t.label, maxLines = 1) }
+                }
+            }
+        }
     }
 }
 

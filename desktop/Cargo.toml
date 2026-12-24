@@ -43,6 +43,7 @@ chacha20poly1305 = "0.10"
 getrandom = "0.3"
 zeroize = "1.8"
 notify-rust = "4"
+jiff = "0.2"
 qrcode = { version = "0.15", default-features = false }
 unicode-segmentation = "1.12"
 futures-lite = "2"

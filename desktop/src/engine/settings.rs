@@ -46,11 +46,26 @@ impl Folder {
     }
 }
 
+/// Light or dark colors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Whatever the desktop is set to, changing along with it.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Fields added after 0.6.1 need `#[serde(default)]`: settings that don't parse are replaced by
+/// the defaults, which would drop the user's folders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub folders: Vec<Folder>,
     pub autostart: bool,
     pub notifications: bool,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 impl Settings {
@@ -77,7 +92,7 @@ impl Settings {
             }
         }
         // A separate profile never starts at login: the autostart entry is the user's.
-        Self { folders, autostart: paths.media_root.is_none(), notifications: true }
+        Self { folders, autostart: paths.media_root.is_none(), notifications: true, theme: Theme::System }
     }
 
     pub fn load(store: &Store, paths: &Paths) -> Self {
@@ -182,4 +197,16 @@ pub fn set_received_dir(p: PathBuf) {
 /// Received files land here (M6b) and are never detected as new local files.
 pub fn received_dir() -> Option<PathBuf> {
     RECEIVED.read().unwrap().clone().or_else(|| dirs::download_dir().map(|d| d.join("ShareZone")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_the_theme_still_load() {
+        let old = r#"{"folders":[{"id":"abc","path":"/home/u/Pictures","role":"media","dev":7}],"autostart":false,"notifications":true}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((s.folders.len(), s.autostart, s.theme), (1, false, Theme::System));
+    }
 }

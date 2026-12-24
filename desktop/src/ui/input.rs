@@ -6,9 +6,11 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+use super::theme::{ACCENT, FIELD, FIELD_BORDER, PLACEHOLDER, rgb};
 
 actions!(text_input, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Submit]);
 
@@ -401,7 +403,7 @@ impl Element for TextElement {
         let input = self.input.read(cx);
         let style = window.text_style();
         let shown: SharedString = if input.masked { MASK.to_string().repeat(input.content.chars().count()).into() } else { input.content.clone() };
-        let (display_text, color) = if input.content.is_empty() { (input.placeholder.clone(), gpui::hsla(0., 0., 0., 0.35)) } else { (shown, style.color) };
+        let (display_text, color) = if input.content.is_empty() { (input.placeholder.clone(), rgb(PLACEHOLDER).into()) } else { (shown, style.color) };
         let run = TextRun { len: display_text.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
         let runs = match input.marked_range.as_ref().filter(|_| !input.masked && !input.content.is_empty()) {
             Some(m) => vec![
@@ -425,7 +427,7 @@ impl Element for TextElement {
         // The text's own bounds: everything below (and the mouse) counts from its start.
         let bounds = Bounds::new(point(bounds.left() - scroll, bounds.top()), bounds.size);
         let (selection, cursor) = if sel.is_empty() {
-            (None, Some(fill(Bounds::new(point(bounds.left() + cursor_x, bounds.top()), size(px(1.5), bounds.bottom() - bounds.top())), rgb(0x2e7d6b))))
+            (None, Some(fill(Bounds::new(point(bounds.left() + cursor_x, bounds.top()), size(px(1.5), bounds.bottom() - bounds.top())), rgb(ACCENT))))
         } else {
             (
                 Some(fill(
@@ -499,8 +501,8 @@ impl Render for TextInput {
             .py_1p5()
             .rounded_md()
             .border_1()
-            .border_color(if focused { rgb(0x2e7d6b) } else { rgb(0xc9ced6) })
-            .bg(rgb(0xffffff))
+            .border_color(if focused { rgb(ACCENT) } else { rgb(FIELD_BORDER) })
+            .bg(rgb(FIELD))
             .child(div().flex_1().min_w_0().overflow_hidden().child(TextElement { input: cx.entity() }))
     }
 }
