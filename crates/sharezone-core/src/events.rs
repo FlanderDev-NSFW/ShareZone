@@ -7,14 +7,14 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
-use sharezone_proto::{Event, WsMessage};
+use sharezone_proto::{Event, EventKind, WsMessage};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
     Connector,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-use crate::{Core, api::tls_config};
+use crate::{Core, api::tls_config, store::now_ms};
 
 const CURSOR_KEY: &str = "events_cursor";
 /// The server pings every 30 s; silence for this long means the connection is dead.
@@ -35,6 +35,7 @@ pub enum StreamEvent {
 /// abort the task to stop earlier. The cursor is stored after each event is handed over.
 pub async fn run(core: Arc<Core>, tx: mpsc::UnboundedSender<StreamEvent>) {
     let mut backoff = Duration::from_secs(1);
+    let _live = LiveGuard(core.clone());
     loop {
         if tx.is_closed() {
             return;
@@ -44,6 +45,7 @@ pub async fn run(core: Arc<Core>, tx: mpsc::UnboundedSender<StreamEvent>) {
             Ok(()) => return, // receiver gone
             Err(e) => e,
         };
+        core.swap.set_live(false);
         tracing::debug!("event stream: {reason}");
         if tx.send(StreamEvent::Disconnected(reason)).is_err() {
             return;
@@ -54,6 +56,15 @@ pub async fn run(core: Arc<Core>, tx: mpsc::UnboundedSender<StreamEvent>) {
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// The stream ends by aborting its task, too.
+struct LiveGuard(Arc<Core>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.swap.set_live(false);
     }
 }
 
@@ -72,8 +83,23 @@ async fn connect_once(core: &Core, tx: &mpsc::UnboundedSender<StreamEvent>) -> R
         .map_err(|_| "connect timed out".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
 
+    let mut lists = core.swap.subscribe();
     loop {
-        let msg = match tokio::time::timeout(SILENCE, ws.next()).await {
+        let next = tokio::select! {
+            m = tokio::time::timeout(SILENCE, ws.next()) => m,
+            zone = lists.recv() => {
+                // Another device handed over its list. To the apps that's what a server that
+                // stores lists would tell them.
+                if let Ok(zone) = zone {
+                    let event = Event { cursor: 0, kind: EventKind::EntryAdded, zone_id: Some(zone), payload: serde_json::json!({}), at: now_ms() };
+                    if tx.send(StreamEvent::Event(event)).is_err() {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+        };
+        let msg = match next {
             Err(_) => return Err("no data from the server".into()),
             Ok(None) => return Err("closed by the server".into()),
             Ok(Some(Err(e))) => return Err(format!("read: {e}")),
@@ -97,6 +123,7 @@ async fn connect_once(core: &Core, tx: &mpsc::UnboundedSender<StreamEvent>) -> R
                 if since.is_none() || resync {
                     save_cursor(core, head);
                 }
+                core.swap.set_live(true);
                 if tx.send(StreamEvent::Connected { resync }).is_err() {
                     return Ok(());
                 }
@@ -106,7 +133,10 @@ async fn connect_once(core: &Core, tx: &mpsc::UnboundedSender<StreamEvent>) -> R
                 if tx.send(StreamEvent::Event(event)).is_err() {
                     return Ok(());
                 }
-                save_cursor(core, cursor);
+                // 0: only passed on, no place in the log.
+                if cursor > 0 {
+                    save_cursor(core, cursor);
+                }
             }
         }
     }

@@ -132,6 +132,8 @@ pub struct Core {
     api: Api,
     store: Store,
     key: DeviceKey,
+    /// For servers that don't store lists: what reaches the other devices, and what happened.
+    pub(crate) swap: crate::swap::SwapState,
 }
 
 impl Core {
@@ -173,7 +175,7 @@ impl Core {
         };
         let api = Api::new(server)?;
         api.set_token(store.get_str(kv::TOKEN)?);
-        Ok(Self { api, store, key })
+        Ok(Self { api, store, key, swap: Default::default() })
     }
 
     pub fn api(&self) -> &Api {
@@ -836,8 +838,19 @@ impl Core {
         } else {
             0
         };
-        let (published, deleted) = self.publish(zone, &view).await?;
-        let entries_fetched = self.fetch_entries(zone, &view).await?;
+        let (published, deleted, entries_fetched);
+        if view.info.lists_on_devices {
+            (published, deleted) = self.update_own_list(zone, &view)?;
+            entries_fetched = match self.swap.transfers() {
+                Some(t) => t.swap_lists(&view).await,
+                None => 0,
+            };
+            self.show_lists(zone)?;
+        } else {
+            self.store.leave_lists(zone, &self.key.id())?;
+            (published, deleted) = self.publish(zone, &view).await?;
+            entries_fetched = self.fetch_entries(zone, &view).await?;
+        }
         Ok(SyncReport { keys_received, keys_sent, published, deleted, entries_fetched })
     }
 
@@ -866,6 +879,9 @@ impl Core {
             out.insert(z, self.sync_zone(&z).await.map_err(|e| e.to_string()));
         }
         self.store.prune()?;
+        if let Some(t) = self.swap.transfers() {
+            t.swap_done().await;
+        }
         Ok(out)
     }
 }

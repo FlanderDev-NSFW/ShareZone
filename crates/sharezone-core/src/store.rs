@@ -704,6 +704,15 @@ impl Store {
         self.c().execute("UPDATE publications SET state = ?2 WHERE entry_id = ?1", params![entry.to_string(), state]).map(|_| ())
     }
 
+    /// The file behind an entry this device shares in `zone`.
+    pub fn shared_file(&self, zone: &ZoneId, entry: &EntryId) -> StoreResult<Option<LocalFile>> {
+        let id: Option<i64> = self
+            .c()
+            .query_row("SELECT local_id FROM publications WHERE entry_id = ?1 AND zone_id = ?2", params![entry.to_string(), zone.to_string()], |r| r.get(0))
+            .optional()?;
+        id.map_or(Ok(None), |id| self.local_file(id))
+    }
+
     /// Which local file an entry of ours came from (to serve a request in M4).
     pub fn local_file_for_entry(&self, entry: &EntryId) -> StoreResult<Option<i64>> {
         self.c().query_row("SELECT local_id FROM publications WHERE entry_id = ?1", [entry.to_string()], |r| r.get(0)).optional()

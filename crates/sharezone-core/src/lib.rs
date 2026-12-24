@@ -7,6 +7,7 @@
 //! - [`client`]: the engine tying them together ([`Core`]).
 //! - [`events`]: the WebSocket event stream (M4).
 //! - [`lists`]: file lists kept on the devices, for servers that don't store them.
+//! - `swap`: devices handing each other those lists directly.
 //! - [`transfer`]: iroh transfers and the request flow (M4).
 
 pub mod api;
@@ -16,6 +17,7 @@ pub mod gps;
 pub mod lists;
 pub mod meta;
 pub mod store;
+mod swap;
 pub mod transfer;
 
 pub use client::{Core, CoreError, CoreResult, KeyWrapper, NewIdentity, OwnDevice, PeerDevice, SyncReport, ZoneView};

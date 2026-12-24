@@ -7,10 +7,14 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
 use sharezone_core::{Conditions, PathOpener, RequestPolicy, ServeOutcome, TransferConfig, TransferPrefs, Transfers, events::{self, StreamEvent}};
+use sharezone_proto::EventKind;
 use tokio::sync::mpsc;
 
 use crate::config::{Config, Paths};
 use crate::device;
+
+/// After news, sync this soon; more news within it leads to one sync.
+const SOON: Duration = Duration::from_millis(700);
 
 pub async fn run(paths: &Paths) -> Result<()> {
     let cfg = Config::load(paths)?;
@@ -38,14 +42,11 @@ pub async fn run(paths: &Paths) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let events = tokio::spawn(events::run(core.clone(), tx));
     let mut tick = tokio::time::interval(Duration::from_secs(30));
-    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let mut stop = Box::pin(stopped());
 
-    for id in transfers.incoming_requests().await.unwrap_or_default() {
-        serve_later(transfers.clone(), id);
-    }
     loop {
         tokio::select! {
-            _ = ctrl_c.as_mut() => break,
+            _ = stop.as_mut() => break,
             _ = tick.tick() => {
                 // Config is read again each round, so folders added in the UI apply without a restart.
                 let cfg = Config::load(paths).unwrap_or_else(|_| cfg.clone());
@@ -61,8 +62,18 @@ pub async fn run(paths: &Paths) -> Result<()> {
                     if let Some(id) = transfers.on_event(&e) {
                         serve_later(transfers.clone(), id);
                     }
+                    if !matches!(e.kind, EventKind::RequestIncoming | EventKind::RequestUpdated) {
+                        tick.reset_after(SOON);
+                    }
                 }
-                Some(StreamEvent::Connected { .. }) => log("connected to the server"),
+                Some(StreamEvent::Connected { .. }) => {
+                    log("connected to the server");
+                    // Missed while offline: requests still open, and other devices' lists.
+                    for id in transfers.incoming_requests().await.unwrap_or_default() {
+                        serve_later(transfers.clone(), id);
+                    }
+                    tick.reset_after(SOON);
+                }
                 Some(StreamEvent::Disconnected(_)) => log("connection lost; reconnecting"),
                 None => break,
             },
@@ -72,6 +83,19 @@ pub async fn run(paths: &Paths) -> Result<()> {
     transfers.shutdown().await;
     log("stopped");
     Ok(())
+}
+
+/// Ctrl+C, or how systemd stops the service.
+async fn stopped() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn serve_later(transfers: Arc<Transfers>, id: sharezone_proto::RequestId) {

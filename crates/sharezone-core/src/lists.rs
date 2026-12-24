@@ -111,9 +111,14 @@ impl Store {
             .unwrap_or(0))
     }
 
-    /// The end of this device's own list (0 = it never shared anything here).
-    pub fn own_list_end(&self, zone: &ZoneId, me: &str) -> StoreResult<i64> {
-        self.list_cursor(zone, me)
+    /// Whether this device's own list has anything that `peer` doesn't have yet.
+    pub fn has_news_for(&self, zone: &ZoneId, me: &str, peer: &str) -> StoreResult<bool> {
+        let has = self.peer_has(zone, peer)?;
+        self.c().query_row(
+            "SELECT EXISTS(SELECT 1 FROM list_items WHERE zone_id = ?1 AND source_device = ?2 AND seq > ?3 AND expires_at > ?4)",
+            params![zone.to_string(), me, has, now_ms()],
+            |r| r.get(0),
+        )
     }
 
     fn list_count(&self, zone: &ZoneId, source: &str) -> StoreResult<i64> {

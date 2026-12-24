@@ -50,17 +50,15 @@ impl Presence {
         Online(self.clone(), device.into())
     }
 
-    /// Returns those of `devices` that are online; the caller can reach them now.
+    /// Returns those of `devices` that are online; the caller can try them now. It is still
+    /// woken for them when they connect again, unless it leaves them out next time.
     pub fn set_waiting(&self, zone: ZoneId, holder: &str, devices: Vec<DeviceId>) -> Vec<DeviceId> {
         let mut s = self.0.lock().expect("lock");
-        let (online, offline): (Vec<_>, HashSet<_>) = {
-            let (on, off): (Vec<_>, Vec<_>) = devices.into_iter().partition(|d| s.online.contains_key(d));
-            (on, off.into_iter().collect())
-        };
-        if offline.is_empty() {
+        let online = devices.iter().filter(|d| s.online.contains_key(*d)).cloned().collect();
+        if devices.is_empty() {
             s.waiting.remove(&(zone, holder.into()));
         } else {
-            s.waiting.insert((zone, holder.into()), offline);
+            s.waiting.insert((zone, holder.into()), devices.into_iter().collect());
         }
         online
     }
@@ -109,8 +107,9 @@ mod tests {
         let (z, z2) = (Uuid::now_v7(), Uuid::now_v7());
         let online = p.enter("tablet");
         assert_eq!(p.set_waiting(z, "phone", vec!["pc".into(), "tablet".into()]), ["tablet"], "reachable right now");
+        p.set_waiting(z, "phone", vec!["pc".into()]);
         p.set_waiting(z2, "phone", vec!["pc".into()]);
-        assert!(p.take_due("tablet", 0).is_empty());
+        assert!(p.take_due("tablet", 0).is_empty(), "it was reached");
         assert_eq!(p.take_due("pc", 0).len(), 1, "one push for both zones");
         assert!(p.take_due("pc", 0).is_empty());
 

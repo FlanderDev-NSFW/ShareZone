@@ -154,7 +154,7 @@ impl ShareZone {
     /// Close the transfer endpoint (the service is stopping).
     pub async fn stop_transfers(&self) {
         if let Ok(t) = self.t() {
-            t.shutdown().await;
+            t.rest().await;
         }
     }
 

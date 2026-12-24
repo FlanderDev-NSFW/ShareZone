@@ -34,7 +34,7 @@ use iroh::{
     endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sharezone_proto::{DeviceAddr, EntryId, Event, EventKind, RequestId, RequestInfo, RequestStatus, ZoneId};
+use sharezone_proto::{DeviceAddr, EntryId, Event, EventKind, ListedAt, RequestId, RequestInfo, RequestStatus, ZoneId};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{Notify, oneshot, watch},
@@ -236,17 +236,21 @@ struct Outcome {
     detail: Option<String>,
 }
 
-async fn write_msg(s: &mut SendStream, m: &impl Serialize) -> Result<(), String> {
+pub(crate) async fn write_msg(s: &mut SendStream, m: &impl Serialize) -> Result<(), String> {
     let body = serde_json::to_vec(m).map_err(|e| e.to_string())?;
     s.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(|e| format!("send: {e}"))?;
     s.write_all(&body).await.map_err(|e| format!("send: {e}"))
 }
 
 async fn read_msg<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T, String> {
+    read_msg_max(r, MAX_CONTROL).await
+}
+
+pub(crate) async fn read_msg_max<T: DeserializeOwned>(r: &mut RecvStream, max: u32) -> Result<T, String> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await.map_err(|e| format!("receive: {e}"))?;
     let len = u32::from_be_bytes(len);
-    if len > MAX_CONTROL {
+    if len > max {
         return Err("oversized control message".into());
     }
     let mut body = vec![0u8; len as usize];
@@ -254,7 +258,7 @@ async fn read_msg<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T, String> 
     serde_json::from_slice(&body).map_err(|e| format!("bad control message: {e}"))
 }
 
-async fn timed<T>(d: Duration, what: &str, f: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+pub(crate) async fn timed<T>(d: Duration, what: &str, f: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     tokio::time::timeout(d, f).await.map_err(|_| format!("{what} timed out"))?
 }
 
@@ -293,7 +297,7 @@ pub struct Transfers {
 
 impl Transfers {
     pub fn new(core: Arc<Core>, cfg: TransferConfig, opener: Arc<dyn FileOpener>) -> Arc<Self> {
-        Arc::new(Self {
+        let this = Arc::new(Self {
             core,
             cfg,
             opener,
@@ -304,7 +308,9 @@ impl Transfers {
             cancelled: Default::default(),
             list: Default::default(),
             changed: watch::channel(0).0,
-        })
+        });
+        this.core.swap.set_transfers(&this);
+        this
     }
 
     pub fn core(&self) -> &Arc<Core> {
@@ -381,13 +387,13 @@ impl Transfers {
 
     // ------------------------------------------------------------ endpoint
 
-    async fn endpoint(self: &Arc<Self>) -> CoreResult<Endpoint> {
+    pub(crate) async fn endpoint(self: &Arc<Self>) -> CoreResult<Endpoint> {
         let mut g = self.ep.lock().await;
         if let Some(e) = g.as_ref().filter(|e| !e.is_closed()) {
             return Ok(e.clone());
         }
         let sk = SecretKey::from_bytes(&self.core.device_key().seed());
-        let mut b = Endpoint::builder(presets::Minimal).secret_key(sk).alpns(vec![ALPN.to_vec()]);
+        let mut b = Endpoint::builder(presets::Minimal).secret_key(sk).alpns(vec![ALPN.to_vec(), crate::swap::ALPN.to_vec()]);
         b = match &self.cfg.relay_url {
             Some(u) => {
                 let url: RelayUrl = u.parse().map_err(|e| err(format!("relay url: {e}")))?;
@@ -421,8 +427,21 @@ impl Transfers {
         Ok(())
     }
 
-    /// Close the endpoint (e.g. when an Android service stops). It is bound again on demand.
+    /// Nothing to do for now (e.g. when an Android service stops): close the endpoint, unless
+    /// transfers run or others may want to hand over their lists (DESIGN.md §14).
+    pub async fn rest(&self) {
+        if !self.core.swap.expects_visits() && self.is_idle() {
+            self.shutdown().await;
+        }
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.downloads.lock().unwrap().is_empty() && self.serving.lock().unwrap().is_empty()
+    }
+
+    /// Close the endpoint in any case (exit, suspend). It is bound again on demand.
     pub async fn shutdown(&self) {
+        self.core.swap.address_gone();
         if let Some(ep) = self.ep.lock().await.take() {
             ep.close().await;
         }
@@ -507,7 +526,8 @@ impl Transfers {
         }
         self.go_online().await?;
         self.core.store().record_pull_attempt(entry)?;
-        let info = match self.core.api().create_request(entry).await {
+        let listed = || ListedAt { zone_id: *zone, source_device: cached.source_device.clone() };
+        let info = match self.core.api().create_request(entry, listed()).await {
             Err(ApiError::Http { status: 409, .. }) => {
                 // A request from an earlier run is still open: close it and ask again.
                 let me = self.core.device_id();
@@ -516,7 +536,7 @@ impl Transfers {
                         close_request(&self.core, &r.id, "superseded").await;
                     }
                 }
-                self.core.api().create_request(entry).await?
+                self.core.api().create_request(entry, listed()).await?
             }
             r => r?,
         };
@@ -619,6 +639,9 @@ impl Transfers {
 
     async fn handle_conn(self: Arc<Self>, incoming: Incoming) -> Result<(), String> {
         let conn = incoming.await.map_err(|e| format!("incoming connection: {e}"))?;
+        if conn.alpn() == crate::swap::ALPN {
+            return self.visit(conn).await;
+        }
         let remote = hex::encode(conn.remote_id().as_bytes());
         let (mut send, mut recv) = timed(Duration::from_secs(20), "stream", async { conn.accept_bi().await.map_err(|e| e.to_string()) }).await?;
         let hello: Hello = timed(Duration::from_secs(20), "hello", read_msg(&mut recv)).await?;
@@ -766,11 +789,13 @@ impl Transfers {
             };
         }
 
-        let local: Option<LocalFile> = match self.core.store().local_file_for_entry(&info.entry_id)? {
-            Some(l) => self.core.store().local_file(l)?,
-            None => None,
-        };
+        // Only as shared in this zone: the zone and entry in a request come from others.
+        let mut local: Option<LocalFile> = self.core.store().shared_file(&info.zone_id, &info.entry_id)?;
         let (view, _) = self.core.verify_zone(&info.zone_id).await?;
+        // Expired and removed entries: a server that stores lists checks that itself.
+        if view.info.lists_on_devices && !self.core.store().lists_own(&info.zone_id, &info.entry_id, &self.core.device_id())? {
+            local = None;
+        }
         let requester = view.devices.iter().find(|d| d.device.device.id == info.requester_device).filter(|d| d.admitted);
         let me = self.core.user_id()?;
         let (own, peer) = match requester {
@@ -968,7 +993,7 @@ async fn close_request(core: &Core, id: &RequestId, reason: &str) {
     }
 }
 
-fn endpoint_addr(device: &str, a: &DeviceAddr) -> Result<EndpointAddr, String> {
+pub(crate) fn endpoint_addr(device: &str, a: &DeviceAddr) -> Result<EndpointAddr, String> {
     let bytes = sharezone_crypto::keys::device_id_bytes(device).map_err(|e| e.to_string())?;
     let pk = PublicKey::from_bytes(&bytes).map_err(|e| e.to_string())?;
     let mut addr = EndpointAddr::new(pk);
@@ -983,7 +1008,7 @@ fn endpoint_addr(device: &str, a: &DeviceAddr) -> Result<EndpointAddr, String> {
         }
     }
     if addr.is_empty() {
-        return Err("the requesting device has no usable address".into());
+        return Err("the other device has no usable address".into());
     }
     Ok(addr)
 }

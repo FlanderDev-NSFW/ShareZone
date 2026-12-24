@@ -271,10 +271,16 @@ impl Api {
         self.delete(&format!("/zones/{zone}/entries/{entry}")).await
     }
 
+    /// This device has news for `devices`, which it couldn't reach. Returns those online now.
+    pub async fn put_waiting(&self, zone: &ZoneId, devices: Vec<DeviceId>) -> ApiResult<Vec<DeviceId>> {
+        let r: WaitingResp = self.put(&format!("/zones/{zone}/waiting"), &WaitingReq { devices }).await?;
+        Ok(r.online)
+    }
+
     // ------------------------------------------------------------ requests
 
-    pub async fn create_request(&self, entry: &EntryId) -> ApiResult<RequestInfo> {
-        self.post("/requests", &CreateRequestReq { entry_id: *entry }).await
+    pub async fn create_request(&self, entry: &EntryId, listed: ListedAt) -> ApiResult<RequestInfo> {
+        self.post("/requests", &CreateRequestReq { entry_id: *entry, listed: Some(listed) }).await
     }
 
     /// `role`: `Some("incoming")`, `Some("outgoing")` or both.
