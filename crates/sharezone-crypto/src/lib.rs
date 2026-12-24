@@ -4,6 +4,7 @@
 //! - [`cert`]: device certificates and chain verification back to each user's pinned first device.
 //! - [`roster`]: the zone roster, an owner-signed, hash-chained log, replayed and verified client-side.
 //! - [`zonekey`]: zone keys sealed to each device in *signed* envelopes.
+//! - [`sealed`]: any bytes sealed to one device.
 //! - [`blob`]: AEAD for entry metadata and thumbnails under the zone key.
 //! - [`listing`]: signed lines of the file lists that devices hand to each other.
 //! - [`link`]: the confirmation code shown when linking a new device.
@@ -18,6 +19,7 @@ pub mod keys;
 pub mod link;
 pub mod listing;
 pub mod roster;
+pub mod sealed;
 pub mod zonekey;
 
 pub use keys::DeviceKey;

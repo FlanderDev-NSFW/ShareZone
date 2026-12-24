@@ -1,0 +1,28 @@
+[package]
+name = "sharezone-accountless"
+description = "Prototype: zones without accounts (docs/ACCOUNTLESS.md). Not used by the apps or the server."
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sharezone-proto = { path = "../sharezone-proto" }
+sharezone-crypto = { path = "../sharezone-crypto" }
+axum = "0.8.9"
+chacha20poly1305 = "0.10"
+hex = "0.4"
+hkdf = "0.12"
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+zeroize = "1"
+
+[dev-dependencies]
+qrcode = { version = "0.15", default-features = false }

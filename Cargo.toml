@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sharezone-proto", "crates/sharezone-crypto", "crates/sharezone-core", "crates/sharezone-ffi", "crates/sharezone-server", "crates/sharezone-cli", "crates/sharezone-update", "desktop"]
+members = ["crates/sharezone-proto", "crates/sharezone-crypto", "crates/sharezone-core", "crates/sharezone-ffi", "crates/sharezone-server", "crates/sharezone-cli", "crates/sharezone-update", "crates/sharezone-accountless", "desktop"]
 exclude = ["spikes"]
 
 [workspace.package]

@@ -1,0 +1,661 @@
+//! The zone log: who is in a zone, kept by its devices alone.
+//!
+//! Every change is a signed op that names the ops its author had seen (`parents`), so the log is
+//! a graph, not a chain: two people can change a zone at the same time and nobody has to put
+//! that in order. The state is a function of the *set* of ops; devices with the same ops agree.
+//!
+//! Rules (docs/ACCOUNTLESS.md §4):
+//! 1. An op must have been allowed as far as its author knew: judged by its own past only.
+//! 2. Ownership is a tree: the creator is the root, whoever makes someone an owner is above
+//!    them. An owner is removed only by an owner above them, or steps down. So two owners can
+//!    never remove each other. Any owner can remove people who aren't owners.
+//! 3. What a removed owner did without the removal's author having seen it doesn't count. That
+//!    includes ops made up afterwards that claim to be older.
+//! 4. A person's devices can remove each other, and that always counts, even if both do it at
+//!    once. Only the recovery key stands above them; it can also undo such removals.
+//! 5. Removing an owner freezes what they did under that ownership: it is judged by what the
+//!    removal's author knew. So nothing made up later can take that back either.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sharezone_crypto::{DeviceKey, keys};
+use sharezone_proto::{DeviceId, ZoneId, ZoneRole, b64};
+
+use crate::{Error, Result};
+
+/// Hex SHA-256 of author and body. Without the signature: signing again makes no new op.
+pub type OpId = String;
+/// Public key of a person's recovery key in this zone.
+pub type PersonId = String;
+
+const OP: &[u8] = b"sharezone/v2/op\0";
+const CARD_DEVICE: &[u8] = b"sharezone/v2/card-device\0";
+const CARD_PERSON: &[u8] = b"sharezone/v2/card-person\0";
+pub const MAX_OP: usize = 48 * 1024;
+const MAX_PARENTS: usize = 64;
+const MAX_NAME: usize = 64;
+/// Ops waiting for ones they build on.
+const MAX_PENDING: usize = 2000;
+
+/// A device says whose it is. Without its signature, a member could claim someone else's device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub person: PersonId,
+    pub device: DeviceId,
+    pub name: String,
+    #[serde(with = "b64")]
+    pub signature: Vec<u8>,
+}
+
+impl Card {
+    pub fn new(zone: &ZoneId, person: &str, device: &DeviceKey, name: &str) -> Card {
+        let mut c = Card { person: person.into(), device: device.id(), name: name.into(), signature: vec![] };
+        c.signature = device.sign(&c.bytes(CARD_DEVICE, zone));
+        c
+    }
+
+    fn bytes(&self, ctx: &[u8], zone: &ZoneId) -> Vec<u8> {
+        [ctx, zone.as_bytes(), self.person.as_bytes(), self.device.as_bytes(), self.name.as_bytes()].concat()
+    }
+
+    /// The person's recovery key vouches for their first device.
+    pub fn vouch(&self, zone: &ZoneId, recovery: &DeviceKey) -> Vec<u8> {
+        recovery.sign(&self.bytes(CARD_PERSON, zone))
+    }
+
+    pub fn check(&self, zone: &ZoneId) -> bool {
+        self.name.len() <= MAX_NAME
+            && keys::parse_device_id(&self.person).is_ok()
+            && self.person != self.device
+            && keys::verify(&self.device, &self.bytes(CARD_DEVICE, zone), &self.signature).is_ok()
+    }
+
+    pub fn check_vouched(&self, zone: &ZoneId, vouched: &[u8]) -> bool {
+        self.check(zone) && keys::verify(&self.person, &self.bytes(CARD_PERSON, zone), vouched).is_ok()
+    }
+}
+
+/// `under` names the ownership an owner acts with. A person is known by the op that admitted
+/// them (`member`); a *claim* is what makes them part of the zone: that op, or an ownership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Action {
+    /// Creates the zone; its author is the first owner.
+    Genesis { zone: ZoneId, name: String, card: Card, #[serde(with = "b64")] vouched: Vec<u8> },
+    Admit { under: OpId, role: ZoneRole, card: Card, #[serde(with = "b64")] vouched: Vec<u8> },
+    Promote { under: OpId, member: OpId },
+    SetRole { under: OpId, member: OpId, role: ZoneRole },
+    /// `under` is an ownership, or the claim itself (leaving, stepping down). That is an op of
+    /// its own: it can't be overruled by the person, so nothing else may ride on it.
+    Revoke { under: OpId, claims: BTreeSet<OpId> },
+    AddDevice { member: OpId, card: Card },
+    RemoveDevice { member: OpId, device: DeviceId },
+    /// By the recovery key: these device removals (by a stolen device, say) never counted.
+    Undo { member: OpId, removals: BTreeSet<OpId> },
+    /// A new zone key, sealed to every device that is in the zone.
+    Key { key: String, sealed: BTreeMap<DeviceId, String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Body {
+    pub parents: BTreeSet<OpId>,
+    #[serde(flatten)]
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Op {
+    /// JSON of [`Body`], kept as signed.
+    #[serde(with = "b64")]
+    pub body: Vec<u8>,
+    pub author: DeviceId,
+    #[serde(with = "b64")]
+    pub signature: Vec<u8>,
+}
+
+impl Op {
+    pub fn sign(key: &DeviceKey, body: &Body) -> Op {
+        let body = serde_json::to_vec(body).expect("plain data");
+        let author = key.id();
+        let signature = key.sign(&Self::bytes(&author, &body));
+        Op { body, author, signature }
+    }
+
+    fn bytes(author: &str, body: &[u8]) -> Vec<u8> {
+        [OP, author.as_bytes(), body].concat()
+    }
+
+    pub fn id(&self) -> OpId {
+        hex::encode(Sha256::digest(Self::bytes(&self.author, &self.body)))
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn has(&self, i: usize) -> bool {
+        self.0.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+    }
+    fn set(&mut self, i: usize) {
+        if self.0.len() <= i / 64 {
+            self.0.resize(i / 64 + 1, 0);
+        }
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+    fn join(&mut self, o: &Bits) {
+        if self.0.len() < o.0.len() {
+            self.0.resize(o.0.len(), 0);
+        }
+        self.0.iter_mut().zip(&o.0).for_each(|(a, b)| *a |= b);
+    }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, b)| (0..64).filter(move |i| b >> i & 1 == 1).map(move |i| w * 64 + i))
+    }
+}
+
+#[derive(Clone)]
+struct Node {
+    id: OpId,
+    op: Op,
+    action: Action,
+    past: Bits,
+    /// Rule 1. Depends on `past` only, so it never changes.
+    allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub person: PersonId,
+    pub role: ZoneRole,
+    pub devices: BTreeMap<DeviceId, String>,
+    /// Those that hold; the person is in the zone as long as there is one.
+    pub claims: BTreeSet<OpId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct State {
+    pub members: BTreeMap<OpId, Member>,
+}
+
+impl State {
+    pub fn devices(&self) -> BTreeSet<DeviceId> {
+        self.members.values().flat_map(|m| m.devices.keys().cloned()).collect()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Added {
+    New,
+    Known,
+    /// Builds on ops that aren't here yet.
+    Waiting,
+}
+
+#[derive(Clone)]
+pub struct Log {
+    pub zone: ZoneId,
+    nodes: Vec<Node>,
+    index: HashMap<OpId, usize>,
+    waiting: BTreeMap<OpId, (Op, Body)>,
+}
+
+/// One look at a set of ops; remembers what it has worked out.
+struct View<'a> {
+    log: &'a Log,
+    set: &'a Bits,
+    counts: HashMap<usize, bool>,
+    /// Rule 5: whether an op counted as far as a removal's author knew.
+    frozen: HashMap<(usize, usize), bool>,
+}
+
+impl Log {
+    /// Start a zone. Returns its log and the genesis op's id.
+    pub fn create(zone: ZoneId, name: &str, device: &DeviceKey, device_name: &str, recovery: &DeviceKey) -> Result<Log> {
+        let card = Card::new(&zone, &recovery.id(), device, device_name);
+        let vouched = card.vouch(&zone, recovery);
+        let g = Op::sign(device, &Body { parents: BTreeSet::new(), action: Action::Genesis { zone, name: name.into(), card, vouched } });
+        Self::from_genesis(g)
+    }
+
+    /// The caller must know the genesis op's id from someone it trusts.
+    pub fn from_genesis(op: Op) -> Result<Log> {
+        let body = check_op(&op)?;
+        let Action::Genesis { zone, name, card, vouched } = &body.action else { return Err(Error::Invalid("not a genesis op")) };
+        if !body.parents.is_empty() || name.len() > MAX_NAME || op.author != card.device || !card.check_vouched(zone, vouched) {
+            return Err(Error::Invalid("genesis op"));
+        }
+        let mut log = Log { zone: *zone, nodes: vec![], index: HashMap::new(), waiting: BTreeMap::new() };
+        let id = op.id();
+        log.index.insert(id.clone(), 0);
+        log.nodes.push(Node { id, op, action: body.action, past: Bits::default(), allowed: true });
+        Ok(log)
+    }
+
+    pub fn root(&self) -> &OpId {
+        &self.nodes[0].id
+    }
+
+    pub fn name(&self) -> &str {
+        let Action::Genesis { name, .. } = &self.nodes[0].action else { unreachable!() };
+        name
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.index.contains_key(id)
+    }
+
+    /// Every op after those it builds on.
+    pub fn ops(&self) -> impl Iterator<Item = (&OpId, &Op)> {
+        self.nodes.iter().map(|n| (&n.id, &n.op))
+    }
+
+    pub fn add(&mut self, op: Op) -> Result<Added> {
+        let id = op.id();
+        if self.index.contains_key(&id) || self.waiting.contains_key(&id) {
+            return Ok(Added::Known);
+        }
+        let body = check_op(&op)?;
+        if body.parents.is_empty() || matches!(body.action, Action::Genesis { .. }) {
+            return Err(Error::Invalid("a second genesis"));
+        }
+        if !body.parents.iter().all(|p| self.index.contains_key(p)) {
+            if self.waiting.len() >= MAX_PENDING {
+                return Err(Error::Invalid("too many ops without the ones they build on"));
+            }
+            self.waiting.insert(id, (op, body));
+            return Ok(Added::Waiting);
+        }
+        self.place(id, op, body);
+        while let Some(id) = self.waiting.iter().find(|(_, (_, b))| b.parents.iter().all(|p| self.index.contains_key(p))).map(|(id, _)| id.clone()) {
+            let (op, body) = self.waiting.remove(&id).expect("found");
+            self.place(id, op, body);
+        }
+        Ok(Added::New)
+    }
+
+    fn place(&mut self, id: OpId, op: Op, body: Body) {
+        let mut past = Bits::default();
+        for p in &body.parents {
+            let i = self.index[p];
+            past.join(&self.nodes[i].past);
+            past.set(i);
+        }
+        let allowed = self.allowed(&op.author, &body.action, &past);
+        self.index.insert(id.clone(), self.nodes.len());
+        self.nodes.push(Node { id, op, action: body.action, past, allowed });
+    }
+
+    /// Make, check and add an op by this device, on top of everything that counts here.
+    pub fn act(&mut self, key: &DeviceKey, action: Action) -> Result<OpId> {
+        let all = self.all();
+        let counting: Vec<usize> = {
+            let mut v = self.view(&all);
+            (0..self.nodes.len()).filter(|i| v.counts(*i)).collect()
+        };
+        // Ops that don't count aren't built upon, so everyone may forget them.
+        let mut covered = Bits::default();
+        counting.iter().for_each(|i| covered.join(&self.nodes[*i].past));
+        let mut parents: BTreeSet<OpId> = counting.iter().rev().filter(|i| !covered.has(**i)).map(|i| self.nodes[*i].id.clone()).collect();
+        while parents.len() > MAX_PARENTS / 2 {
+            parents.pop_last();
+        }
+        // What the op names has to be in its past, even if it doesn't count right now.
+        if let Action::Revoke { claims: named, .. } | Action::Undo { removals: named, .. } = &action {
+            parents.extend(named.iter().filter(|c| self.index.get(*c).is_some_and(|i| !covered.has(*i))).cloned());
+        }
+        let op = Op::sign(key, &Body { parents, action });
+        let id = op.id();
+        let body = check_op(&op)?;
+        let mut past = Bits::default();
+        for p in &body.parents {
+            past.join(&self.nodes[self.index[p]].past);
+            past.set(self.index[p]);
+        }
+        if !self.allowed(&op.author, &body.action, &past) {
+            return Err(Error::NotAllowed);
+        }
+        self.add(op)?;
+        Ok(id)
+    }
+
+    fn all(&self) -> Bits {
+        let mut b = Bits::default();
+        (0..self.nodes.len()).for_each(|i| b.set(i));
+        b
+    }
+
+    fn view<'a>(&'a self, set: &'a Bits) -> View<'a> {
+        View { log: self, set, counts: HashMap::new(), frozen: HashMap::new() }
+    }
+
+    pub fn state(&self) -> State {
+        let all = self.all();
+        self.view(&all).state()
+    }
+
+    /// Everything that ever made `member` part of the zone, also what doesn't hold right now: an
+    /// op that arrives later may bring it back. To remove someone, revoke all of it.
+    pub fn claims_of(&self, member: &str) -> BTreeSet<OpId> {
+        (0..self.nodes.len()).filter(|i| self.nodes[*i].allowed && self.holder(*i).is_some_and(|m| m == member)).map(|i| self.nodes[i].id.clone()).collect()
+    }
+
+    /// The op of the zone key to use now: sealed to exactly the devices that are here, by someone
+    /// who knew of every removal, so nobody who left or was removed has it. `None`: someone has
+    /// to make a new one.
+    ///
+    /// Only removals matter, and only one of each: otherwise someone who was removed could make
+    /// up more changes to themselves and put the key out of use again and again.
+    pub fn current_key(&self) -> Option<(OpId, String)> {
+        let all = self.all();
+        let mut v = self.view(&all);
+        let st = v.state();
+        let here = st.devices();
+        let mut removals: BTreeMap<(&OpId, &str), Vec<usize>> = BTreeMap::new();
+        for i in 0..self.nodes.len() {
+            match &self.nodes[i].action {
+                Action::Revoke { claims, .. } if v.counts(i) => claims.iter().for_each(|c| removals.entry((c, "")).or_default().push(i)),
+                Action::RemoveDevice { member, device } if st.members.contains_key(member) && v.counts(i) => removals.entry((member, device)).or_default().push(i),
+                _ => {}
+            }
+        }
+        let good: Vec<usize> = (0..self.nodes.len())
+            .filter(|i| {
+                let n = &self.nodes[*i];
+                let Action::Key { sealed, .. } = &n.action else { return false };
+                sealed.contains_key(&n.op.author)
+                    && sealed.keys().eq(here.iter())
+                    && removals.values().all(|r| r.iter().any(|r| n.past.has(*r)))
+                    && v.counts(*i)
+            })
+            .collect();
+        let latest = good.iter().filter(|i| !good.iter().any(|j| self.nodes[*j].past.has(**i)));
+        latest.map(|i| &self.nodes[*i]).min_by(|a, b| a.id.cmp(&b.id)).map(|n| {
+            let Action::Key { key, .. } = &n.action else { unreachable!() };
+            (n.id.clone(), key.clone())
+        })
+    }
+
+    /// All key ops by devices of the zone at that time: `(key id, sealed to the devices)`.
+    pub fn keys(&self) -> impl Iterator<Item = (&String, &BTreeMap<DeviceId, String>)> {
+        self.nodes.iter().filter(|n| n.allowed).filter_map(|n| match &n.action {
+            Action::Key { key, sealed } => Some((key, sealed)),
+            _ => None,
+        })
+    }
+
+    /// Keys that whoever made `key_op` knew of.
+    pub fn keys_before(&self, key_op: &str) -> BTreeSet<String> {
+        let Some(i) = self.index.get(key_op) else { return BTreeSet::new() };
+        self.nodes[*i].past.iter().filter_map(|j| if let Action::Key { key, .. } = &self.nodes[j].action { Some(key.clone()) } else { None }).collect()
+    }
+
+    fn at(&self, id: &str, past: &Bits) -> Option<usize> {
+        self.index.get(id).copied().filter(|i| past.has(*i))
+    }
+
+    fn owns(&self, claim: usize) -> bool {
+        matches!(self.nodes[claim].action, Action::Genesis { .. } | Action::Promote { .. })
+    }
+
+    /// Whose claim it is.
+    fn holder(&self, claim: usize) -> Option<&OpId> {
+        match &self.nodes[claim].action {
+            Action::Genesis { .. } | Action::Admit { .. } => Some(&self.nodes[claim].id),
+            Action::Promote { member, .. } => Some(member),
+            _ => None,
+        }
+    }
+
+    /// Rule 2: is ownership `u` above ownership `w`?
+    fn above(&self, u: usize, mut w: usize) -> bool {
+        while let Action::Promote { under, .. } = &self.nodes[w].action {
+            w = self.index[under];
+            if w == u {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn may_revoke(&self, under: usize, claim: usize) -> bool {
+        under == claim || (self.owns(under) && (!self.owns(claim) || self.above(under, claim)))
+    }
+
+    /// Rule 1.
+    fn allowed(&self, author: &str, action: &Action, past: &Bits) -> bool {
+        let st = self.view(past).state();
+        let person_of = |m: &str| match self.index.get(m).map(|i| &self.nodes[*i].action) {
+            Some(Action::Genesis { card, .. } | Action::Admit { card, .. }) => Some(&card.person),
+            _ => None,
+        };
+        // The author acts for this member of the zone.
+        let speaks = |m: &str| st.members.get(m).is_some_and(|x| x.devices.contains_key(author) || x.person == author);
+        let holds = |claim: &str| -> Option<usize> {
+            let i = self.at(claim, past)?;
+            let m = self.holder(i)?;
+            (speaks(m) && st.members[m].claims.contains(claim)).then_some(i)
+        };
+        let as_owner = |under: &str| holds(under).is_some_and(|i| self.owns(i));
+        match action {
+            Action::Genesis { .. } => false,
+            Action::Admit { under, role, card, vouched } => as_owner(under) && *role != ZoneRole::Owner && card.check_vouched(&self.zone, vouched),
+            Action::Promote { under, member } => as_owner(under) && st.members.contains_key(member),
+            Action::SetRole { under, member, role } => as_owner(under) && *role != ZoneRole::Owner && st.members.contains_key(member),
+            Action::Revoke { under, claims } => {
+                let Some(u) = holds(under) else { return false };
+                (!claims.contains(under) || claims.len() == 1)
+                    && !claims.is_empty() && claims.iter().all(|c| self.at(c, past).is_some_and(|c| self.holder(c).is_some() && self.may_revoke(u, c)))
+            }
+            Action::AddDevice { member, card } => speaks(member) && person_of(member) == Some(&card.person) && card.check(&self.zone),
+            Action::RemoveDevice { member, device } => speaks(member) && st.members[member].devices.contains_key(device),
+            Action::Undo { member, removals } => {
+                person_of(member).is_some_and(|p| p == author)
+                    && removals.iter().all(|r| self.at(r, past).is_some_and(|r| matches!(&self.nodes[r].action, Action::RemoveDevice { member: m, .. } if m == member)))
+            }
+            Action::Key { key, sealed } => {
+                key.len() == 64
+                    && sealed.keys().cloned().collect::<BTreeSet<_>>() == st.devices()
+                    && st.members.values().any(|m| m.role >= ZoneRole::Member && m.devices.contains_key(author))
+            }
+        }
+    }
+}
+
+fn check_op(op: &Op) -> Result<Body> {
+    if op.body.len() > MAX_OP {
+        return Err(Error::Invalid("op too large"));
+    }
+    keys::verify(&op.author, &Op::bytes(&op.author, &op.body), &op.signature).map_err(|_| Error::Invalid("signature"))?;
+    let b: Body = serde_json::from_slice(&op.body).map_err(|_| Error::Invalid("op"))?;
+    if b.parents.len() > MAX_PARENTS {
+        return Err(Error::Invalid("too many parents"));
+    }
+    Ok(b)
+}
+
+impl View<'_> {
+    /// Neither knew of the other.
+    fn apart(&self, a: usize, b: usize) -> bool {
+        a != b && !self.log.nodes[a].past.has(b) && !self.log.nodes[b].past.has(a)
+    }
+
+    /// Whether an op counts in this set: allowed (rule 1) and not overruled (rules 3 and 4).
+    ///
+    /// Always ends: an ownership is only overruled from above in the tree, or by stepping down,
+    /// which in turn is only overruled from above; and a device's removal only by the recovery
+    /// key, which nothing overrules.
+    fn counts(&mut self, i: usize) -> bool {
+        if let Some(c) = self.counts.get(&i) {
+            return *c;
+        }
+        let c = self.log.nodes[i].allowed
+            && match self.frozen_by(i) {
+                removals if removals.is_empty() => self.device_ok(i) && self.owner_ok(i),
+                removals => removals.into_iter().all(|x| self.counted_for(x, i)),
+            };
+        self.counts.insert(i, c);
+        c
+    }
+
+    /// The ownership an op acts under.
+    fn ownership(&self, i: usize) -> Option<usize> {
+        match &self.log.nodes[i].action {
+            Action::Admit { under, .. } | Action::Promote { under, .. } | Action::SetRole { under, .. } | Action::Revoke { under, .. } => {
+                Some(self.log.index[under]).filter(|u| self.log.owns(*u))
+            }
+            _ => None,
+        }
+    }
+
+    /// Removals from above of the ownership that `i` acts under, by someone who knew of `i`.
+    fn frozen_by(&mut self, i: usize) -> Vec<usize> {
+        let (log, set) = (self.log, self.set);
+        let Some(own) = self.ownership(i) else { return vec![] };
+        set.iter()
+            .filter(|x| {
+                let n = &log.nodes[*x];
+                let Action::Revoke { under, claims } = &n.action else { return false };
+                claims.contains(&log.nodes[own].id) && n.past.has(i) && n.allowed && log.above(log.index[under], own) && self.counts(*x)
+            })
+            .collect()
+    }
+
+    fn counted_for(&mut self, removal: usize, i: usize) -> bool {
+        if let Some(c) = self.frozen.get(&(removal, i)) {
+            return *c;
+        }
+        let c = self.log.view(&self.log.nodes[removal].past).counts(i);
+        self.frozen.insert((removal, i), c);
+        c
+    }
+
+    fn undone(&self, r: usize) -> bool {
+        let id = &self.log.nodes[r].id;
+        self.set.iter().any(|u| self.log.nodes[u].allowed && matches!(&self.log.nodes[u].action, Action::Undo { removals, .. } if removals.contains(id)))
+    }
+
+    fn device_ok(&mut self, i: usize) -> bool {
+        let (log, set) = (self.log, self.set);
+        let n = &log.nodes[i];
+        let sticky = matches!(n.action, Action::RemoveDevice { .. });
+        if sticky && self.undone(i) {
+            return false;
+        }
+        for r in set.iter() {
+            let Action::RemoveDevice { member, device } = &log.nodes[r].action else { continue };
+            if *device != n.op.author || !self.apart(r, i) || !log.nodes[r].allowed {
+                continue;
+            }
+            let by_recovery_key = log.nodes[log.index[member]].person() == Some(&log.nodes[r].op.author);
+            if by_recovery_key || (!sticky && self.counts(r)) {
+                return false;
+            }
+        }
+        if sticky {
+            return true;
+        }
+        // The author must have been added by an op that counts (its first device always is).
+        let author = &n.op.author;
+        n.past.iter().any(|a| match &log.nodes[a].action {
+            Action::Genesis { card, .. } | Action::Admit { card, .. } => card.device == *author || card.person == *author,
+            Action::AddDevice { card, .. } => card.device == *author && self.counts(a),
+            _ => false,
+        }) || matches!(n.action, Action::Genesis { .. })
+    }
+
+    fn owner_ok(&mut self, i: usize) -> bool {
+        let (log, set) = (self.log, self.set);
+        // Without one: ops about oneself.
+        let Some(under) = self.ownership(i) else { return true };
+        if !self.counts(under) {
+            return false;
+        }
+        let own = &log.nodes[under].id;
+        let steps_down = |i: usize| matches!(&log.nodes[i].action, Action::Revoke { under, claims } if claims.contains(under));
+        for r in set.iter() {
+            let Action::Revoke { under: by, claims } = &log.nodes[r].action else { continue };
+            if !claims.contains(own) || !self.apart(r, i) || !log.nodes[r].allowed {
+                continue;
+            }
+            // Stepping down ends what this ownership does elsewhere at the same time, too: later
+            // removals of the person might not mention an ownership that was given up.
+            if (log.above(log.index[by], under) || (by == own && !steps_down(i))) && self.counts(r) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn state(&mut self) -> State {
+        let (log, set) = (self.log, self.set);
+        let mut st = State::default();
+        let mut revoked = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        let mut roles: BTreeMap<&OpId, Vec<(usize, ZoneRole)>> = BTreeMap::new();
+        for i in set.iter() {
+            match &log.nodes[i].action {
+                Action::Revoke { claims, .. } if self.counts(i) => revoked.extend(claims.iter()),
+                Action::RemoveDevice { member, device } if self.counts(i) => drop(removed.insert((member, device))),
+                Action::SetRole { member, role, .. } if self.counts(i) => roles.entry(member).or_default().push((i, *role)),
+                _ => {}
+            }
+        }
+        let mut claims: BTreeMap<&OpId, BTreeSet<OpId>> = BTreeMap::new();
+        for i in set.iter() {
+            if let Some(m) = log.holder(i).filter(|_| !revoked.contains(&log.nodes[i].id) && self.counts(i)) {
+                claims.entry(m).or_default().insert(log.nodes[i].id.clone());
+            }
+        }
+        for (m, claims) in claims {
+            let (card, first) = match &log.nodes[log.index[m]].action {
+                Action::Genesis { card, .. } => (card, ZoneRole::Owner),
+                Action::Admit { card, role, .. } => (card, *role),
+                _ => continue,
+            };
+            let role = if claims.iter().any(|c| log.owns(log.index[c])) {
+                ZoneRole::Owner
+            } else {
+                // The latest one; of several at once the lowest.
+                let set = roles.remove(m).unwrap_or_default();
+                let last = set.iter().filter(|(i, _)| !set.iter().any(|(j, _)| log.nodes[*j].past.has(*i)));
+                last.map(|(_, r)| *r).min().unwrap_or(first)
+            };
+            st.members.insert(m.clone(), Member { person: card.person.clone(), role, devices: BTreeMap::from([(card.device.clone(), card.name.clone())]), claims });
+        }
+        for i in set.iter() {
+            if let Action::AddDevice { member, card } = &log.nodes[i].action
+                && let Some(m) = st.members.get_mut(member)
+                && self.counts(i)
+            {
+                m.devices.insert(card.device.clone(), card.name.clone());
+            }
+        }
+        // A removed device stays removed; it would have to come back with a new key.
+        for (m, d) in removed {
+            if let Some(m) = st.members.get_mut(m) {
+                m.devices.remove(d);
+            }
+        }
+        st
+    }
+}
+
+impl Node {
+    fn person(&self) -> Option<&PersonId> {
+        match &self.action {
+            Action::Genesis { card, .. } | Action::Admit { card, .. } => Some(&card.person),
+            _ => None,
+        }
+    }
+}
