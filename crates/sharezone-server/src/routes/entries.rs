@@ -8,7 +8,7 @@ use axum::{
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
-use sharezone_proto::{EntriesPage, Entry, EventKind, PostEntriesReq, PostEntriesResp, ZoneRole, b64, limits};
+use sharezone_proto::{EntriesPage, Entry, EventKind, PostEntriesReq, PostEntriesResp, ZoneRole, limits};
 
 use super::{parse_uuid, require_device_in_zone, require_role, uuid_at};
 use crate::{
@@ -72,9 +72,10 @@ pub async fn post(
                     EventKind::EntryAdded,
                     Some(zone),
                     None,
+                    // Not the details themselves: events outlive a deleted entry.
                     json!({
                         "id": e.id, "zone_id": zone, "source_device": auth.device_id, "epoch": e.epoch,
-                        "meta_ct": b64::encode(&e.meta_ct), "has_thumb": e.thumb_ct.is_some(),
+                        "has_thumb": e.thumb_ct.is_some(),
                         "created_at": now, "expires_at": expires_at, "seq": rev,
                     }),
                 )?);

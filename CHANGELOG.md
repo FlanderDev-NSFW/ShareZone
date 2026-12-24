@@ -6,6 +6,7 @@
 - **Desktop and Android:** clicking a file opens a gallery: turn with a swipe or the arrow keys, zoom, details, download and open from there. Files that are on the device show in full, others as their small preview.
 - **Desktop and Android:** light and dark colors, following the system unless you choose one in the settings.
 - **Android:** a Settings screen with colors, sending rules and the setup check, which used to be under Devices.
+- **Server:** deleting a file now also removes the encrypted copy of its details (name, size) that stayed in the server's event log for up to 30 days. Existing copies are erased from the database at the first start.
 
 ## 0.6.1
 

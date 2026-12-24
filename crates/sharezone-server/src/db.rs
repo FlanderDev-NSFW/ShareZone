@@ -154,6 +154,9 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX events_zone ON events(zone_id, cursor);
     CREATE INDEX events_user ON events(user_id, cursor);
     "#,
+    // v2 — `entry_added` events carried a copy of the entry's encrypted details, which outlived
+    // the entry when it was deleted or expired. No client ever read it.
+    "UPDATE events SET payload = json_remove(payload, '$.meta_ct') WHERE kind = 'entry_added';",
 ];
 
 impl Db {
@@ -163,7 +166,11 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        migrate(&mut conn)?;
+        // Overwrite what is deleted instead of leaving it in free pages of the file.
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        if migrate(&mut conn)? {
+            scrub(&conn)?;
+        }
         Ok(Db(Arc::new(Mutex::new(conn))))
     }
 
@@ -183,7 +190,20 @@ impl Db {
     }
 }
 
-fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
+/// Rewrite the file without free pages and empty the write-ahead log, so that nothing deleted
+/// earlier is left in either.
+pub fn scrub(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("VACUUM;")?;
+    truncate_wal(conn)
+}
+
+/// Deleted content also sits in the write-ahead log until that is written back.
+pub fn truncate_wal(conn: &Connection) -> rusqlite::Result<()> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+}
+
+/// Returns whether an existing database was changed.
+fn migrate(conn: &mut Connection) -> anyhow::Result<bool> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let version = i as i64 + 1;
@@ -196,7 +216,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         tx.commit()?;
         tracing::info!("database migrated to v{version}");
     }
-    Ok(())
+    Ok(current > 0 && current < MIGRATIONS.len() as i64)
 }
 
 /// Bump and return a named counter (used for entry revisions / sync cursors).
@@ -206,4 +226,47 @@ pub fn next_counter(conn: &Connection, name: &str) -> rusqlite::Result<i64> {
         [name],
         |r| r.get(0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything SQLite wrote for this database, the write-ahead log included.
+    fn raw(path: &Path) -> Vec<u8> {
+        let mut all = std::fs::read(path).unwrap();
+        for ext in ["-wal", "-journal"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            all.extend(std::fs::read(p).unwrap_or_default());
+        }
+        all
+    }
+
+    fn contains(hay: &[u8], needle: &str) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+    }
+
+    #[test]
+    fn old_event_copies_of_entry_details_are_erased() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sz.db");
+        let secret = "Y2lwaGVydGV4dC1vZi1hLWRlbGV0ZWQtZmlsZQ";
+        {
+            let c = Connection::open(&path).unwrap();
+            c.pragma_update(None, "journal_mode", "WAL").unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            let payload = format!(r#"{{"id":"e1","meta_ct":"{secret}","has_thumb":true}}"#);
+            c.execute("INSERT INTO events(kind, zone_id, payload, at) VALUES ('entry_added', 'z', ?1, 1)", [&payload]).unwrap();
+            c.execute("INSERT INTO events(kind, zone_id, payload, at) VALUES ('entry_added', 'z', ?1, 2)", [&payload]).unwrap();
+            // Deleted before the update: only in free space now.
+            c.execute("DELETE FROM events WHERE cursor = 2", []).unwrap();
+        }
+        assert!(contains(&raw(&path), secret));
+        let db = Db::open(&path).unwrap();
+        let kept: String = db.0.lock().unwrap().query_row("SELECT payload FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, r#"{"id":"e1","has_thumb":true}"#);
+        assert!(!contains(&raw(&path), secret));
+    }
 }

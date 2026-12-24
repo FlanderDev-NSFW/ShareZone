@@ -174,6 +174,7 @@ pub async fn janitor(st: AppState) {
                      WHERE status IN ('acked','needs_tap','accepted','transferring') AND updated_at < ?2",
                     params![now, now - day],
                 )?;
+                crate::db::truncate_wal(c)?;
                 Ok(entries)
             })
             .await;
