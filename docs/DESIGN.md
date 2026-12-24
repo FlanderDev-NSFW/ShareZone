@@ -577,3 +577,7 @@ File contents never touch the server's disk. The lists of shared files did, encr
 - Only the sharing device can take a file off its list. The REST API for stored lists also lets a zone's owner do it; no app offered that.
 
 **Tested (2026-12-25):** `core/tests/lists.rs` against a real server with real iroh endpoints over loopback: devices that never meet, removals while others are away, a device added later, downloads, a request naming the wrong zone, all connecting at once, server restarts, switching both ways, an outsider, and a member that forges items; repeated under load. `server/tests/flow.rs` searches the raw database files for leftovers after the switch. The real server and command-line programs by hand on one machine. **Not yet tried:** a phone, a relayed connection, and different networks.
+
+## 15. Without accounts
+
+A design for zones without accounts, where the server only keeps blind mailboxes, is in [ACCOUNTLESS.md](ACCOUNTLESS.md), with a prototype in `crates/sharezone-accountless`. The apps and the server don't use it yet.

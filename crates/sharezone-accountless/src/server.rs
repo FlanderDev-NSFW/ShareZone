@@ -1,0 +1,191 @@
+//! The blind mailbox server: boxes of sealed items in memory, nothing else. A box's address is a
+//! public key; whoever has the private key may put things in and read. The server can't tell who
+//! that is, what the items are, or whether two boxes have to do with each other (other than by
+//! who connects when, see docs/ACCOUNTLESS.md §8).
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sharezone_crypto::keys;
+use sharezone_proto::b64;
+
+/// Items have one of these sizes, so that their size says little.
+pub const SIZES: [usize; 5] = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 256 << 10];
+const REQUEST: &[u8] = b"sharezone/v2/box-request\0";
+/// How far apart the clocks may be.
+const CLOCK: u64 = 300;
+/// Answers stay below about this size; the rest comes with the next request.
+const PAGE: usize = 1 << 20;
+
+#[derive(Clone)]
+pub struct Limits {
+    pub keep: Duration,
+    pub box_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { keep: Duration::from_secs(30 * 86400), box_bytes: 8 << 20, total_bytes: 512 << 20 }
+    }
+}
+
+struct Item {
+    seq: u64,
+    at: Instant,
+    hash: [u8; 32],
+    data: Bytes,
+}
+
+#[derive(Default)]
+struct Box_ {
+    items: VecDeque<Item>,
+    known: HashSet<[u8; 32]>,
+    next: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Boxes {
+    boxes: HashMap<[u8; 32], Box_>,
+    bytes: usize,
+}
+
+impl Boxes {
+    fn expire(&mut self, keep: Duration) {
+        let mut freed = 0;
+        self.boxes.retain(|_, b| {
+            while b.items.front().is_some_and(|i| i.at.elapsed() >= keep) {
+                let i = b.items.pop_front().expect("checked");
+                b.known.remove(&i.hash);
+                b.bytes -= i.data.len();
+                freed += i.data.len();
+            }
+            !b.items.is_empty()
+        });
+        self.bytes -= freed;
+    }
+}
+
+#[derive(Clone)]
+pub struct Server {
+    limits: Limits,
+    /// Changes when the server starts, so that devices notice that the boxes are empty again.
+    run: String,
+    start: Instant,
+    boxes: Arc<Mutex<Boxes>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Page {
+    pub run: String,
+    /// Base64, oldest first.
+    pub items: Vec<String>,
+    /// To be passed as `since` next time.
+    pub next: u64,
+    pub more: bool,
+}
+
+/// What a request signs: it is only good for this box, content and moment.
+pub fn request_bytes(method: &str, address: &str, since: u64, time: u64, body: &[u8]) -> Vec<u8> {
+    [REQUEST, method.as_bytes(), b"\0", address.as_bytes(), &since.to_be_bytes(), &time.to_be_bytes(), &Sha256::digest(body)].concat()
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Server {
+    pub fn new(limits: Limits) -> Server {
+        Server { limits, run: hex::encode(rand::random::<[u8; 8]>()), start: Instant::now(), boxes: Default::default() }
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/box/{address}", get(read).post(put))
+            .layer(DefaultBodyLimit::max(SIZES[SIZES.len() - 1]))
+            .with_state(self.clone())
+    }
+
+    /// Everything the server has, for the tests that look for what it could know.
+    pub fn dump(&self) -> Vec<(String, Vec<Bytes>)> {
+        let b = self.boxes.lock().unwrap();
+        b.boxes.iter().map(|(a, b)| (hex::encode(a), b.items.iter().map(|i| i.data.clone()).collect())).collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct Since {
+    #[serde(default)]
+    since: u64,
+}
+
+fn check(method: &str, address: &str, since: u64, headers: &HeaderMap, body: &[u8]) -> Result<[u8; 32], StatusCode> {
+    let get = |h: &str| headers.get(h).and_then(|v| v.to_str().ok()).ok_or(StatusCode::UNAUTHORIZED);
+    let time: u64 = get("x-time")?.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let signature = b64::decode(get("x-signature")?).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if now().abs_diff(time) > CLOCK {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    keys::verify(address, &request_bytes(method, address, since, time, body), &signature).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let mut raw = [0; 32];
+    hex::decode_to_slice(address, &mut raw).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    Ok(raw)
+}
+
+async fn put(State(s): State<Server>, Path(address): Path<String>, headers: HeaderMap, body: Bytes) -> Result<StatusCode, StatusCode> {
+    let address = check("POST", &address, 0, &headers, &body)?;
+    if !SIZES.contains(&body.len()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let hash: [u8; 32] = Sha256::digest(&body).into();
+    let mut all = s.boxes.lock().unwrap();
+    all.expire(s.limits.keep);
+    let used = all.boxes.get(&address).map_or(0, |b| b.bytes);
+    if all.boxes.get(&address).is_some_and(|b| b.known.contains(&hash)) {
+        return Ok(StatusCode::OK);
+    }
+    // Full is full: nobody can push out what others put there.
+    if used + body.len() > s.limits.box_bytes || all.bytes + body.len() > s.limits.total_bytes {
+        return Err(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    all.bytes += body.len();
+    let b = all.boxes.entry(address).or_default();
+    // Goes by the time, so that it goes on where it was after a box was empty and forgotten.
+    b.next = (b.next + 1).max(s.start.elapsed().as_micros() as u64);
+    b.bytes += body.len();
+    b.known.insert(hash);
+    // Copied: a slice would keep the whole receive buffer alive.
+    b.items.push_back(Item { seq: b.next, at: Instant::now(), hash, data: Bytes::copy_from_slice(&body) });
+    Ok(StatusCode::CREATED)
+}
+
+async fn read(State(s): State<Server>, Path(address): Path<String>, Query(q): Query<Since>, headers: HeaderMap) -> Result<Json<Page>, StatusCode> {
+    let address = check("GET", &address, q.since, &headers, b"")?;
+    let mut all = s.boxes.lock().unwrap();
+    all.expire(s.limits.keep);
+    let mut page = Page { run: s.run.clone(), items: vec![], next: q.since, more: false };
+    let mut size = 0;
+    for i in all.boxes.get(&address).iter().flat_map(|b| &b.items).filter(|i| i.seq > q.since) {
+        if size > 0 && size + i.data.len() > PAGE {
+            page.more = true;
+            break;
+        }
+        size += i.data.len();
+        page.items.push(b64::encode(&i.data));
+        page.next = i.seq;
+    }
+    Ok(Json(page))
+}

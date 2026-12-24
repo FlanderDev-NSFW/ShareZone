@@ -307,12 +307,14 @@ fn viewers_and_outsiders() {
     let r = &mut StdRng::seed_from_u64(6);
     let mut anna = Dev::creator(r);
     let mut eve = anna.admit(r, Viewer);
-    assert!(eve.new_key(r).is_none(), "a viewer doesn't make keys");
+    assert!(eve.new_key(r).is_some());
     let own = anna.own().unwrap();
     assert!(eve.log.act(&eve.key, Action::Promote { under: own.clone(), member: eve.me.clone() }).is_err());
     assert!(eve.log.act(&eve.key, Action::Promote { under: eve.me.clone(), member: eve.me.clone() }).is_err());
     assert!(eve.log.act(&eve.key, Action::Revoke { under: eve.me.clone(), claims: BTreeSet::from([own.clone()]) }).is_err());
     let stranger = key(r);
+    let sealed = eve.log.state().devices().into_iter().map(|d| (d, String::new())).collect();
+    assert!(eve.log.act(&stranger, Action::Key { key: "ab".repeat(32), sealed }).is_err());
     assert!(eve.log.act(&stranger, Action::Promote { under: own, member: eve.me.clone() }).is_err());
     // Leaving always works.
     eve.log.act(&eve.key, Action::Revoke { under: eve.me.clone(), claims: BTreeSet::from([eve.me.clone()]) }).unwrap();

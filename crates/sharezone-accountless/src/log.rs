@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sharezone_crypto::{DeviceKey, keys};
+use sharezone_crypto::{DeviceKey, keys, sealed};
 use sharezone_proto::{DeviceId, ZoneId, ZoneRole, b64};
 
 use crate::{Error, Result};
@@ -32,6 +32,7 @@ pub type PersonId = String;
 
 const OP: &[u8] = b"sharezone/v2/op\0";
 const CARD_DEVICE: &[u8] = b"sharezone/v2/card-device\0";
+const RECOVERY: &[u8] = b"sharezone/v2/recovery\0";
 const CARD_PERSON: &[u8] = b"sharezone/v2/card-person\0";
 pub const MAX_OP: usize = 48 * 1024;
 const MAX_PARENTS: usize = 64;
@@ -45,19 +46,42 @@ pub struct Card {
     pub person: PersonId,
     pub device: DeviceId,
     pub name: String,
+    /// On a person's first device: this zone's recovery key, sealed to their recovery phrase. So
+    /// devices don't have to keep it, and any member can give it back.
+    #[serde(with = "b64", default)]
+    pub recovery: Vec<u8>,
     #[serde(with = "b64")]
     pub signature: Vec<u8>,
 }
 
 impl Card {
     pub fn new(zone: &ZoneId, person: &str, device: &DeviceKey, name: &str) -> Card {
-        let mut c = Card { person: person.into(), device: device.id(), name: name.into(), signature: vec![] };
+        Self::sign(zone, person, device, name, vec![])
+    }
+
+    /// A new person: makes a recovery key for this zone alone, so that zones can't be linked by
+    /// it, seals it to `phrase` (a public key) and forgets it. Returns the card and the vouching.
+    pub fn first(zone: &ZoneId, phrase: &str, device: &DeviceKey, name: &str) -> Result<(Card, Vec<u8>)> {
+        let recovery = DeviceKey::generate();
+        let sealed = sealed::seal(phrase, &[RECOVERY, zone.as_bytes()].concat(), recovery.seed().as_slice())?;
+        let card = Self::sign(zone, &recovery.id(), device, name, sealed);
+        let vouched = card.vouch(zone, &recovery);
+        Ok((card, vouched))
+    }
+
+    fn open_recovery(&self, zone: &ZoneId, phrase: &DeviceKey) -> Option<DeviceKey> {
+        let seed = sealed::open(phrase, &[RECOVERY, zone.as_bytes()].concat(), &self.recovery).ok()?;
+        Some(DeviceKey::from_seed(seed.as_slice().try_into().ok()?)).filter(|k| k.id() == self.person)
+    }
+
+    fn sign(zone: &ZoneId, person: &str, device: &DeviceKey, name: &str, recovery: Vec<u8>) -> Card {
+        let mut c = Card { person: person.into(), device: device.id(), name: name.into(), recovery, signature: vec![] };
         c.signature = device.sign(&c.bytes(CARD_DEVICE, zone));
         c
     }
 
     fn bytes(&self, ctx: &[u8], zone: &ZoneId) -> Vec<u8> {
-        [ctx, zone.as_bytes(), self.person.as_bytes(), self.device.as_bytes(), self.name.as_bytes()].concat()
+        [ctx, zone.as_bytes(), self.person.as_bytes(), self.device.as_bytes(), &(self.name.len() as u32).to_be_bytes(), self.name.as_bytes(), &self.recovery].concat()
     }
 
     /// The person's recovery key vouches for their first device.
@@ -67,6 +91,7 @@ impl Card {
 
     pub fn check(&self, zone: &ZoneId) -> bool {
         self.name.len() <= MAX_NAME
+            && self.recovery.len() <= 128
             && keys::parse_device_id(&self.person).is_ok()
             && self.person != self.device
             && keys::verify(&self.device, &self.bytes(CARD_DEVICE, zone), &self.signature).is_ok()
@@ -125,6 +150,14 @@ impl Op {
 
     fn bytes(author: &str, body: &[u8]) -> Vec<u8> {
         [OP, author.as_bytes(), body].concat()
+    }
+
+    /// What a key op says, if its signature holds. Whether it counts, only the log knows.
+    pub fn key_op(&self) -> Option<(String, BTreeMap<DeviceId, String>)> {
+        match check_op(self).ok()?.action {
+            Action::Key { key, sealed } => Some((key, sealed)),
+            _ => None,
+        }
     }
 
     pub fn id(&self) -> OpId {
@@ -212,10 +245,13 @@ struct View<'a> {
 }
 
 impl Log {
-    /// Start a zone. Returns its log and the genesis op's id.
     pub fn create(zone: ZoneId, name: &str, device: &DeviceKey, device_name: &str, recovery: &DeviceKey) -> Result<Log> {
         let card = Card::new(&zone, &recovery.id(), device, device_name);
         let vouched = card.vouch(&zone, recovery);
+        Self::start(zone, name, device, card, vouched)
+    }
+
+    pub fn start(zone: ZoneId, name: &str, device: &DeviceKey, card: Card, vouched: Vec<u8>) -> Result<Log> {
         let g = Op::sign(device, &Body { parents: BTreeSet::new(), action: Action::Genesis { zone, name: name.into(), card, vouched } });
         Self::from_genesis(g)
     }
@@ -362,8 +398,8 @@ impl Log {
         let st = v.state();
         let here = st.devices();
         let mut removals: BTreeMap<(&OpId, &str), Vec<usize>> = BTreeMap::new();
-        for i in 0..self.nodes.len() {
-            match &self.nodes[i].action {
+        for (i, n) in self.nodes.iter().enumerate() {
+            match &n.action {
                 Action::Revoke { claims, .. } if v.counts(i) => claims.iter().for_each(|c| removals.entry((c, "")).or_default().push(i)),
                 Action::RemoveDevice { member, device } if st.members.contains_key(member) && v.counts(i) => removals.entry((member, device)).or_default().push(i),
                 _ => {}
@@ -386,18 +422,34 @@ impl Log {
         })
     }
 
-    /// All key ops by devices of the zone at that time: `(key id, sealed to the devices)`.
-    pub fn keys(&self) -> impl Iterator<Item = (&String, &BTreeMap<DeviceId, String>)> {
-        self.nodes.iter().filter(|n| n.allowed).filter_map(|n| match &n.action {
-            Action::Key { key, sealed } => Some((key, sealed)),
+    /// Whether the key op `op` leads those on who only have `key`: made by someone who knew
+    /// `key`, and sealed to everyone who had it and is `here`. Someone removed and made an owner
+    /// at the same time stays, but isn't in the keys made in between. Returns its key.
+    pub fn leads_on(&self, op: &str, key: &str, here: &BTreeSet<DeviceId>) -> Option<&String> {
+        let n = &self.nodes[*self.index.get(op)?];
+        let Action::Key { key: next, sealed } = &n.action else { return None };
+        let had = n.past.iter().find_map(|i| match &self.nodes[i].action {
+            Action::Key { key: k, sealed } if k == key => Some(sealed),
             _ => None,
-        })
+        })?;
+        (n.allowed && had.keys().all(|d| !here.contains(d) || sealed.contains_key(d))).then_some(next)
     }
 
-    /// Keys that whoever made `key_op` knew of.
-    pub fn keys_before(&self, key_op: &str) -> BTreeSet<String> {
-        let Some(i) = self.index.get(key_op) else { return BTreeSet::new() };
-        self.nodes[*i].past.iter().filter_map(|j| if let Action::Key { key, .. } = &self.nodes[j].action { Some(key.clone()) } else { None }).collect()
+    /// The person a device belongs to right now.
+    pub fn member_of(&self, device: &str) -> Option<(OpId, Member)> {
+        self.state().members.into_iter().find(|(_, m)| m.devices.contains_key(device))
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Op> {
+        self.index.get(id).map(|i| &self.nodes[*i].op)
+    }
+
+    /// For the holder of a recovery phrase: the member it belongs to, and their recovery key.
+    pub fn find_recovery(&self, phrase: &DeviceKey) -> Option<(OpId, DeviceKey)> {
+        self.nodes.iter().find_map(|n| match &n.action {
+            Action::Genesis { card, .. } | Action::Admit { card, .. } => card.open_recovery(&self.zone, phrase).map(|k| (n.id.clone(), k)),
+            _ => None,
+        })
     }
 
     fn at(&self, id: &str, past: &Bits) -> Option<usize> {
@@ -415,6 +467,19 @@ impl Log {
             Action::Promote { member, .. } => Some(member),
             _ => None,
         }
+    }
+
+    /// Of these claims, the ownership nearest to the creator's.
+    pub fn highest_ownership(&self, claims: &BTreeSet<OpId>) -> Option<OpId> {
+        let depth = |mut i: usize| {
+            let mut d = 0;
+            while let Action::Promote { under, .. } = &self.nodes[i].action {
+                (i, d) = (self.index[under], d + 1);
+            }
+            d
+        };
+        let owned = claims.iter().filter_map(|c| self.index.get(c)).filter(|i| self.owns(**i));
+        owned.min_by_key(|i| (depth(**i), **i)).map(|i| self.nodes[*i].id.clone())
     }
 
     /// Rule 2: is ownership `u` above ownership `w`?
@@ -466,7 +531,8 @@ impl Log {
             Action::Key { key, sealed } => {
                 key.len() == 64
                     && sealed.keys().cloned().collect::<BTreeSet<_>>() == st.devices()
-                    && st.members.values().any(|m| m.role >= ZoneRole::Member && m.devices.contains_key(author))
+                    // Viewers too: they have the key anyway, and need a new one for a device of theirs.
+                    && sealed.contains_key(author)
             }
         }
     }

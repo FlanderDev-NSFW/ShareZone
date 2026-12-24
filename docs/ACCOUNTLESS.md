@@ -1,0 +1,138 @@
+# ShareZone without accounts
+
+**Status: design and prototype (2026-12-25).** The apps and the server still use accounts as in [DESIGN.md](DESIGN.md). The prototype is `crates/sharezone-accountless`; nothing depends on it. Sections marked *design only* have no code yet.
+
+## 1. Goal
+
+No sign-up, user names or passwords, and a server that doesn't know who its users are, who shares with whom, or which zones exist. Contents were already hidden from it; this is about everything around them.
+
+| The server knows | with accounts | without |
+|---|---|---|
+| User names, password hashes, devices per person | yes | – |
+| Zones, their members and roles, who did what | yes | – |
+| Zone and device names | partly | – |
+| File lists | encrypted or not at all (DESIGN.md §14) | not at all |
+| IP addresses and times of connections | yes | yes |
+| That some mailbox is in use, and roughly how much | – | yes |
+
+## 2. The parts
+
+- **Keys instead of accounts.** A device makes a new key pair for every zone it's in. A person is a *recovery key*, also a new one per zone, that vouches for their first device. So the same person in two zones can't be recognised by their keys, not even by members of both. Names are chosen per zone and seen by its members only.
+- **The zone log** (§4): signed changes, kept by the devices. It says who is in the zone. No server decides on it or puts it in order.
+- **The zone key** (§5): a new one after every change in who is there, sealed to each device.
+- **Mailboxes** (§3): the server's only job for zones. They hold sealed items for a while, for devices that aren't online at the same time.
+- **Links** (§6): how people and devices are added.
+
+File transfers stay as they are: directly between devices, or through the relay if that isn't possible (§7).
+
+## 3. Blind mailboxes
+
+A mailbox's address is an Ed25519 public key. The private key and the encryption key are derived (HKDF) from one secret: the zone key, or the secret in a link. So whoever has the secret finds the mailbox, may read and write it, and the server needs no list of who may.
+
+- `POST /box/{address}` puts an item in, `GET /box/{address}?since=n` reads what's new. Each request is signed over method, address, position, time and body. Clocks may differ by five minutes. Sending something again is harmless: the same item is kept once.
+- Items are encrypted with XChaCha20-Poly1305 and padded to 1, 4, 16, 64 or 256 KiB. Other sizes are refused.
+- **In memory only**, 30 days at most. Each start of the server has a random number; if it changed, devices put back what's missing. Nothing is lost as long as one device that has it comes online.
+- A full mailbox refuses new items; it doesn't push out old ones.
+
+The current key's mailbox holds the whole log. The mailboxes of earlier keys only get a pointer to a later key: the key op, sealed to the devices that are still in. A device that was away follows from one to the next; a pointer has to fit everyone who had the earlier key and is still in, or another one is added. Someone who was removed sees that there was a change and how many devices there are, but no names and nothing further.
+
+## 4. The zone log
+
+Every change is an op, signed by a device, that names the latest ops its author knew. That makes a graph: two people can change a zone at the same time, with no one deciding who came first. Who is in the zone follows from the *set* of ops, so devices that have the same ops agree, in whatever order they got them.
+
+| Op | By | |
+|---|---|---|
+| `genesis` | the creator | starts the zone; its hash is what everything goes back to |
+| `admit` | an owner | a new person with their first device, as member or viewer |
+| `promote` | an owner | makes someone an owner |
+| `set_role` | an owner | member or viewer; two at the same time: the lower one |
+| `revoke` | an owner, or oneself | removes from the zone; also leaving and stepping down |
+| `add_device`, `remove_device` | the person's devices or recovery key | |
+| `undo` | the recovery key | takes back removals of devices |
+| `key` | any device in the zone | the new zone key |
+
+**The rules**
+
+1. *An op must have been allowed as far as its author knew.* Judged by the ops before it only, so this never changes afterwards.
+2. *Ownership is a tree.* The creator is at the top; whoever makes someone an owner is above them. An owner can be removed only by one above them, or step down. Any owner can remove people who aren't owners.
+3. *What a removed owner did without the remover having seen it doesn't count.* Clocks can't be trusted, so there is no telling an op that was really made earlier from one made up later to look like it. Both are dropped; what was honest has to be done again.
+4. *A person's devices can remove each other, and that always counts*, even if both do it at once. With a stolen phone both end up out: annoying, but the thief isn't in. The recovery key brings the person back.
+5. *A removal freezes the past.* What a removed owner did, and the remover knew of, stays as the remover saw it. Without this rule, a removed owner could make up something "earlier" that undoes it.
+6. *Stepping down ends an ownership everywhere*, including for what the same person's other device does with it at that moment.
+
+**Why a tree?** The hard question is what happens when two owners remove each other at the same time. Letting both removals count, as [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0) does, lets one rogue owner take everyone down with them. Letting the more senior one win needs an order that a removed owner can't fake; the [discussion in local-first/auth](https://github.com/local-first-web/auth/discussions/35) shows how a forgotten device of a removed admin comes back to do just that. In a tree the case doesn't exist: of two owners at most one can remove the other.
+
+**What that means for users**
+- Nobody can remove the creator. If the creator goes rogue, the others have to make a new zone.
+- Two owners made by the creator can't remove each other. The app has to say so ("Only Anna can remove Bob").
+- If the only owner leaves, the zone goes on, but nobody can invite or remove any more. The app has to ask for a successor first.
+
+## 5. The zone key
+
+- A key's id is its hash, so a device sees whether it was sealed the right key.
+- A key op counts as current if it's sealed to exactly the devices that are in, and its author knew of every removal. Any device of the zone that finds no such key makes one. If several do so at once, the lowest op hash wins, and all of them keep working for reading.
+- A removed person's device is thus shut out as soon as one other device has heard of the removal. Until then it can read what's new. That is not different from today, where an owner's device has to be online.
+- New members get the current key only. What was listed before, the devices that share it list again under the new key.
+
+## 6. Joining by link or QR code
+
+The link holds the server's address, the zone's id, a secret, and a commitment to a random number. About 120 characters, a small QR code.
+
+1. The joiner's device puts its new key and a name into the mailbox that the link's secret leads to. The inviter's device accepts only one; a second one stops the joining on both sides.
+2. The inviter's device reveals the random number. The joiner's checks it against the commitment.
+3. Both show a six-digit code made from all of it. Whoever put their own key in between had to choose it before they could know the code, so they have one try in a million.
+4. The inviter confirms. Their device adds the person or device to the log, makes a new zone key and sends it, sealed to the joiner's device. The link's secret alone doesn't open it.
+
+The link names the zone's first op through the commitment, so the joiner ends up in this very zone and can check its log from the start. When the QR code is scanned from screen to screen, comparing the code adds little, and the app may leave it out. For a link sent through a messenger it matters.
+
+Only owners invite people. Any device can link another one of the same person. *Design only:* doing that for all of a person's zones in one go, and an optional access code for a server, included in the link.
+
+### Recovery
+
+Each person has a *recovery phrase*, made on the first start and shown once. Devices keep only its public key. For each zone they make a recovery key, use it to vouch for the first device, seal it to the phrase, put that into the log and forget it. So a stolen device can't take over, and any member's copy of the log can give the recovery key back.
+
+After losing all devices: enter the phrase on a new one, and let any member send a link. The phrase opens the recovery key, which signs in the new device and removes the old ones; membership and role stay. *The keys and ops for this work in the prototype; the link for it is design only.* Without a phrase, one is simply invited again as a new person. The creator of a zone should have it, since nobody else can restore their place.
+
+## 7. Transfers, presence and push (*design only*)
+
+- **Presence.** Devices tell each other through the mailbox how they can be reached: an encrypted, signed note with the transport address and a time. The transport key is a new one at every start and has nothing to do with the device keys, because the relay sees it.
+- **Lists.** As in DESIGN.md §14, swapped directly between devices, admitted by the zone log. Small updates can go through the mailbox, so that two devices don't have to be online at the same time; that would remove the main drawback of §14.
+- **Push.** Members know each other's push address and send the encrypted wake-up straight there. The address is changed after a removal. The push service sees the sender's IP address.
+- **Live updates.** A WebSocket for several mailboxes instead of asking again and again.
+
+## 8. What this doesn't hide
+
+- **From the server:** IP addresses, when a device connects, and which mailboxes it asks for over the same connection. From that, a curious operator can guess that these mailboxes belong together, and that the devices asking for the same mailbox share a zone. Separate connections and random delays blur it; Tor or a VPN hide the address.
+- **From other members:** the IP address on direct transfers. A "relay only" setting would hide it, at the cost of speed. Members also see each other's names, number of devices and all changes since the zone began.
+- **From the relay:** that two addresses exchange data, and how much.
+
+## 9. Open points
+
+- **A member can block a mailbox** by filling it up, or lead a single absent device astray with a key that doesn't fit. It's signed, so everyone sees who it was, and an owner can remove them; but devices that were away then need a direct connection to someone, or a new link. A mailbox per pair of devices as a fallback would solve it.
+- **Abuse of open servers.** Anyone can create mailboxes. There is a limit per mailbox and in total; limits per IP address and the access code are still to do.
+- **The log only grows.** 300 changes are about 140 KB and take well under a second to check. Summaries for old zones can come later. A key op names every device, and with the size limit for ops there's room for roughly 200.
+- **Rule 3 costs honest work** if an owner is removed while they were adding people offline. The app should show what was dropped.
+- **Names are free to choose.** Two people can use the same. The app should show the short key next to equal names.
+- **It breaks compatibility.** Zones, people and devices have to be set up again. So this should happen before a public release or not at all.
+- The protocol is our own combination of known parts and hasn't been reviewed by anyone else.
+
+## 10. What the prototype showed
+
+`cargo test -p sharezone-accountless`; to try it by hand, see `examples/demo.rs`.
+
+- **Agreement:** random zones, with everyone acting on what they happen to know, come out the same for any order of the ops.
+- **Removed owners:** random attacks by removed owners, on their own old state and on the full one, change nothing for the others. These runs found holes that the design on paper had: rules 5 and 6 come from them. So did three in the prototype: made-up changes that kept putting the current key out of use, viewers who couldn't add a second device, and someone who was removed and promoted at the same time, and then waited for a key in the wrong mailbox.
+- **Over a real server** (HTTP, on one machine): random zones with joining, removals, absences and restarts of the server. Everyone who is in agrees after at most two rounds, and nobody who is out has the current key.
+- **What the server has** was searched for names, ids and keys: nothing.
+
+Not tested: different networks, phones, large zones, and long absences beyond the 30 days.
+
+## 11. The way there
+
+1. ~~Zone log, mailboxes and joining as a prototype~~
+2. Presence and transfers admitted by the zone log, next to the present ones.
+3. Lists through mailboxes and direct swapping; push.
+4. The apps: first start with a name only, zones by link or QR code, recovery phrase.
+5. Take out accounts, sessions, admin pages and the server's database.
+
+**Related work:** [Keyhive](https://inkandswitch.com/keyhive/notebook/02) (group keys without a server), [local-first/auth](https://github.com/local-first-web/auth), [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0), and [SimpleX](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/SIMPLEX.md) (messaging without user ids).

@@ -2,8 +2,16 @@
 //! don't use this yet.
 //!
 //! - [`log`]: who is in a zone, agreed on by its devices without a server that orders changes.
+//! - [`server`]: the blind mailbox. Knows neither people, devices nor zones.
+//! - [`mailbox`]: the devices' side of it: encrypted, padded, signed for.
+//! - [`zone`]: a device's copy of a zone, kept up to date through mailboxes.
+//! - [`join`]: adding a person or a device with a link or QR code.
 
+pub mod join;
 pub mod log;
+pub mod mailbox;
+pub mod server;
+pub mod zone;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -11,8 +19,20 @@ pub enum Error {
     Invalid(&'static str),
     #[error("not allowed in this zone")]
     NotAllowed,
+    #[error("someone else used this link too")]
+    LinkUsedTwice,
+    #[error("the other side didn't answer in time")]
+    TimedOut,
+    #[error("server: {0}")]
+    Server(String),
     #[error(transparent)]
     Crypto(#[from] sharezone_crypto::CryptoError),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Server(e.without_url().to_string())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

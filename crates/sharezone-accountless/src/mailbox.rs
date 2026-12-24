@@ -1,0 +1,117 @@
+//! A device's side of a mailbox. Address, signing key and encryption key all come from one
+//! secret: a zone key, or the secret in a link.
+
+use std::time::Duration;
+
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
+use hkdf::Hkdf;
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::Sha256;
+use sharezone_crypto::DeviceKey;
+use sharezone_proto::b64;
+use zeroize::Zeroizing;
+
+use crate::{
+    Error, Result,
+    server::{Page, SIZES, now, request_bytes},
+};
+
+const OVERHEAD: usize = 24 + 16 + 4;
+/// The most one message can hold.
+pub const MAX_MESSAGE: usize = SIZES[SIZES.len() - 1] - OVERHEAD;
+
+pub struct Mailbox {
+    server: String,
+    http: reqwest::Client,
+    sign: DeviceKey,
+    seal: Zeroizing<[u8; 32]>,
+    run: String,
+    since: u64,
+}
+
+fn derive(secret: &[u8], what: &str) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(b"sharezone/v2/mailbox"), secret).expand(what.as_bytes(), out.as_mut()).expect("32 bytes is a valid HKDF length");
+    out
+}
+
+impl Mailbox {
+    pub fn new(server: &str, secret: &[u8]) -> Mailbox {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("plain client");
+        Mailbox { server: server.trim_end_matches('/').into(), http, sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
+    }
+
+    pub fn address(&self) -> String {
+        self.sign.id()
+    }
+
+    fn request(&self, method: reqwest::Method, body: Vec<u8>) -> reqwest::RequestBuilder {
+        let (address, time) = (self.address(), now());
+        let since = if method == reqwest::Method::GET { self.since } else { 0 };
+        let signature = self.sign.sign(&request_bytes(method.as_str(), &address, since, time, &body));
+        let url = format!("{}/box/{address}?since={since}", self.server);
+        self.http.request(method, url).header("x-time", time).header("x-signature", b64::encode(&signature)).body(body)
+    }
+
+    pub async fn put(&self, message: &impl Serialize) -> Result<()> {
+        let sealed = self.seal(message)?;
+        let r = self.request(reqwest::Method::POST, sealed).send().await?;
+        if r.status().is_success() { Ok(()) } else { Err(Error::Server(r.status().to_string())) }
+    }
+
+    pub fn seal(&self, message: &impl Serialize) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec(message).expect("plain data");
+        let size = SIZES.into_iter().find(|s| *s >= json.len() + OVERHEAD).ok_or(Error::Invalid("message too large"))?;
+        let mut plain = (json.len() as u32).to_be_bytes().to_vec();
+        plain.extend(json);
+        plain.resize(size - OVERHEAD + 4, 0);
+        let nonce: [u8; 24] = rand::random();
+        let ct = XChaCha20Poly1305::new(self.seal.as_ref().into())
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad: self.address().as_bytes() })
+            .map_err(|_| Error::Invalid("message"))?;
+        Ok([nonce.as_slice(), &ct].concat())
+    }
+
+    fn open<T: DeserializeOwned>(&self, item: &str) -> Option<T> {
+        let item = b64::decode(item).ok()?;
+        let (nonce, ct) = item.split_at_checked(24)?;
+        let plain = XChaCha20Poly1305::new(self.seal.as_ref().into())
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: self.address().as_bytes() })
+            .ok()?;
+        let (len, rest) = plain.split_at_checked(4)?;
+        serde_json::from_slice(rest.get(..u32::from_be_bytes(len.try_into().ok()?) as usize)?).ok()
+    }
+
+    /// What is new, and whether the server has started over: then this is everything it has, and
+    /// what it lost has to be put there again. Skips what can't be read.
+    pub async fn read<T: DeserializeOwned>(&mut self) -> Result<(Vec<T>, bool)> {
+        let (mut out, mut fresh) = (vec![], false);
+        loop {
+            let r = self.request(reqwest::Method::GET, vec![]).send().await?;
+            if !r.status().is_success() {
+                return Err(Error::Server(r.status().to_string()));
+            }
+            let page: Page = r.json().await?;
+            if page.run != self.run {
+                fresh = true;
+                self.run = page.run;
+                out.clear();
+                if self.since > 0 {
+                    self.since = 0;
+                    continue;
+                }
+            }
+            out.extend(page.items.iter().filter_map(|i| self.open(i)));
+            if page.next < self.since || (page.more && page.next == self.since) {
+                return Err(Error::Server("goes backwards".into()));
+            }
+            self.since = page.next;
+            if !page.more {
+                return Ok((out, fresh));
+            }
+        }
+    }
+}
