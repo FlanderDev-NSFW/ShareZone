@@ -20,7 +20,7 @@ ShareZone moves files between your devices without you having to organise anythi
 **Non-goals (for now)**
 - A browser client. iroh is native-only (see §3.2).
 - Full folder sync or backup. Only recent files appear, and entries expire.
-- Server-side storage of files. The relay streams bytes live and stores nothing.
+- Server-side storage of files. The relay streams bytes live and stores nothing. The encrypted file *lists* are stored on the server or, if its operator chooses so, only on the devices (§14).
 - Play Store distribution. The APK is sideloaded.
 
 ---
@@ -51,7 +51,7 @@ ShareZone moves files between your devices without you having to organise anythi
 | Distribution | Sideloaded APK, **minSdk 29** (Android 10) |
 | MVP scope | Everything except the desktop app (whose transfer-free half, M6a, was built early because it doesn't depend on M4) |
 
-One earlier decision was dropped: the "24 h relay store". With iroh the relay only forwards encrypted QUIC packets live. Interrupted transfers resume with a byte offset (§6.4), so nothing is ever stored on the server.
+One earlier decision was dropped: the "24 h relay store". With iroh the relay only forwards encrypted QUIC packets live. Interrupted transfers resume with a byte offset (§6.4), so no file content is ever stored on the server.
 
 ---
 
@@ -72,7 +72,7 @@ One earlier decision was dropped: the "24 h relay store". With iroh the relay on
 └────────────────────────────────────────────────┘
 ```
 
-**The server is trusted for availability, not for confidentiality or integrity.** It routes requests, stores encrypted blobs and wakes devices. It can deny service, but it can't read files or metadata, and it can't add a device to a zone without the zone's own devices noticing (§5).
+**The server is trusted for availability, not for confidentiality or integrity.** It routes requests, stores encrypted blobs (with `SZ_LISTS=devices` only sealed zone keys, §14) and wakes devices. It can deny service, but it can't read files or metadata, and it can't add a device to a zone without the zone's own devices noticing (§5).
 
 ### 3.1 Repository layout
 
@@ -155,7 +155,7 @@ If **no** active device is left (signed out of the only one, or all lost), there
 | Entry metadata (name, size, MIME, BLAKE3 hash, date taken, kind) | XChaCha20-Poly1305 with the zone key, `nonce[24] ‖ ct`; AAD = `"sharezone/v1/entry-meta\0" ‖ zone_id ‖ epoch ‖ entry_id ‖ source_device` | entry ID, zone, source device, ciphertext size, timestamps |
 | Thumbnail (~8–20 KB: WebP from Android, JPEG from the desktop; clients detect the format by its magic bytes; the server caps the ciphertext at 64 KB and the core drops larger ones) | same scheme, own nonce, AAD label `"sharezone/v1/entry-thumb\0"` (so a thumbnail can't pass as metadata) | blob size |
 | File bytes in transit | iroh QUIC (TLS 1.3 to the peer's NodeId); the relay only forwards ciphertext | nothing |
-| Push payload | Web Push encryption to the device's UnifiedPush keys; contains only `request_id` | nothing (ntfy sees opaque bytes) |
+| Push payload | Web Push encryption to the device's UnifiedPush keys; contains only a kind and a request or zone id | nothing (ntfy sees opaque bytes) |
 
 The BLAKE3 hash in the metadata lets the receiver check that it got exactly the advertised file.
 
@@ -200,14 +200,14 @@ Implemented in M1. The wire types live in `crates/sharezone-proto`; binary field
 | Auth | `POST /auth/login {username, password, device_id, device_name, platform}` → `{challenge_id, nonce, device_state}` · `POST /auth/session {challenge_id, signature}` (signature over `"sharezone/v1/session\0" ‖ nonce ‖ pubkey`) → `{token, …}` · `DELETE /auth/session` · `GET /me` |
 | Devices | `GET /devices` · `POST /devices/{id}/approve` (signed certificate; the first device posts a self-signed one) · `POST /devices/{id}/revoke` · `PUT/DELETE /devices/me/push` · `PUT /devices/me/addr` · `GET /devices/{id}/addr` (devices sharing a zone) |
 | Admin | `GET /admin/users` · `PATCH /admin/users/{id} {role?, disabled?}` |
-| Zones | `POST /zones {id, name, genesis}` · `GET /zones` · `GET/DELETE /zones/{id}` · `PATCH /zones/{id}/settings` · `GET /zones/{id}/roster?since=seq` · `POST /zones/{id}/roster` (signed op) · `GET /zones/{id}/devices` (active devices, with `has_current_key`) · `GET /zones/{id}/signers` (M2: every device of users who signed the roster, for certificate chains) · `PUT /zones/{id}/keys {epoch, envelopes}` (add for the current epoch, or rotate to current+1) · `GET /zones/{id}/keys/mine` |
+| Zones | `POST /zones {id, name, genesis}` · `GET /zones` · `GET/DELETE /zones/{id}` · `PATCH /zones/{id}/settings` · `GET /zones/{id}/roster?since=seq` · `POST /zones/{id}/roster` (signed op) · `GET /zones/{id}/devices` (active devices, with `has_current_key` and `online`) · `PUT /zones/{id}/waiting {devices}` (§14) · `GET /zones/{id}/signers` (M2: every device of users who signed the roster, for certificate chains) · `PUT /zones/{id}/keys {epoch, envelopes}` (add for the current epoch, or rotate to current+1) · `GET /zones/{id}/keys/mine` |
 | Entries | `POST /zones/{id}/entries` (batch ≤ 100, `meta_ct` ≤ 4 KB, `thumb_ct` ≤ 64 KB, must use the current epoch, idempotent by entry ID) · `GET /zones/{id}/entries?since=seq&limit=&thumbs=` (includes tombstones) · `DELETE /zones/{id}/entries/{entry_id}` (source user or owner) |
-| Requests | `POST /requests {entry_id}` · `GET /requests?role=incoming\|outgoing&active=` · `GET /requests/{id}` · `POST /requests/{id}/ack` (source; returns the requester's address) · `POST /requests/{id}/decision {accept}` · `POST /requests/{id}/status {status, detail?}` |
+| Requests | `POST /requests {entry_id, listed?: {zone_id, source_device}}` · `GET /requests?role=incoming\|outgoing&active=` · `GET /requests/{id}` · `POST /requests/{id}/ack` (source; returns the requester's address) · `POST /requests/{id}/decision {accept}` · `POST /requests/{id}/status {status, detail?}` |
 
 Request statuses: `pending → acked → (needs_tap | accepted) → transferring → done`, plus the final states `denied`, `failed` (either side may cancel) and `offline` (no ack within `SZ_ACK_TIMEOUT_MS`, default 15 s).
 
 ### 6.2 WebSocket `/api/v1/events`
-Used only while an app is visible or the persistent service is running. Connect with the bearer header and `?since=<last cursor>`. The first frame is `{"type":"hello","head":N,"resync":bool}` (`resync` means the cursor is older than the 30-day log: refetch over REST). Then come `{"type":"event","event":{cursor, kind, zone_id, payload, at}}` frames with kinds `entry_added`, `entry_deleted`, `roster_changed`, `zone_updated`, `keys_updated`, `request_incoming`, `request_updated` and `device_changed`. Zone events go to all members; request and device events go to the affected users. Device events carry `needs_key` (seal the zone key for this device) or `rotate` (rotate the epoch). The server pings every 30 s and closes the stream when the session is revoked.
+Used only while an app is visible or the persistent service is running. Connect with the bearer header and `?since=<last cursor>`. The first frame is `{"type":"hello","head":N,"resync":bool}` (`resync` means the cursor is older than the 30-day log: refetch over REST). Then come `{"type":"event","event":{cursor, kind, zone_id, payload, at}}` frames with kinds `entry_added`, `entry_deleted`, `roster_changed`, `zone_updated`, `keys_updated`, `request_incoming`, `request_updated` and `device_changed`. Events with cursor 0 are passed on live only and can't be replayed (§14). Zone events go to all members; request and device events go to the affected users. Device events carry `needs_key` (seal the zone key for this device) or `rotate` (rotate the epoch). The server pings every 30 s and closes the stream when the session is revoked.
 
 ### 6.3 Request flow
 
@@ -311,6 +311,8 @@ requests(id, entry_id, zone_id, requester_device, source_device, status, detail?
 events(cursor, kind, zone_id?, user_id?, payload, at)            -- WebSocket catch-up, pruned after 30 days
 ```
 
+With `SZ_LISTS=devices`, `entries`, `requests` and `device_addrs` are empty on disk and shadowed by tables in memory (§14). Deleted rows are overwritten (`secure_delete`), and the janitor empties the write-ahead log.
+
 Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are stored only as SHA-256 hashes. A janitor runs every 10 minutes: it removes expired entries, challenges and old events, sessions and invites, and moves stuck requests to `offline` or `failed`.
 
 `zone_members` is used for server-side API authorization; `roster_ops` is the cryptographic source of truth that clients verify. They have to agree, and clients warn if they don't.
@@ -322,7 +324,7 @@ Migrations are numbered SQL batches tracked in `PRAGMA user_version`. Tokens are
 - `deploy/compose.yaml` (project `sharezone`, files in `~/sharezone` on the Pi): `caddy` on 127.0.0.1:62549 routes `/api/*` to `server:8080` and everything else to `relay:3340` (iroh relay, `--dev` behind the tunnel). `ntfy` runs on 127.0.0.1:62550 with `auth-default-access: deny-all` and the declarative ACL `*:up*:rw`, so only UnifiedPush topics work and no ntfy accounts exist. Volumes `server-data` and `ntfy-data` live under Docker's data-root on the RAID. The server posts to ntfy over the Docker network (`SZ_PUSH_REWRITE=https://push.flander.dev=http://ntfy:80`), never through Cloudflare, which 403s script User-Agents.
 - The server is the published image `ghcr.io/flanderdev-nsfw/sharezone-server` (arm64 and amd64): `debian:trixie-slim` plus the prebuilt binary, running as a non-root user (10001:999, which owns the files on the volume). `.env` next to `compose.yaml` holds the version (`SZ_VERSION`). Until 0.4.1 the Pi built its own image around a copied binary.
 - Deploy: `SZ_DEPLOY_HOST=<host> deploy/deploy.sh` pulls the image of the current version there, copies the setup, writes `.env` and runs `docker compose up -d`. For an unreleased server: `tools/build-server.sh arm64`, then `deploy.sh --local` builds an image tagged `local` over there. Back to an older version: the same with its number in `.env` (0.4.2 or later).
-- Server config is environment-only: `SZ_BIND`, `SZ_DB`, `SZ_PUSH_REWRITE`, `SZ_ACK_TIMEOUT_MS`, `SZ_SETUP_INVITE_FILE`, `SZ_LOG`.
+- Server config is environment-only: `SZ_BIND`, `SZ_DB`, `SZ_PUSH_REWRITE`, `SZ_ACK_TIMEOUT_MS`, `SZ_SETUP_INVITE_FILE`, `SZ_LOG`, `SZ_LISTS` (`server` or `devices`, §14; set it in `.env`, `deploy.sh` keeps it).
 - Cloudflare public hostnames (already configured): `sharezone.flander.dev → http://127.0.0.1:62549` (API, events, `/relay`) and `push.flander.dev → http://127.0.0.1:62550`. Use `127.0.0.1`, not `localhost`, because of the IPv6 lesson from Nextcloud.
 - Respect Cloudflare's limits: small JSON or blob bodies (well under 100 MB), WebSocket heartbeats, and reconnect handling. The relay carries live QUIC-over-WebSocket. Cloudflare's terms on bulk relay traffic are accepted as a risk for now (§2) and should be revisited if relay volume grows.
 - Later: a UDP port forward for STUN or the iroh address-discovery service on the Pi to improve hole-punching.
@@ -543,3 +545,35 @@ Every variant checks the latest GitHub release and offers the update. Nothing in
 **Why the server stays manual:** it holds the real account's data, and its schema migrations run on start. Automatic updates there would make a bad release a production outage with no say.
 
 **Requirements for every variant:** same signing key (Android), SHA256 of each asset listed in `SHA256SUMS`, the previous binary kept for rollback, and no update while a transfer is in progress.
+
+## 14. Lists on the devices: a server that only passes data on
+
+File contents never touch the server's disk. The lists of shared files did, encrypted: name, size, preview, with who shares when in the clear. With `SZ_LISTS=devices` the server doesn't store those either. It's the operator's choice for the whole server; the default stays `server`, because it needs no device that is always on (see "What it costs").
+
+| | `SZ_LISTS=server` | `SZ_LISTS=devices` |
+|---|---|---|
+| Accounts, devices, zones, roster, sealed zone keys | stored | stored |
+| Events about members, devices and keys | stored 30 days | stored 30 days (an owner's device that was offline must learn that it has to change a key) |
+| File lists | stored, encrypted, until they expire | on the devices only |
+| Requests, device addresses | stored | in memory |
+| Events about files and requests | stored 30 days | passed on, not stored |
+
+**Lists.** Each device keeps its own list per zone. A `ListItem` holds the same ciphertexts as an entry (§5.4), a growing sequence number, the times, and the device's Ed25519 signature over all of it and the zone. A removed file is an item without a body, kept until the entry would have expired. So lists can be passed on by any device: a third one can hold items back, but can't change, add or remove any. The receiver checks the signature, that the verified roster admits the source as a member, sizes, and the zone's expiry; a source with an invalid item is refused for that exchange.
+
+**Swapping** (`core/src/swap.rs`): ALPN `sharezone/list/1` on the endpoint that transfers use, framed the same way. `Hello{v, zone, have}` → `Have{have}` or `Refuse{reason}`, where `have` says per source how far its list has arrived; then both sides send `Item*`, `End` and `Stored{refused}` at the same time. Only devices admitted by the verified roster get an answer other than "not in this zone", which is also the answer for unknown zones.
+
+**Who calls whom.** A sync visits each device that is online (event stream open and address published) once after connecting, whenever this device's own list has news for it, and every 15 minutes. A device publishes its address before it looks who is online, so of two that connect at the same moment the later one sees the other. What a visit brings shows up in the apps as an `entry_added` event.
+
+**Offline devices.** After a sync, a device names those that still lack its news (`PUT /zones/{id}/waiting`, in memory). When one of them can be reached, the server tells the waiting device: over its event stream, or by push `{"t":"list","id":<zone>}`, at most every 10 minutes. Devices that are never online together get each other's news through a third one that is.
+
+**Requests** name the zone and the source, since the server can't look them up. The source sends a file only if its own list for that zone has it.
+
+**Switching.** On a start with `devices` the server deletes the stored lists, requests, addresses and their events, and rewrites the database file so that nothing is left in it. Devices notice at their next sync and list their files again by themselves; switching back works the same way. Clients before this version can't publish or request there; publishing is refused with a request to update. **So update every device first.** Not covered by the wipe: backups of the volume, file system snapshots, and the `cache.db` that ntfy kept in its volume before it was switched to memory. Delete those by hand.
+
+**What it costs**
+- A device sees new files only once a device that knows of them is online at the same time. With only phones in a zone that can take long; an always-on device (desktop app, `sharezone-cli`) closes the gap. A new device starts empty until then.
+- An always-on member device is an ordinary device: it holds the zone key and can read the list. On the same machine as the server, whoever controls that machine can read the lists there, which defeats the point against that person. Against a stolen server disk or backup, it depends on where the device's data is.
+- The server still sees who is a member, which device is online and from where, and who asks whom for a file (an id, no name) while it passes that on. It just doesn't write it down.
+- Only the sharing device can take a file off its list. The REST API for stored lists also lets a zone's owner do it; no app offered that.
+
+**Tested (2026-12-25):** `core/tests/lists.rs` against a real server with real iroh endpoints over loopback: devices that never meet, removals while others are away, a device added later, downloads, a request naming the wrong zone, all connecting at once, server restarts, switching both ways, an outsider, and a member that forges items; repeated under load. `server/tests/flow.rs` searches the raw database files for leftovers after the switch. The real server and command-line programs by hand on one machine. **Not yet tried:** a phone, a relayed connection, and different networks.

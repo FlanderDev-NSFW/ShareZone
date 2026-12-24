@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
-use sharezone_core::{Conditions, PathOpener, RequestPolicy, ServeOutcome, TransferConfig, TransferPrefs, Transfers, events::{self, StreamEvent}};
+use sharezone_core::{Conditions, RequestPolicy, ServeOutcome, TransferPrefs, Transfers, events::{self, StreamEvent}};
 use sharezone_proto::EventKind;
 use tokio::sync::mpsc;
 
@@ -30,11 +30,7 @@ pub async fn run(paths: &Paths) -> Result<()> {
         "always_auto" => RequestPolicy::AlwaysAuto,
         _ => RequestPolicy::OwnAuto,
     };
-    let transfers = Transfers::new(
-        core.clone(),
-        TransferConfig { relay_url: Some(cfg.server.clone()), download_dir: paths.downloads() },
-        Arc::new(PathOpener),
-    );
+    let transfers = device::transfers(paths, &cfg, &core);
     transfers.set_prefs(TransferPrefs { policy, ..TransferPrefs::default() })?;
     transfers.go_online().await?;
     log("online");

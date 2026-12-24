@@ -165,7 +165,7 @@ impl App {
             }
             Action::Sync => {
                 let r = match self.core.clone() {
-                    Some(core) => device::scan_and_sync(&self.paths, &self.cfg, &core).await.map(|(p, s)| format!("published {p} new file(s); {s} zone(s) synced")),
+                    Some(core) => device::sync_once(&self.paths, &self.cfg, &core).await.map(|(p, s)| format!("published {p} new file(s); {s} zone(s) synced")),
                     None => Err(anyhow::anyhow!("sign in first")),
                 };
                 self.report(r);

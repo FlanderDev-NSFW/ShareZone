@@ -40,6 +40,8 @@ You need a 64-bit Linux machine with Docker, such as a Raspberry Pi 4 or 5 or an
 
 Back up the Docker volume `server-data`. If someone has lost all their devices, `sudo docker compose exec server sharezone-server reset-devices <username>` lets them sign in again.
 
+The server never stores files, but by default it keeps the encrypted lists of what is shared. With `SZ_LISTS=devices` in `.env` it only passes data on and the devices keep the lists. For that, all apps have to be 0.7 or newer, and one device should always be on, such as a PC or a machine with `sharezone-cli`; otherwise devices only hear of new files while they are online together. The switch erases the stored lists, but not your backups of them. See [docs/DESIGN.md §14](docs/DESIGN.md).
+
 To update, change the version in `.env` and run `sudo docker compose up -d` again. The changelog says when `compose.yaml` changes too.
 
 ## Build and contribute

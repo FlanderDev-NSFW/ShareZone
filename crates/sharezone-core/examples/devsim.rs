@@ -58,6 +58,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (server, db, cmd) = (arg(&a, 0, "server")?, arg(&a, 1, "state db")?, arg(&a, 2, "command")?);
     let c = Arc::new(Core::open(Some(Path::new(&db)), &server)?);
     let transfers = |dir: &str| Transfers::new(c.clone(), TransferConfig { relay_url: None, download_dir: dir.into() }, Arc::new(PathOpener));
+    // Lets syncs swap lists directly if the server doesn't store them.
+    let _swaps = transfers("/nonexistent");
     let zone = |i: usize| -> Result<Uuid, Box<dyn std::error::Error>> { Ok(Uuid::parse_str(&arg(&a, i, "zone id")?)?) };
     match cmd.as_str() {
         "redeem" => println!("user {}", c.redeem_invite(&arg(&a, 3, "token")?, &arg(&a, 4, "user")?, &arg(&a, 5, "password")?).await?),
@@ -184,7 +186,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let t = t.clone();
                             tokio::spawn(async move { println!("request {id}: {:?}", t.serve(&id, Conditions::default()).await) });
                         },
-                        Some(other) => println!("events: {other:?}"),
+                        Some(other) => {
+                            println!("events: {other:?}");
+                            if matches!(other, StreamEvent::Connected { .. }) {
+                                c.sync_all().await?;
+                            }
+                        }
                         None => break,
                     },
                 }

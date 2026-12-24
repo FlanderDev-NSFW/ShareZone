@@ -114,7 +114,7 @@ async fn main() -> Result<()> {
         Cmd::Status => status(&paths, &cfg).await?,
         Cmd::Sync => {
             let core = device::open(&paths, &cfg)?;
-            let (published, synced) = device::scan_and_sync(&paths, &cfg, &core).await?;
+            let (published, synced) = device::sync_once(&paths, &cfg, &core).await?;
             println!("published {published} new file(s); {synced} zone(s) synced");
         }
         Cmd::Approve { code } => {

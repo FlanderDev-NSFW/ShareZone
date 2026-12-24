@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use sharezone_core::Core;
+use sharezone_core::{Core, PathOpener, TransferConfig, Transfers};
 use sharezone_proto::{DeviceState, Platform};
 
 use crate::config::{Config, Paths, load_seen, restrict, save_seen};
@@ -31,6 +31,20 @@ pub fn open(paths: &Paths, cfg: &Config) -> Result<Arc<Core>> {
     let core = Core::open(Some(&db), &cfg.server).context("opening the local database")?;
     restrict(&db, 0o600);
     Ok(Arc::new(core))
+}
+
+/// What reaches other devices directly: files, and lists if the server doesn't store them.
+pub fn transfers(paths: &Paths, cfg: &Config, core: &Arc<Core>) -> Arc<Transfers> {
+    let to = TransferConfig { relay_url: Some(cfg.server.clone()), download_dir: paths.downloads() };
+    Transfers::new(core.clone(), to, Arc::new(PathOpener))
+}
+
+/// Sync now, from the command line or the UI. If the service runs, it is this device's
+/// connection to the others; a second one under the same identity would get in its way.
+pub async fn sync_once(paths: &Paths, cfg: &Config, core: &Arc<Core>) -> Result<(usize, usize)> {
+    let service_runs = crate::service::state(paths).1 == "active";
+    let _transfers = (!service_runs).then(|| transfers(paths, cfg, core));
+    scan_and_sync(paths, cfg, core).await
 }
 
 /// Sign this device in. The device is pending until another of your devices approves it.
