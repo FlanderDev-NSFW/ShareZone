@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use super::user_zones;
-use crate::{AppState, auth::Session, events::Routed};
+use crate::{AppState, auth::Session, events::Routed, presence};
 
 #[derive(Deserialize)]
 pub struct EventsQuery {
@@ -129,20 +129,29 @@ async fn run(st: AppState, s: Session, since: Option<i64>, mut socket: WebSocket
     send(&mut socket, &WsMessage::Hello { head, resync }).await?;
     conn.replay(&mut socket).await?;
 
+    let _online = conn.active().then(|| {
+        let (st, device) = (st.clone(), conn.s.device_id.clone());
+        let online = st.presence.enter(&device);
+        tokio::spawn(async move { presence::wake_waiting(&st, &device).await });
+        online
+    });
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
     loop {
         tokio::select! {
             msg = rx.recv() => match msg {
                 Ok(r) => {
-                    if r.event.cursor <= conn.last {
+                    let live_only = r.event.cursor == 0;
+                    if !live_only && r.event.cursor <= conn.last {
                         continue;
                     }
                     if r.user_id == Some(conn.s.user_id) && matches!(r.event.kind, EventKind::ZoneUpdated | EventKind::DeviceChanged) {
                         conn.refresh().await?;
                     }
                     if conn.wants(&r) {
-                        conn.last = r.event.cursor;
+                        if !live_only {
+                            conn.last = r.event.cursor;
+                        }
                         send(&mut socket, &WsMessage::Event { event: r.event }).await?;
                     }
                 }

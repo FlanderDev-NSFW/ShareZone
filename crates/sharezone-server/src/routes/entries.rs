@@ -41,6 +41,10 @@ pub async fn post(
     let (accepted, evs) = st
         .db
         .call(move |c| {
+            if !crate::db::stores_lists(c)? {
+                // Apps before 0.7 show this at the zone.
+                return Err(conflict("this server no longer stores file lists: please update ShareZone on this device"));
+            }
             let tx = c.transaction()?;
             require_role(&tx, &zone, &auth.user_id, ZoneRole::Member)?;
             require_device_in_zone(&tx, &zone, &auth.device_id)?;

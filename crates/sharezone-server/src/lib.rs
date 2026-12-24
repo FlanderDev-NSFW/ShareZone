@@ -6,6 +6,7 @@ pub mod auth;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod presence;
 pub mod push;
 pub mod routes;
 pub mod util;
@@ -22,7 +23,7 @@ use axum::Router;
 use sharezone_proto::{API_PREFIX, GlobalRole};
 use tokio::net::TcpListener;
 
-use crate::{db::Db, events::Hub};
+use crate::{db::Db, events::Hub, presence::Presence};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -35,6 +36,9 @@ pub struct Config {
     pub ack_timeout: Duration,
     /// Where to write the first-run setup invite token (in addition to the log).
     pub setup_invite_file: Option<PathBuf>,
+    /// `false`: only pass on what concerns files (DESIGN.md §14). Lists stay on the devices,
+    /// requests and addresses in memory, and lists stored earlier are erased at the start.
+    pub store_lists: bool,
 }
 
 impl Config {
@@ -47,7 +51,13 @@ impl Config {
                     .collect()
             })
             .unwrap_or_default();
+        let store_lists = match env("SZ_LISTS").as_deref() {
+            None | Some("server") => true,
+            Some("devices") => false,
+            Some(other) => anyhow::bail!("SZ_LISTS must be 'server' or 'devices', not {other:?}"),
+        };
         Ok(Config {
+            store_lists,
             bind: env("SZ_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()).parse()?,
             db_path: env("SZ_DB").unwrap_or_else(|| "/data/sharezone.db".into()).into(),
             push_rewrites,
@@ -65,16 +75,17 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// username -> (failures, window start ms) for login throttling.
     pub login_failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
+    pub presence: Presence,
 }
 
 impl AppState {
     pub fn new(cfg: Config) -> anyhow::Result<Self> {
-        let db = Db::open(&cfg.db_path)?;
+        let db = Db::open(&cfg.db_path, cfg.store_lists)?;
         let http = reqwest::Client::builder()
             .user_agent(concat!("sharezone-server/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10))
             .build()?;
-        Ok(AppState { db, hub: Hub::new(), cfg: Arc::new(cfg), http, login_failures: Default::default() })
+        Ok(AppState { db, hub: Hub::new(), cfg: Arc::new(cfg), http, login_failures: Default::default(), presence: Presence::default() })
     }
 }
 

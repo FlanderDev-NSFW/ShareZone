@@ -346,6 +346,10 @@ pub struct ZoneInfo {
     /// Users who redeemed a zone invite but are not in the signed roster yet.
     /// An owner's device confirms them with a signed `AddMember` op.
     pub pending_members: Vec<ZoneMember>,
+    /// This server doesn't store file lists: devices keep them and swap them directly
+    /// (DESIGN.md §14).
+    #[serde(default)]
+    pub lists_on_devices: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,6 +357,9 @@ pub struct ZoneDevice {
     pub device: DeviceInfo,
     /// Whether this device has a key envelope for the zone's current epoch.
     pub has_current_key: bool,
+    /// Its event stream is open, so it can be reached right now.
+    #[serde(default)]
+    pub online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,6 +492,20 @@ impl ListItem {
     }
 }
 
+/// `PUT /zones/{id}/waiting`: this device has news for these devices, which weren't reachable.
+/// The server wakes it when one of them comes online. Replaces what it said before; kept in
+/// memory only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitingReq {
+    pub devices: Vec<DeviceId>,
+}
+
+/// Those that came online in the meantime.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitingResp {
+    pub online: Vec<DeviceId>,
+}
+
 // ---------------------------------------------------------------- requests
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,6 +539,16 @@ impl RequestStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRequestReq {
     pub entry_id: EntryId,
+    /// Where the entry is listed. A server that doesn't store lists can't look it up; others
+    /// ignore this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed: Option<ListedAt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListedAt {
+    pub zone_id: ZoneId,
+    pub source_device: DeviceId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -549,9 +580,11 @@ pub struct StatusReq {
 /// Plaintext inside the (Web Push encrypted) wake-up message. Kept tiny (< 4 KB limit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushPayload {
+    /// `req`: serve the request `id`. `list`: someone who lacks news from this device's list of
+    /// the zone `id` is online now.
     #[serde(rename = "t")]
     pub kind: String,
-    pub id: RequestId,
+    pub id: Uuid,
 }
 
 // ---------------------------------------------------------------- events
@@ -576,6 +609,7 @@ str_enum!(EventKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
+    /// 0 for events that are only passed on and can't be replayed.
     pub cursor: i64,
     pub kind: EventKind,
     pub zone_id: Option<ZoneId>,

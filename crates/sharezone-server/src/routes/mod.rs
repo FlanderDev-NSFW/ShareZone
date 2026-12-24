@@ -48,6 +48,7 @@ pub fn router() -> Router<AppState> {
         .route("/zones/{id}/keys/mine", get(zones::my_keys))
         .route("/zones/{id}/entries", get(entries::list).post(entries::post))
         .route("/zones/{id}/entries/{entry_id}", delete(entries::delete_entry))
+        .route("/zones/{id}/waiting", put(zones::put_waiting))
         .route("/requests", get(requests::list).post(requests::create))
         .route("/requests/{id}", get(requests::get_one))
         .route("/requests/{id}/ack", post(requests::ack))
@@ -158,9 +159,10 @@ pub async fn janitor(st: AppState) {
                 c.execute("DELETE FROM sessions WHERE last_used < ?1", [now - 90 * day])?;
                 c.execute("DELETE FROM events WHERE at < ?1", [now - 30 * day])?;
                 c.execute("DELETE FROM invites WHERE expires_at < ?1", [now - 30 * day])?;
+                let keep = if crate::db::stores_lists(c)? { 7 * day } else { 3600 * 1000 };
                 c.execute(
                     "DELETE FROM requests WHERE updated_at < ?1 AND status IN ('denied','done','failed','offline')",
-                    [now - 7 * day],
+                    [now - keep],
                 )?;
                 // Safety net for timeouts lost to a restart; live ones are handled per request.
                 c.execute(

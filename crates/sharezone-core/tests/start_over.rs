@@ -30,6 +30,7 @@ async fn start() -> Srv {
         push_rewrites: vec![],
         ack_timeout: Duration::from_secs(15),
         setup_invite_file: Some(setup_file.clone()),
+        store_lists: true,
     };
     let listener = TcpListener::bind(cfg.bind).await.unwrap();
     let addr = listener.local_addr().unwrap();

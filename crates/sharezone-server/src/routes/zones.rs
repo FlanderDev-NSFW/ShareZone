@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use sharezone_proto::{
-    CreateZoneReq, DeviceInfo, DeviceState, EventKind, KeyEnvelope, PutKeysReq, RosterOp, SignedRosterOp, ZoneDevice, ZoneId,
+    CreateZoneReq, DeviceInfo, DeviceState, EventKind, KeyEnvelope, PutKeysReq, RosterOp, SignedRosterOp, WaitingReq, WaitingResp, ZoneDevice, ZoneId,
     ZoneInfo, ZoneMember, ZoneRole, ZoneSettings, ZoneSettingsPatch, limits, roster_signing_bytes,
 };
 use uuid::Uuid;
@@ -69,6 +69,7 @@ fn zone_info(c: &Connection, zone: &Uuid, me: &Uuid) -> AppResult<ZoneInfo> {
         roster_head: roster_head as u64,
         members: members_of("zone_members")?,
         pending_members: members_of("zone_pending")?,
+        lists_on_devices: !crate::db::stores_lists(c)?,
     })
 }
 
@@ -406,6 +407,7 @@ pub async fn append_roster(
 
 pub async fn devices(State(st): State<AppState>, auth: Auth, Path(id): Path<String>) -> AppResult<Json<Vec<ZoneDevice>>> {
     let zone = parse_uuid(&id)?;
+    let presence = st.presence.clone();
     let list = st
         .db
         .call(move |c| {
@@ -426,12 +428,28 @@ pub async fn devices(State(st): State<AppState>, auth: Auth, Path(id): Path<Stri
                         params![zone.to_string(), epoch, device.id],
                         |r| r.get(0),
                     )?;
-                    Ok(ZoneDevice { device, has_current_key })
+                    Ok(ZoneDevice { online: presence.is_online(&device.id), device, has_current_key })
                 })
                 .collect::<AppResult<Vec<_>>>()
         })
         .await?;
     Ok(Json(list))
+}
+
+/// This device has news in its list for devices it couldn't reach (see [`WaitingReq`]).
+pub async fn put_waiting(State(st): State<AppState>, auth: Auth, Path(id): Path<String>, Json(req): Json<WaitingReq>) -> AppResult<Json<WaitingResp>> {
+    let zone = parse_uuid(&id)?;
+    if req.devices.len() > 256 || req.devices.iter().any(|d| d.len() != 64) {
+        return Err(bad("at most 256 device ids"));
+    }
+    let me = auth.device_id.clone();
+    st.db
+        .call(move |c| {
+            require_role(c, &zone, &auth.user_id, ZoneRole::Viewer)?;
+            require_device_in_zone(c, &zone, &auth.device_id)
+        })
+        .await?;
+    Ok(Json(WaitingResp { online: st.presence.set_waiting(zone, &me, req.devices) }))
 }
 
 /// Every device (any state) of every member and of every user who signed one of this zone's

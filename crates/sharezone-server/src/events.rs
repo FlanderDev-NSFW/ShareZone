@@ -47,6 +47,10 @@ pub fn record(
     payload: serde_json::Value,
 ) -> rusqlite::Result<Routed> {
     let at = now_ms();
+    // Who asks whom for a file is only passed on, not written down (DESIGN.md §14).
+    if matches!(kind, EventKind::RequestIncoming | EventKind::RequestUpdated) && !crate::db::stores_lists(c)? {
+        return Ok(Routed { event: Event { cursor: 0, kind, zone_id, payload, at }, user_id });
+    }
     let cursor: i64 = c.query_row(
         "INSERT INTO events(kind, zone_id, user_id, payload, at) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING cursor",
         rusqlite::params![

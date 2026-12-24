@@ -20,6 +20,10 @@ services:
       # Post wake-ups over the Docker network instead of out through Cloudflare and back.
       SZ_PUSH_REWRITE: "https://push.flander.dev=http://ntfy:80"
       SZ_ACK_TIMEOUT_MS: "15000"
+      # "server": keep the encrypted file lists here. "devices": only pass data on; the devices
+      # keep the lists (all apps must be 0.7 or newer; erases the lists stored here).
+      # Set it in .env next to this file.
+      SZ_LISTS: "${SZ_LISTS:-server}"
     volumes: ["server-data:/data"]
     restart: unless-stopped
 
@@ -36,7 +40,7 @@ services:
       NTFY_BASE_URL: "https://push.flander.dev"
       NTFY_LISTEN_HTTP: ":80"
       NTFY_BEHIND_PROXY: "true"
-      NTFY_CACHE_FILE: "/var/lib/ntfy/cache.db"
+      # No NTFY_CACHE_FILE: undelivered (encrypted) wake-ups are kept in memory only.
       NTFY_AUTH_FILE: "/var/lib/ntfy/auth.db"
       # Nothing is allowed by default; anyone may use UnifiedPush topics (up*), whose random
       # names act as capabilities and whose payloads are end-to-end encrypted (RFC 8291).

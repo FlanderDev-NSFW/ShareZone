@@ -24,4 +24,5 @@ fi
 # Get the image first: if that fails, nothing has changed yet.
 ssh "$HOST" "cd $DIR && $GET"
 scp -q "${FILES[@]}" "$HOST:$DIR/"
-ssh "$HOST" "cd $DIR && echo SZ_VERSION=$VERSION > .env && sudo docker compose up -d --remove-orphans && sudo docker compose ps"
+# Other settings in .env stay as they are.
+ssh "$HOST" "cd $DIR && touch .env && { grep -v '^SZ_VERSION=' .env || true; echo SZ_VERSION=$VERSION; } > .env.new && mv .env.new .env && sudo docker compose up -d --remove-orphans && sudo docker compose ps"

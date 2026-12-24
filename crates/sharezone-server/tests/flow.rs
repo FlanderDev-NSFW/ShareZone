@@ -18,13 +18,17 @@ use uuid::Uuid;
 struct Srv {
     base: String,
     http: reqwest::Client,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     setup_file: PathBuf,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 impl Srv {
     async fn start() -> Srv {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), true).await
+    }
+
+    async fn start_in(dir: tempfile::TempDir, store_lists: bool) -> Srv {
         let setup_file = dir.path().join("setup-invite");
         let cfg = Config {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -32,18 +36,19 @@ impl Srv {
             push_rewrites: vec![],
             ack_timeout: Duration::from_millis(1500),
             setup_invite_file: Some(setup_file.clone()),
+            store_lists,
         };
         let listener = TcpListener::bind(cfg.bind).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = AppState::new(cfg).unwrap();
-        tokio::spawn(serve(state, listener));
+        let task = tokio::spawn(serve(state, listener));
         for _ in 0..100 {
             if setup_file.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Srv { base: format!("http://{addr}/api/v1"), http: reqwest::Client::new(), _dir: dir, setup_file }
+        Srv { base: format!("http://{addr}/api/v1"), http: reqwest::Client::new(), dir, setup_file, task }
     }
 
     async fn call(&self, method: Method, path: &str, token: Option<&str>, body: Option<Value>) -> (u16, Value) {
@@ -392,6 +397,7 @@ async fn restart_keeps_data_and_rotates_setup_invite() {
         push_rewrites: vec![],
         ack_timeout: Duration::from_secs(15),
         setup_invite_file: None,
+        store_lists: true,
     };
     let s1 = AppState::new(mk()).unwrap();
     let t1 = sharezone_server::bootstrap(&s1).await.unwrap().unwrap();
@@ -399,4 +405,111 @@ async fn restart_keeps_data_and_rotates_setup_invite() {
     let s2 = AppState::new(mk()).unwrap(); // re-opens, migrations are idempotent
     let t2 = sharezone_server::bootstrap(&s2).await.unwrap().unwrap();
     assert_ne!(t1, t2, "unredeemed setup invite is replaced on restart");
+}
+
+/// Everything the server has on disk.
+fn on_disk(dir: &std::path::Path) -> Vec<u8> {
+    std::fs::read_dir(dir).unwrap().flat_map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect()
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_only_passes_on() {
+    // A server that stored lists so far, with an entry and a request.
+    let srv = Srv::start().await;
+    let setup = std::fs::read_to_string(&srv.setup_file).unwrap().trim().to_string();
+    let (_, v) = srv.call(Method::POST, &format!("/invites/{setup}/redeem"), None, Some(json!({"username":"alice","password":"alice-password-1"}))).await;
+    let alice: Uuid = serde_json::from_value(v["user_id"].clone()).unwrap();
+    let (phone, _) = login(&srv, "alice", "alice-password-1", "phone", None).await;
+    srv.ok(Method::POST, &format!("/devices/{}/approve", phone.id), &phone.token, Some(cert(&phone, alice, &phone.id, "phone"))).await;
+    let (pc, _) = login(&srv, "alice", "alice-password-1", "pc", None).await;
+    srv.ok(Method::POST, &format!("/devices/{}/approve", pc.id), &phone.token, Some(cert(&phone, alice, &pc.id, "pc"))).await;
+    let zone = Uuid::now_v7();
+    let genesis = roster_op(&phone, zone, 0, "", RosterOp::AddMember { user_id: alice, role: ZoneRole::Owner });
+    srv.ok(Method::POST, "/zones", &phone.token, Some(json!({"id": zone, "name": "Home", "genesis": genesis}))).await;
+    let (secret, entry) = (b"the-encrypted-details".to_vec(), Uuid::now_v7());
+    let new = json!({"entries": [{"id": entry, "epoch": 0, "meta_ct": b64::encode(&secret), "thumb_ct": b64::encode(&secret)}]});
+    srv.ok(Method::POST, &format!("/zones/{zone}/entries"), &phone.token, Some(new.clone())).await;
+    srv.ok(Method::PUT, "/devices/me/addr", &pc.token, Some(json!({"relay_url": null, "direct_addrs": ["203.0.113.77:4242"]}))).await;
+    srv.ok(Method::POST, "/requests", &pc.token, Some(json!({"entry_id": entry}))).await;
+    let z = srv.ok(Method::GET, &format!("/zones/{zone}"), &pc.token, None).await;
+    assert_eq!(z["lists_on_devices"], false);
+    let disk = on_disk(srv.dir.path());
+    assert!(has(&disk, &secret) && has(&disk, entry.to_string().as_bytes()) && has(&disk, b"203.0.113.77"));
+
+    // Restarted with SZ_LISTS=devices: nothing about files is left, the accounts are.
+    srv.task.abort();
+    let _ = srv.task.await;
+    let srv = Srv::start_in(srv.dir, false).await;
+    let disk = on_disk(srv.dir.path());
+    assert!(!has(&disk, &secret) && !has(&disk, entry.to_string().as_bytes()) && !has(&disk, b"203.0.113.77"));
+    let z = srv.ok(Method::GET, &format!("/zones/{zone}"), &pc.token, None).await;
+    assert_eq!((&z["lists_on_devices"], &z["settings"]["name"]), (&json!(true), &json!("Home")));
+    // Apps that don't know about this are told why nothing arrives.
+    let (s, e) = srv.call(Method::POST, &format!("/zones/{zone}/entries"), Some(&phone.token), Some(new)).await;
+    assert_eq!(s, 409);
+    assert!(e["error"].as_str().unwrap().contains("update ShareZone"), "{e}");
+    let page = srv.ok(Method::GET, &format!("/zones/{zone}/entries?since=0"), &pc.token, None).await;
+    assert_eq!(page["entries"], json!([]));
+
+    // A request names the source, since the server can't look it up.
+    let (s, _) = srv.call(Method::POST, "/requests", Some(&pc.token), Some(json!({"entry_id": entry}))).await;
+    assert_eq!(s, 404);
+    let stranger = "ab".repeat(32);
+    let (s, _) = srv.call(Method::POST, "/requests", Some(&pc.token), Some(json!({"entry_id": entry, "listed": {"zone_id": zone, "source_device": stranger}}))).await;
+    assert_eq!(s, 409, "not a device of the zone");
+    let mut pc_ws = ws(&srv, &pc.token, Some(0)).await;
+    wait_for(&mut pc_ws, "hello", |v| v["type"] == "hello").await;
+    srv.ok(Method::PUT, "/devices/me/addr", &pc.token, Some(json!({"relay_url": null, "direct_addrs": ["203.0.113.78:4242"]}))).await;
+    let r = srv.ok(Method::POST, "/requests", &pc.token, Some(json!({"entry_id": entry, "listed": {"zone_id": zone, "source_device": phone.id}}))).await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let ev = wait_for(&mut pc_ws, "the request", |v| is_event(v, "request_incoming")).await;
+    assert_eq!((&ev["event"]["cursor"], &ev["event"]["payload"]["id"]), (&json!(0), &json!(id)), "only passed on");
+    let acked = srv.ok(Method::POST, &format!("/requests/{id}/ack"), &phone.token, None).await;
+    assert_eq!(acked["requester_addr"]["direct_addrs"][0], "203.0.113.78:4242");
+    wait_for(&mut pc_ws, "the ack", |v| is_event(v, "request_updated") && v["event"]["payload"]["status"] == "acked").await;
+    // Events about devices and members are still kept for those who are offline.
+    let (tablet, _) = login(&srv, "alice", "alice-password-1", "tablet", None).await;
+    let ev = wait_for(&mut pc_ws, "the new device", |v| is_event(v, "device_changed")).await;
+    assert!(ev["event"]["cursor"].as_i64().unwrap() > 0);
+    let (s, _) = srv.call(Method::PUT, &format!("/zones/{zone}/waiting"), Some(&tablet.token), Some(json!({"devices": []}))).await;
+    assert_eq!(s, 403, "not approved");
+
+    // The phone has news for the PC, which is offline: it is woken when the PC comes back.
+    let devices = srv.ok(Method::GET, &format!("/zones/{zone}/devices"), &phone.token, None).await;
+    let online = |d: &Value| d.as_array().unwrap().iter().map(|d| (d["device"]["name"].as_str().unwrap().to_string(), d["online"] == true)).collect::<Vec<_>>();
+    assert_eq!(online(&devices), [("phone".to_string(), false), ("pc".to_string(), true)]);
+    let (push_base, mut pushes) = mock_push().await;
+    let ua = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let auth_secret = [9u8; 16];
+    let endpoint = json!({"url": format!("{push_base}/upPHONE"), "p256dh": b64::encode(ua.public_key().to_encoded_point(false).as_bytes()), "auth": b64::encode(&auth_secret)});
+    srv.ok(Method::PUT, "/devices/me/push", &phone.token, Some(endpoint)).await;
+    let waiting = json!({"devices": [pc.id]});
+    let w = srv.ok(Method::PUT, &format!("/zones/{zone}/waiting"), &phone.token, Some(waiting.clone())).await;
+    assert_eq!(w["online"], json!([pc.id]), "it is there right now");
+    pc_ws.close(None).await.unwrap();
+    drop(pc_ws);
+    for _ in 0..100 {
+        let d = srv.ok(Method::GET, &format!("/zones/{zone}/devices"), &phone.token, None).await;
+        if online(&d).iter().all(|(_, on)| !on) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let w = srv.ok(Method::PUT, &format!("/zones/{zone}/waiting"), &phone.token, Some(waiting)).await;
+    assert_eq!(w["online"], json!([]));
+    assert!(tokio::time::timeout(Duration::from_millis(300), pushes.recv()).await.is_err(), "not before");
+    let mut pc_ws = ws(&srv, &pc.token, None).await;
+    let (_, _, body) = tokio::time::timeout(Duration::from_secs(5), pushes.recv()).await.unwrap().unwrap();
+    let plain: Value = serde_json::from_slice(&push::decrypt(&ua, &auth_secret, &body)).unwrap();
+    assert_eq!(plain, json!({"t": "list", "id": zone}));
+    let _ = pc_ws.close(None).await;
+
+    let disk = on_disk(srv.dir.path());
+    for trace in [entry.to_string(), id, "203.0.113.78".into(), "request_incoming".into(), "request_updated".into()] {
+        assert!(!has(&disk, trace.as_bytes()), "{trace} was written to disk");
+    }
 }

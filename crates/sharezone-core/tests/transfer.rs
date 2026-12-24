@@ -23,6 +23,7 @@ async fn start(dir: &Path) -> (String, String) {
         push_rewrites: vec![],
         ack_timeout: Duration::from_secs(3),
         setup_invite_file: Some(setup_file.clone()),
+        store_lists: true,
     };
     let listener = TcpListener::bind(cfg.bind).await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -93,13 +93,17 @@ pub async fn create(
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            let row: Option<(String, String, bool, i64)> = tx
-                .query_row(
+            let row: Option<(String, String, bool, i64)> = if crate::db::stores_lists(&tx)? {
+                tx.query_row(
                     "SELECT zone_id, source_device, deleted, expires_at FROM entries WHERE id = ?1",
                     [req.entry_id.to_string()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
-                .optional()?;
+                .optional()?
+            } else {
+                // Taken as given: the source checks that it lists the entry in that zone.
+                req.listed.map(|l| (l.zone_id.to_string(), l.source_device, false, i64::MAX))
+            };
             let (zone, source, deleted, expires_at) = row.ok_or_else(|| not_found("entry not found"))?;
             let zone = parse_uuid(&zone)?;
             require_role(&tx, &zone, &auth.user_id, ZoneRole::Viewer)?;

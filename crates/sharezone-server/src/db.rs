@@ -160,7 +160,8 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 impl Db {
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
+    /// `store_lists`: see [`crate::Config::store_lists`].
+    pub fn open(path: &Path, store_lists: bool) -> anyhow::Result<Self> {
         let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -168,7 +169,11 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Overwrite what is deleted instead of leaving it in free pages of the file.
         conn.pragma_update(None, "secure_delete", "ON")?;
-        if migrate(&mut conn)? {
+        let mut changed = migrate(&mut conn)?;
+        if !store_lists {
+            changed |= keep_in_memory(&conn)?;
+        }
+        if changed {
             scrub(&conn)?;
         }
         Ok(Db(Arc::new(Mutex::new(conn))))
@@ -188,6 +193,38 @@ impl Db {
         .await
         .map_err(|e| AppError::Internal(format!("db task: {e}")))?
     }
+}
+
+/// Tables that say who shares, asks for and sends what, and from where.
+const FILE_TABLES: [&str; 3] = ["entries", "requests", "device_addrs"];
+
+/// For servers that don't store lists: erase what is stored about files, and shadow those
+/// tables with empty ones of the same name in memory, which every query then uses instead.
+/// Returns whether there was anything to erase.
+fn keep_in_memory(conn: &Connection) -> anyhow::Result<bool> {
+    let mut erased = 0;
+    for t in FILE_TABLES {
+        erased += conn.execute(&format!("DELETE FROM main.{t}"), [])?;
+    }
+    erased += conn.execute("DELETE FROM main.events WHERE kind IN ('entry_added', 'entry_deleted', 'request_incoming', 'request_updated')", [])?;
+    if erased > 0 {
+        tracing::info!("this server doesn't store file lists: erased {erased} stored rows about files");
+    }
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    for t in FILE_TABLES {
+        let mut q = conn.prepare("SELECT sql FROM main.sqlite_master WHERE tbl_name = ?1 AND sql IS NOT NULL ORDER BY type DESC")?;
+        let sql = q.query_map([t], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for s in sql {
+            let temp = s.replacen("CREATE TABLE ", "CREATE TEMP TABLE ", 1).replacen("CREATE INDEX ", "CREATE INDEX temp.", 1);
+            conn.execute_batch(&temp)?;
+        }
+    }
+    Ok(erased > 0)
+}
+
+/// Whether this server stores file lists (see [`crate::Config::store_lists`]).
+pub fn stores_lists(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE name = 'entries')", [], |r| r.get(0))
 }
 
 /// Rewrite the file without free pages and empty the write-ahead log, so that nothing deleted
@@ -264,7 +301,7 @@ mod tests {
             c.execute("DELETE FROM events WHERE cursor = 2", []).unwrap();
         }
         assert!(contains(&raw(&path), secret));
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, true).unwrap();
         let kept: String = db.0.lock().unwrap().query_row("SELECT payload FROM events", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, r#"{"id":"e1","has_thumb":true}"#);
         assert!(!contains(&raw(&path), secret));
