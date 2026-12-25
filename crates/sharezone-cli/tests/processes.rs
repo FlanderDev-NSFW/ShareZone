@@ -140,6 +140,21 @@ impl Box_ {
         }
     }
 
+    /// Get a file from a device whose service has just started: until that has said where it is,
+    /// it isn't online for the others, though its files are listed.
+    #[track_caller]
+    fn get(&self, name: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(40);
+        loop {
+            let o = self.any(&["get", name]);
+            if o.ok {
+                return std::fs::read_to_string(o.out.trim()).unwrap();
+            }
+            assert!(o.err.contains("isn't online") && Instant::now() < end, "{name}: {}{}", o.out, o.err);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
     #[track_caller]
     fn setup(&self, name: &str) -> String {
         let words: Vec<String> = self.run(&["setup", "--name", name, "--device", &format!("{name}-box")]).split_whitespace().map(String::from).collect();
@@ -375,7 +390,7 @@ fn my_devices_and_losing_them() {
     anna.run(&["share", "Work", f.to_str().unwrap()]);
     anna.start_service();
     laptop.until(&["files"], "a.txt");
-    assert_eq!(std::fs::read_to_string(laptop.run(&["get", "a.txt"]).trim()).unwrap(), "mine");
+    assert_eq!(laptop.get("a.txt"), "mine");
     anna.stop_service();
     assert!(laptop.fails(&["remove", "Home", "--device", "laptop", "--yes"]).contains("no other device"));
 
@@ -455,7 +470,7 @@ fn without_the_server_and_from_the_old_version() {
     server.come();
     let files = bob.until(&["files"], "away.jpg");
     assert!(files.contains("late.txt"), "{files}");
-    assert_eq!(std::fs::read_to_string(bob.run(&["get", "away.jpg"]).trim()).unwrap(), "while the server was away");
+    assert_eq!(bob.get("away.jpg"), "while the server was away");
 
     server.go();
     assert!(bob.fails(&["forget-everything", "--yes"]).contains("Nothing is deleted yet"));
