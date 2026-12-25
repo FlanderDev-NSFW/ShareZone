@@ -16,6 +16,7 @@ use sharezone_accountless::{
     mailbox::Mailbox,
     server::Limits,
     transfer::{Ask, Config, Online},
+    wake::Push,
     zone::Zone,
 };
 use sharezone_core::{
@@ -459,4 +460,19 @@ async fn through_a_relay() {
     assert!(p.addr.direct_addrs.is_empty() && p.addr.relay_url.is_some());
     let got = bob.get(&annas, &e, &quiet).await.unwrap();
     assert!(std::fs::read(got).unwrap() == big);
+    // Nor does he show his address to a push service that Anna has chosen.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key = "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
+    let push = Push { url: format!("https://{}/x", l.local_addr().unwrap()), p256dh: key.into(), auth: b64::encode(&[1; 16]) };
+    let set = |z: &mut Zone| {
+        z.set_push(Some(push));
+        Ok(())
+    };
+    anna.change(set).await.unwrap();
+    anna.stop().await;
+    bob.sync().await.unwrap();
+    assert!(bob.change(|z| Ok(z.push_of(&annas).is_some())).await.unwrap());
+    let err = bob.get(&annas, &e, &quiet).await.unwrap_err().to_string();
+    assert!(err.contains("isn't online"), "{err}");
+    assert!(tokio::time::timeout(Duration::from_millis(100), l.accept()).await.is_err());
 }

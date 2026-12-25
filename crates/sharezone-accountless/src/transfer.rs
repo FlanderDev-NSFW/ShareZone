@@ -43,6 +43,7 @@ use crate::{
     log::{OpId, State},
     notes::Presence,
     server::Watch,
+    wake::{self, Push},
     zone::{Shared, Zone},
 };
 
@@ -57,6 +58,10 @@ const ASK: Duration = Duration::from_secs(120);
 const FRESH: Duration = Duration::from_secs(2);
 /// If the server doesn't answer by then, what's known has to do.
 const LOOK: Duration = Duration::from_secs(5);
+/// How long a device may take to answer before it's taken to be asleep.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// How long it then has to wake up.
+const WAKE: Duration = Duration::from_secs(25);
 /// The same for a zone that isn't this one and for a device that isn't in it.
 const OUTSIDE: &str = "not in this zone";
 
@@ -117,13 +122,16 @@ struct Known {
     state: State,
     files: Vec<Shared>,
     presence: HashMap<DeviceId, Presence>,
+    push: HashMap<DeviceId, Push>,
 }
 
 impl Known {
     fn of(z: &Zone) -> Arc<Known> {
         let state = z.log.state();
-        let presence = state.devices().into_iter().filter_map(|d| z.presence(&d).cloned().map(|p| (d, p))).collect();
-        Arc::new(Known { state, files: z.files(), presence })
+        let devices = state.devices();
+        let presence = devices.iter().filter_map(|d| Some((d.clone(), z.presence(d)?.clone()))).collect();
+        let push = devices.iter().filter_map(|d| Some((d.clone(), z.push_of(d)?.clone()))).collect();
+        Arc::new(Known { state, files: z.files(), presence, push })
     }
 
     fn person(&self, device: &str) -> Option<&OpId> {
@@ -221,7 +229,8 @@ impl Online {
             let set = |a: &DeviceAddr| a.direct_addrs.iter().cloned().collect::<HashSet<_>>();
             a.relay_url == addr.relay_url && set(a) == set(&addr)
         };
-        if !z.presence(&self.device).is_some_and(|p| p.transport == transport && same(&p.addr)) {
+        let push = z.push.as_ref().map(|p| p.push.clone());
+        if !z.presence(&self.device).is_some_and(|p| p.transport == transport && same(&p.addr) && p.push == push) {
             z.set_presence(Some((transport, addr)));
         }
         let r = z.sync().await;
@@ -379,7 +388,7 @@ impl Online {
     pub async fn get(&self, device: &str, entry: &EntryId, moved: &(dyn Fn(u64) + Sync)) -> Result<PathBuf> {
         let find = |k: &Known| k.files.iter().find(|f| f.device == device && f.entry == *entry).map(|f| f.meta.clone());
         let mut known = self.known();
-        if find(&known).is_none() || !known.presence.contains_key(device) {
+        if find(&known).is_none() || !(known.presence.contains_key(device) || known.push.contains_key(device)) {
             let _ = tokio::time::timeout(LOOK, self.sync()).await;
             known = self.known();
         }
@@ -388,25 +397,77 @@ impl Online {
             return Err(Error::Transfer("already being downloaded".into()));
         }
         let _running = Receiving(self, *entry);
-        let conn = match self.connect(&known, device).await {
-            Ok(c) => c,
-            // It may have started again meanwhile and be somewhere else.
-            Err(e) => {
-                let _ = tokio::time::timeout(LOOK, self.sync()).await;
-                let now = self.known();
-                if now.presence.get(device) == known.presence.get(device) {
-                    return Err(Error::Transfer(e));
-                }
-                self.connect(&now, device).await.map_err(Error::Transfer)?
-            }
-        };
+        let conn = self.reach(device).await.map_err(Error::Transfer)?;
         let r = self.fetch(&conn, entry, &meta, &Report(moved)).await;
         conn.close(0u32.into(), b"bye");
         r.map_err(Error::Transfer)
     }
 
-    async fn connect(&self, known: &Known, device: &str) -> std::result::Result<Connection, String> {
-        let p = known.presence.get(device).ok_or("the other device isn't online")?;
+    /// Connect to a device, wherever it is by now, and wake it if it's asleep.
+    async fn reach(&self, device: &str) -> std::result::Result<Connection, String> {
+        let mut at = self.known().presence.get(device).cloned();
+        let mut attempt = Some(Box::pin(self.connect(at.clone())));
+        let (start, mut looked, mut woken) = (Instant::now(), false, None::<Instant>);
+        let mut problem = String::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                r = async { attempt.as_mut().expect("checked").await }, if attempt.is_some() => match r {
+                    Ok(c) => return Ok(c),
+                    Err(e) => (attempt, problem) = (None, e),
+                },
+                _ = tick.tick() => {}
+            }
+            // One that sleeps doesn't say so, it just doesn't answer.
+            if attempt.is_some() && start.elapsed() < PATIENCE {
+                continue;
+            }
+            // It may have started again meanwhile and be somewhere else.
+            if !looked || woken.is_some() {
+                let _ = tokio::time::timeout(LOOK, self.sync()).await;
+                looked = true;
+            }
+            let known = self.known();
+            let now = known.presence.get(device).cloned();
+            if now.is_some() && now != at {
+                at = now;
+                attempt = Some(Box::pin(self.connect(at.clone())));
+                continue;
+            }
+            if now.is_none() && at.is_some() {
+                // It has said goodbye; nobody will answer there.
+                (at, attempt, problem) = (None, None, "the other device isn't online".into());
+            }
+            match woken {
+                // The push service would see the address, and it's one that someone else chose.
+                None => match known.push.get(device).filter(|_| !self.cfg.relay_only) {
+                    Some(push) => {
+                        let knock = self.zone.lock().await.knock(device);
+                        match wake::send(push, &knock, self.cfg.relay_url.is_none()).await {
+                            Ok(()) => woken = Some(Instant::now()),
+                            Err(e) if attempt.is_none() => return Err(format!("the other device can't be woken: {e}")),
+                            // There's still the first attempt.
+                            Err(e) => {
+                                tracing::debug!("waking a device: {e}");
+                                return attempt.take().expect("checked").await;
+                            }
+                        }
+                    }
+                    None => match attempt.take() {
+                        Some(a) => return a.await,
+                        None => return Err(problem),
+                    },
+                },
+                Some(t) if t.elapsed() > WAKE => return Err("the other device doesn't wake up".into()),
+                // Awake, but where it was before.
+                Some(_) if attempt.is_none() && at.is_some() => attempt = Some(Box::pin(self.connect(at.clone()))),
+                Some(_) => {}
+            }
+        }
+    }
+
+    async fn connect(&self, at: Option<Presence>) -> std::result::Result<Connection, String> {
+        let p = at.ok_or("the other device isn't online")?;
         let to = endpoint_addr(&p.transport, &p.addr)?;
         timed(STEP, "connecting", async { self.ep.connect(to, ALPN).await.map_err(|e| format!("the other device can't be reached: {e}")) }).await
     }

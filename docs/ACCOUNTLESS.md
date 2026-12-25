@@ -99,7 +99,7 @@ After losing all devices: enter the phrase on a new one, and let any member send
 **What devices tell each other.** Besides the log, the current key's mailbox holds two kinds of signed notes. Of several about the same thing, the author's latest counts. They never go into earlier keys' mailboxes, where someone who was removed could still read them.
 
 - *Listing:* a file's name, size, type and BLAKE3 hash, until when it's shared, or that it no longer is. So the lists reach devices that are never online at the same time, which DESIGN.md §14 can't do. Any device may pass them on, for example after the server restarted. Only listings by members and owners count. A device may have 5000 at once.
-- *Presence:* the device's transport key and addresses.
+- *Presence:* the device's transport key and addresses, and where it can be woken.
 
 **Transport keys** are random, new at every start and for every zone. The relay sees them, and with one key for all zones, someone who is in two of them could tell that it's the same person. The price is one endpoint, and one connection to the relay, per zone.
 
@@ -115,10 +115,15 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **Relay only.** A device can send everything through the relay and leave its addresses out of its presence. Then other members don't learn its IP address.
 
+**Waking a sleeping device** (`wake.rs`). A phone puts its UnifiedPush address into its presence, a different one for each zone, and it stays there when the phone says goodbye. If a device can't be reached within three seconds, the caller sends a knock straight to that address: signed by the caller's device, encrypted for the phone (Web Push, RFC 8291), and good for ten minutes. The phone checks that the knock comes from someone who is in the zone, goes online, and the caller finds it by its new presence. If that doesn't happen within 25 seconds, the source counts as offline.
+- The push service sees the sender's IP address and that this phone is woken, but not by whom or for what. ShareZone's server has no part in it.
+- The address is a member's choice, so knocks go out over HTTPS only and never follow a redirect. Otherwise a member could make others send something into their own home network.
+- A device that is set to relay only doesn't knock, since that would show its IP address to a service that another member chose. It can get files only from devices that are awake.
+- Someone who has left still knows the address. They can't read anything with it, and their knocks are ignored, but each one costs a little battery. A device notices this, even if it slept through that person's whole stay, and the app then has to ask UnifiedPush for a new address.
+
 **On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
 
 **Design only**
-- *Waking phones.* Members know each other's push address and send the encrypted wake-up straight there. The address is changed after a removal. The push service sees the sender's IP address. Until then, the source has to be running.
 - *Previews* are too large for the mailbox (8 MiB per zone key). They would come directly from the source, once it's online.
 - *The relay* has to let everyone in, or ask for the server's access code, because it can't know who belongs to the server any more.
 
@@ -156,7 +161,7 @@ Not tested: different networks, phones, large zones, and long absences beyond th
 
 1. ~~Zone log, mailboxes and joining as a prototype~~
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
-3. ~~Keeping zones on disk; live updates~~; waking phones by push; previews.
+3. ~~Keeping zones on disk; live updates; waking phones by push~~; previews.
 4. The apps: first start with a name only, zones by link or QR code, recovery phrase.
 5. Take out accounts, sessions, admin pages and the server's database.
 

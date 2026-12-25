@@ -10,6 +10,8 @@ use sharezone_core::EntryMeta;
 use sharezone_crypto::{DeviceKey, keys};
 use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, b64};
 
+use crate::wake::Push;
+
 const MAX_BODY: usize = 8 * 1024;
 /// Longest time a file can stay listed.
 pub const MAX_LISTED_MS: i64 = 400 * 86_400_000;
@@ -42,6 +44,9 @@ pub struct Presence {
     /// Hex; empty once the device has said goodbye.
     pub transport: String,
     pub addr: DeviceAddr,
+    /// Where it can be woken, also after it has said goodbye.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<Push>,
 }
 
 impl Note for Presence {

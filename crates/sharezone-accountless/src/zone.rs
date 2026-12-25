@@ -18,6 +18,7 @@ use crate::{
     mailbox::{MAX_MESSAGE, Mailbox},
     notes::{Listing, MAX_LISTED_MS, Presence, Signed},
     server::Watch,
+    wake::{Own, Push},
 };
 
 /// Files a device keeps track of at most, per device that shares them.
@@ -82,6 +83,7 @@ pub struct Zone {
     last: Option<String>,
     files: BTreeMap<(DeviceId, EntryId), (Signed<Listing>, Listing)>,
     here: BTreeMap<DeviceId, (Signed<Presence>, Presence)>,
+    pub(crate) push: Option<Own>,
 }
 
 fn key_id(zone: &ZoneId, key: &[u8; 32]) -> String {
@@ -104,7 +106,7 @@ impl Zone {
     }
 
     pub(crate) fn new(server: &str, key: DeviceKey, log: Log) -> Zone {
-        Zone { server: server.into(), key, log, channels: BTreeMap::new(), last: None, files: BTreeMap::new(), here: BTreeMap::new() }
+        Zone { server: server.into(), key, log, channels: BTreeMap::new(), last: None, files: BTreeMap::new(), here: BTreeMap::new(), push: None }
     }
 
     // For [`crate::disk`].
@@ -390,7 +392,7 @@ impl Zone {
     /// Say how this device can be reached; `None`: not any more.
     pub fn set_presence(&mut self, transport: Option<(String, DeviceAddr)>) {
         let (transport, addr) = transport.unwrap_or((String::new(), DeviceAddr { relay_url: None, direct_addrs: vec![], updated_at: 0 }));
-        let p = Presence { seq: self.next_seq(), transport, addr };
+        let p = Presence { seq: self.next_seq(), transport, addr, push: self.push.as_ref().map(|p| p.push.clone()) };
         let s = Signed::new(&self.key, &self.log.zone, &p);
         self.hear_presence(s);
     }
@@ -398,6 +400,11 @@ impl Zone {
     /// Where a device of the zone was last, unless it has said goodbye.
     pub fn presence(&self, device: &str) -> Option<&Presence> {
         self.here.get(device).map(|(_, p)| p).filter(|p| !p.transport.is_empty())
+    }
+
+    /// Where a device of the zone can be woken.
+    pub fn push_of(&self, device: &str) -> Option<&Push> {
+        self.here.get(device)?.1.push.as_ref()
     }
 
     /// This person's ownership that reaches furthest: the one nearest to the creator's.

@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::{
     Error, Result,
     log::{Log, Op},
+    wake::Own,
     zone::Zone,
 };
 
@@ -54,6 +55,7 @@ struct Secret {
     #[serde(with = "b64")]
     seed: Vec<u8>,
     last: Option<String>,
+    push: Option<Own>,
 }
 
 /// What [`Zone`] keeps about a key and its mailbox.
@@ -171,7 +173,7 @@ impl Disk {
             now.push((what.into(), h));
             !same
         };
-        let secret = Secret { seed: z.key.seed().to_vec(), last: z.last_key() };
+        let secret = Secret { seed: z.key.seed().to_vec(), last: z.last_key(), push: z.push.clone() };
         if changed("zone", &serde_json::to_value(&secret).expect("plain data")) {
             tx.execute(
                 "INSERT INTO zones(zone, server, secret) VALUES (?1, ?2, ?3) ON CONFLICT(zone) DO UPDATE SET server = ?2, secret = ?3",
@@ -230,7 +232,9 @@ impl Disk {
             let state = self.open_sealed(id, &key, &state)?;
             channels.insert(key, state);
         }
-        Zone::restore(&server, DeviceKey::from_seed(&seed), log, secret.last, channels, texts("SELECT note FROM notes WHERE zone = ?1")?)
+        let mut z = Zone::restore(&server, DeviceKey::from_seed(&seed), log, secret.last, channels, texts("SELECT note FROM notes WHERE zone = ?1")?)?;
+        z.push = secret.push;
+        Ok(z)
     }
 
     /// Forget a zone, keys included.

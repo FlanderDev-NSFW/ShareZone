@@ -18,6 +18,7 @@ pub mod mailbox;
 pub mod notes;
 pub mod server;
 pub mod transfer;
+pub mod wake;
 pub mod zone;
 
 #[derive(Debug, thiserror::Error)]
