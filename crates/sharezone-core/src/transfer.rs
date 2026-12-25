@@ -92,7 +92,8 @@ pub struct TransferConfig {
 }
 
 /// Who may get files without asking (DESIGN.md §2 "Request policy").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RequestPolicy {
     /// The user's own devices get files without a prompt; other users' requests ask. Default.
     OwnAuto,

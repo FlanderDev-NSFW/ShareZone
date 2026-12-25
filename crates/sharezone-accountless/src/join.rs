@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     Error, Result,
+    live::Bell,
     log::{Action, Card, Log, Op, OpId, PersonId},
     mailbox::{MAX_MESSAGE, Mailbox},
     zone::{Me, Zone},
@@ -36,7 +37,9 @@ use crate::{
 
 const PREFIX: &str = "sharezone:join:";
 const POLL: Duration = Duration::from_millis(100);
-const MAX_POLL: Duration = Duration::from_millis(1500);
+const SOON: Duration = Duration::from_millis(500);
+const MAX_POLL: Duration = Duration::from_secs(15);
+const ANYWAY: Duration = Duration::from_secs(300);
 
 /// `Person` with the role they get, another device of the inviter, or someone who is in the zone
 /// but has no device any more.
@@ -65,17 +68,37 @@ impl Kind {
     }
 }
 
-/// Asks a server less and less often as long as nothing happens.
-struct Pace(Duration);
+/// Waits until it's worth asking the server again: it says so itself if it can, otherwise
+/// less and less often.
+struct Pace {
+    pause: Duration,
+    bell: Option<Bell>,
+}
 
 impl Pace {
     fn new() -> Pace {
-        Pace(POLL)
+        Pace { pause: POLL, bell: None }
     }
 
-    async fn wait(&mut self) {
-        tokio::time::sleep(self.0).await;
-        self.0 = self.0.mul_f32(1.2).min(MAX_POLL);
+    async fn wait(&mut self, mailbox: &Mailbox, until: Instant) {
+        // The other side is often quick; a connection is only worth it if it isn't.
+        if self.pause >= SOON {
+            if self.bell.is_none() {
+                self.bell = Bell::hang(mailbox).await.inspect_err(|e| tracing::debug!("waiting for the other side: {e}")).ok();
+                if self.bell.is_some() {
+                    return; // something may have come before that
+                }
+            }
+            if let Some(b) = &mut self.bell {
+                let left = until.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left.min(ANYWAY), b.ring()).await {
+                    Ok(Ok(())) | Err(_) => return,
+                    Ok(Err(_)) => self.bell = None,
+                }
+            }
+        }
+        tokio::time::sleep(self.pause.min(until.saturating_duration_since(Instant::now()))).await;
+        self.pause = self.pause.mul_f32(1.3).min(MAX_POLL);
     }
 }
 
@@ -169,6 +192,8 @@ enum Message {
         #[serde(with = "b64")]
         sealed: Vec<u8>,
     },
+    /// The inviter's user said no.
+    Declined,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,7 +286,7 @@ impl Invite {
         let mut pace = Pace::new();
         while self.hello.is_none() {
             self.poll().await?;
-            pace.wait().await;
+            pace.wait(&self.mailbox, self.until).await;
         }
         // Not before: with this number, one could look for a key that gives a wanted code.
         self.mailbox.put(&Message::Reveal(self.reveal.clone())).await?;
@@ -279,7 +304,7 @@ impl Invite {
         let mut pace = Pace::new();
         while self.card.is_none() && self.recovered.is_none() {
             self.poll().await?;
-            pace.wait().await;
+            pace.wait(&self.mailbox, self.until).await;
         }
         Ok(())
     }
@@ -293,6 +318,11 @@ impl Invite {
             self.mailbox.put(&Message::Log { nr, of: parts.len(), sealed }).await?;
         }
         Ok(())
+    }
+
+    /// The codes differ, or it's someone else.
+    pub async fn decline(self) -> Result<()> {
+        self.mailbox.put(&Message::Declined).await
     }
 
     /// Let them in. `extra`: for another device of this person.
@@ -383,6 +413,7 @@ impl Join {
                 // Only what the link had committed to.
                 Message::Reveal(r) if commit(&self.link.zone, &r) == self.link.commit => self.reveal = Some(r),
                 Message::Welcome { sealed } => self.welcome.push(sealed),
+                Message::Declined => return Err(Error::Declined),
                 Message::Log { nr, of, sealed } if of <= 1000 && nr < of => {
                     if let Ok(part) = sealed::open(&self.key, &log_context(&self.link.zone), &sealed) {
                         self.parts = of;
@@ -400,7 +431,7 @@ impl Join {
         let mut pace = Pace::new();
         while self.reveal.is_none() {
             self.poll().await?;
-            pace.wait().await;
+            pace.wait(&self.mailbox, self.until).await;
         }
         let reveal = self.reveal.as_ref().expect("waited");
         let zone = &self.link.zone;
@@ -464,7 +495,7 @@ impl Join {
                     return self.enter(w).await;
                 }
             }
-            pace.wait().await;
+            pace.wait(&self.mailbox, self.until).await;
         }
     }
 

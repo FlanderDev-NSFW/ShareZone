@@ -1,0 +1,349 @@
+//! Whole devices as the apps see them, on a real mailbox server.
+
+mod common;
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use common::*;
+use sharezone_accountless::{
+    hub::{DEVICE_VALID, Event, Hub, PERSON_VALID, Pairing, Phase, Prefs, Stage},
+    join::Kind,
+    phrase as words,
+    server::Limits,
+    zone::Shared,
+};
+use sharezone_core::{Conditions, DetectOutcome, DetectedFile, EntryKind, RequestPolicy};
+use sharezone_crypto::hash::blake3 as hash;
+use sharezone_proto::{ZoneId, ZoneRole};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Device {
+    hub: Arc<Hub>,
+    events: UnboundedReceiver<Event>,
+    dir: tempfile::TempDir,
+}
+
+async fn open(dir: tempfile::TempDir) -> Device {
+    let (hub, events) = Hub::open(Some(dir.path()), None, dir.path().join("received"), Arc::new(|| Box::pin(async { Conditions::default() }))).await.unwrap();
+    Device { hub, events, dir }
+}
+
+async fn device(name: &str) -> (Device, String) {
+    let d = open(tempfile::tempdir().unwrap()).await;
+    let w = words::new();
+    d.hub.introduce(name, &format!("{name}'s computer"), &w).unwrap();
+    (d, w.to_string())
+}
+
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..400 {
+        if let Some(t) = f() {
+            return t;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("waited too long for: {what}");
+}
+
+fn pairing(h: &Hub, id: u64) -> Pairing {
+    h.pairings().into_iter().find(|p| p.id == id).unwrap()
+}
+
+async fn code(h: &Hub, id: u64) -> (String, String) {
+    until("a code", || match pairing(h, id).stage {
+        Stage::Compare { who, code, .. } => Some((who, code)),
+        Stage::Failed(e) => panic!("{e}"),
+        _ => None,
+    })
+    .await
+}
+
+async fn done(h: &Hub, id: u64) -> ZoneId {
+    until("being done", || match pairing(h, id).stage {
+        Stage::Done(z) => Some(z),
+        Stage::Failed(e) => panic!("{e}"),
+        _ => None,
+    })
+    .await
+}
+
+/// Returns whom the inviter was shown.
+async fn bring(by: &Arc<Hub>, zone: ZoneId, kind: Kind, new: &Arc<Hub>, device: Option<&str>) -> String {
+    let i = by.invite(zone, kind, PERSON_VALID).await.unwrap();
+    let j = new.join(&pairing(by, i).link, device, None).await.unwrap();
+    let ((who, a), (_, b)) = tokio::join!(code(by, i), code(new, j));
+    assert_eq!(a, b);
+    by.confirm_pairing(i);
+    assert_eq!((done(by, i).await, done(new, j).await), (zone, zone));
+    who
+}
+
+/// As if the folder watcher had found it.
+fn share(d: &Device, name: &str, content: &[u8]) -> std::path::PathBuf {
+    let path = d.dir.path().join(name);
+    std::fs::write(&path, content).unwrap();
+    let f = DetectedFile {
+        volume: "test".into(),
+        media_id: i64::from(hash(content)[0]) << 8 | i64::from(hash(content)[1]),
+        uri: path.to_str().unwrap().into(),
+        name: name.into(),
+        size: content.len() as u64,
+        mime: "text/plain".into(),
+        kind: EntryKind::Download,
+        taken_at: None,
+        added_at: sharezone_core::store::now_ms(),
+    };
+    let DetectOutcome::New(id) = d.hub.store.record_detected(&f).unwrap() else { panic!("known already") };
+    d.hub.store.set_hash_variant(id, &hash(content), false).unwrap();
+    path
+}
+
+async fn sees(h: &Hub, zone: &ZoneId, name: &str) -> Shared {
+    until(&format!("the file {name}"), || h.files(zone).into_iter().find(|f| f.meta.name == name)).await
+}
+
+fn read(p: &Path) -> Vec<u8> {
+    std::fs::read(p).unwrap()
+}
+
+#[tokio::test]
+async fn from_the_first_start_to_a_file() {
+    let h = host().await;
+    let (mut anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, " Home ").await.unwrap();
+    assert_eq!(bring(&anna.hub, home, Kind::Person(ZoneRole::Member), &bob.hub, None).await, "Bob");
+    assert_eq!(anna.events.recv().await, Some(Event::Compare { who: "Bob".into(), zone: "Home".into() }));
+    let v = bob.hub.zone(&home).unwrap();
+    assert_eq!((v.settings.name.as_str(), v.role, v.can_share(), v.owner()), ("Home", Some(ZoneRole::Member), true, false));
+
+    let path = share(&anna, "hello.txt", b"hello from Anna");
+    assert_eq!(anna.hub.publish().await.unwrap(), 1);
+    assert_eq!(anna.hub.publish().await.unwrap(), 0, "only once");
+    let f = sees(&bob.hub, &home, "hello.txt").await;
+    assert_eq!(v.whose(&f.device), "Anna (Anna's computer)");
+    assert!(bob.hub.local(&home, std::slice::from_ref(&f)).is_empty());
+    assert_eq!(anna.hub.local(&home, std::slice::from_ref(&f))[&f.entry], path);
+
+    // Anna is asked, says no, and then yes.
+    for yes in [false, true] {
+        let got = tokio::spawn(bob.hub.download(home, f.entry));
+        let Some(Event::Question { transfer, who, file }) = anna.events.recv().await else { panic!("no question") };
+        assert_eq!((who.as_str(), file.as_str()), ("Bob (Bob's computer)", "hello.txt"));
+        assert_eq!(anna.hub.transfers()[0].phase, Phase::Question);
+        assert!(anna.hub.decide(transfer, yes));
+        assert!(!anna.hub.decide(transfer, yes), "answered already");
+        let got = got.await.unwrap();
+        assert_eq!(got.is_ok(), yes);
+        match got {
+            Ok(p) => assert_eq!(read(&p), b"hello from Anna"),
+            Err(_) => assert!(matches!(bob.hub.transfers()[0].phase, Phase::Failed(_))),
+        }
+    }
+    assert!(bob.hub.transfers().is_empty() && anna.hub.transfers().is_empty());
+    assert_eq!(bob.hub.local(&home, std::slice::from_ref(&f)).len(), 1);
+
+    // Files that move are still found; those that are gone are taken back.
+    let moved = path.with_file_name("elsewhere.txt");
+    std::fs::rename(&path, &moved).unwrap();
+    let (media_id, _) = anna.hub.store.live_files("test").unwrap()[0].clone();
+    anna.hub.store.follow_known("test", media_id, moved.to_str().unwrap()).unwrap();
+    anna.hub.publish().await.unwrap();
+    assert_eq!(anna.hub.local(&home, std::slice::from_ref(&f))[&f.entry], moved);
+    anna.hub.store.mark_deleted("test", media_id).unwrap();
+    anna.hub.publish().await.unwrap();
+    until("the file being gone", || bob.hub.files(&home).is_empty().then_some(())).await;
+}
+
+#[tokio::test]
+async fn another_device_of_mine_gets_everything_with_one_code() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let mut zones = vec![];
+    for name in ["Home", "Work", "Club"] {
+        zones.push(anna.hub.create(&h.url, name).await.unwrap());
+    }
+    let laptop = open(tempfile::tempdir().unwrap()).await;
+    assert!(laptop.hub.me().is_none());
+    bring(&anna.hub, zones[1], Kind::Device, &laptop.hub, Some("Laptop")).await;
+    let me = laptop.hub.me().unwrap();
+    assert_eq!((me.name.as_str(), me.device.as_str(), me.phrase), ("Anna", "Laptop", anna.hub.me().unwrap().phrase));
+    let mut got: Vec<ZoneId> = laptop.hub.zones().iter().map(|z| z.id).collect();
+    got.sort();
+    zones.sort();
+    assert_eq!(got, zones);
+    // One person with two devices, who isn't asked among themselves.
+    for z in &zones {
+        until("two devices", || (anna.hub.zone(z)?.people[0].devices.len() == 2).then_some(())).await;
+        assert_eq!(laptop.hub.zone(z).unwrap().people.len(), 1);
+        assert!(laptop.hub.zone(z).unwrap().owner());
+    }
+    share(&anna, "a.txt", b"mine");
+    assert_eq!(anna.hub.publish().await.unwrap(), 3, "in every zone");
+    let f = sees(&laptop.hub, &zones[0], "a.txt").await;
+    assert_eq!(read(&laptop.hub.download(zones[0], f.entry).await.unwrap()), b"mine");
+    // By itself, from now on.
+    laptop.hub.store.set_auto_pull(&zones[0], true).unwrap();
+    share(&anna, "b.txt", b"more");
+    anna.hub.publish().await.unwrap();
+    let b = sees(&laptop.hub, &zones[0], "b.txt").await;
+    until("getting it by itself", || laptop.hub.local(&zones[0], std::slice::from_ref(&b)).remove(&b.entry)).await;
+}
+
+#[tokio::test]
+async fn differing_codes_and_giving_up() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    let i = anna.hub.invite(home, Kind::Person(ZoneRole::Member), PERSON_VALID).await.unwrap();
+    let j = bob.hub.join(&pairing(&anna.hub, i).link, None, None).await.unwrap();
+    tokio::join!(code(&anna.hub, i), code(&bob.hub, j));
+    anna.hub.cancel_pairing(i);
+    let why = until("hearing the no", || match pairing(&bob.hub, j).stage {
+        Stage::Failed(e) => Some(e),
+        _ => None,
+    })
+    .await;
+    assert!(why.contains("said no"), "{why}");
+    assert!(anna.hub.pairings().is_empty() && bob.hub.zones().is_empty());
+    assert_eq!(anna.hub.zone(&home).unwrap().people.len(), 1);
+    // Taking back a link before anyone has used it.
+    let i = anna.hub.invite(home, Kind::Device, DEVICE_VALID).await.unwrap();
+    anna.hub.cancel_pairing(i);
+    assert!(anna.hub.pairings().is_empty());
+    assert!(bob.hub.join("https://example.com/", None, None).await.is_err());
+}
+
+#[tokio::test]
+async fn leaving_and_being_removed() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let (mut bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    let member = Kind::Person(ZoneRole::Member);
+    bring(&anna.hub, home, member, &bob.hub, None).await;
+    bob.hub.leave(&home).await.unwrap();
+    assert!(bob.hub.zones().is_empty());
+    until("Bob being gone", || (anna.hub.zone(&home)?.people.len() == 1).then_some(())).await;
+
+    // He can come back, and is removed.
+    bring(&anna.hub, home, member, &bob.hub, None).await;
+    let b = anna.hub.zone(&home).unwrap().people[1].clone();
+    assert!(b.can_remove);
+    anna.hub.remove_person(&home, &b.member).await.unwrap();
+    until("Bob knowing", || (!bob.hub.zone(&home)?.is_in).then_some(())).await;
+    assert_eq!(bob.events.recv().await, Some(Event::Removed { zone: "Home".into() }));
+    assert_eq!(bob.hub.publish().await.unwrap(), 0);
+    // And once more, over what is still there of the zone.
+    bring(&anna.hub, home, member, &bob.hub, None).await;
+    assert!(bob.hub.zone(&home).unwrap().is_in);
+    assert_eq!(bob.hub.zones().len(), 1);
+    let b = anna.hub.zone(&home).unwrap().people[1].clone();
+    anna.hub.remove_person(&home, &b.member).await.unwrap();
+    let again = async { while bob.events.recv().await != Some(Event::Removed { zone: "Home".into() }) {} };
+    tokio::time::timeout(SOON, again).await.expect("told again");
+    bring(&anna.hub, home, member, &bob.hub, None).await;
+    // Leaving without the server: as soon as it's back.
+    let addr = h.url.strip_prefix("http://").unwrap().to_string();
+    h.task.abort();
+    let _ = h.task.await;
+    bob.hub.leave(&home).await.unwrap();
+    assert!(bob.hub.zone(&home).unwrap().leaving);
+    let _h = host_at(&addr, Limits::default()).await;
+    until("Bob having left", || {
+        let bob = bob.hub.clone();
+        tokio::spawn(async move { bob.sync().await });
+        bob_left(&anna.hub, &home)
+    })
+    .await;
+    until("Bob having forgotten", || bob.hub.zones().is_empty().then_some(())).await;
+}
+
+fn bob_left(anna: &Arc<Hub>, home: &ZoneId) -> Option<()> {
+    let a = anna.clone();
+    tokio::spawn(async move { a.sync().await });
+    (anna.zone(home)?.people.len() == 1).then_some(())
+}
+
+#[tokio::test]
+async fn all_devices_lost() {
+    let h = host().await;
+    let (anna, phrase) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    bring(&anna.hub, home, Kind::Person(ZoneRole::Viewer), &bob.hub, None).await;
+    drop(anna);
+
+    let new = open(tempfile::tempdir().unwrap()).await;
+    new.hub.introduce("Anna", "New phone", &phrase).unwrap();
+    assert!(new.hub.knows_phrase());
+    bring(&bob.hub, home, Kind::Recover, &new.hub, None).await;
+    let v = new.hub.zone(&home).unwrap();
+    assert!(v.owner());
+    assert_eq!(v.people[0].devices.values().collect::<Vec<_>>(), ["New phone"]);
+    until("Bob seeing it", || (bob.hub.zone(&home)?.people.iter().find(|p| p.name == "Anna")?.devices.len() == 1).then_some(())).await;
+
+    // Someone else's words don't help.
+    let (carl, _) = device("Carl").await;
+    let i = bob.hub.invite(home, Kind::Recover, DEVICE_VALID).await.unwrap();
+    let j = carl.hub.join(&pairing(&bob.hub, i).link, None, None).await.unwrap();
+    tokio::join!(code(&bob.hub, i), code(&carl.hub, j));
+    bob.hub.confirm_pairing(i);
+    let why = until("the wrong phrase", || match pairing(&carl.hub, j).stage {
+        Stage::Failed(e) => Some(e),
+        _ => None,
+    })
+    .await;
+    assert!(why.contains("phrase"), "{why}");
+}
+
+#[tokio::test]
+async fn after_a_restart_and_without_the_server() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    bring(&anna.hub, home, Kind::Person(ZoneRole::Member), &bob.hub, None).await;
+    share(&anna, "a.txt", b"a");
+    anna.hub.publish().await.unwrap();
+    sees(&bob.hub, &home, "a.txt").await;
+    let prefs = Prefs { policy: RequestPolicy::AlwaysAuto, relay_only: true, ..Default::default() };
+    anna.hub.set_prefs(prefs).await.unwrap();
+    assert_eq!(anna.hub.zones().len(), 1, "opened again");
+    until("Anna being here", || (!bob.hub.zone(&home)?.here.is_empty()).then_some(())).await;
+
+    let Device { hub, dir, .. } = anna;
+    hub.shut_down().await;
+    drop(hub);
+    until("Anna being gone", || bob.hub.zone(&home)?.here.iter().all(|d| *d == bob.hub.zone(&home).unwrap().device).then_some(())).await;
+    let addr = h.url.strip_prefix("http://").unwrap().to_string();
+    h.task.abort();
+    let _ = h.task.await;
+
+    let start = std::time::Instant::now();
+    let anna = open(dir).await;
+    assert!(start.elapsed() < Duration::from_secs(5), "doesn't wait for the server");
+    assert_eq!((anna.hub.me().unwrap().name.as_str(), anna.hub.prefs()), ("Anna", prefs));
+    assert!(!anna.hub.knows_phrase());
+    assert_eq!(anna.hub.files(&home).len(), 1);
+    anna.hub.change_settings(&home, |s| s.name = "Sweet home".into()).await.unwrap();
+    share(&anna, "b.txt", b"b");
+    assert_eq!(anna.hub.publish().await.unwrap(), 1);
+    until("noticing", || anna.hub.zone(&home)?.problem).await;
+
+    let _h = host_at(&addr, Limits::default()).await;
+    let mut n = 0;
+    let f = until("everything arriving", || {
+        n += 1;
+        if n % 10 == 0 {
+            let (a, b) = (anna.hub.clone(), bob.hub.clone());
+            tokio::spawn(async move { (a.sync().await, b.sync().await) });
+        }
+        bob.hub.files(&home).into_iter().find(|f| f.meta.name == "b.txt")
+    })
+    .await;
+    until("the new name", || (bob.hub.zone(&home)?.settings.name == "Sweet home").then_some(())).await;
+    until("no problem", || anna.hub.zone(&home)?.problem.is_none().then_some(())).await;
+    assert_eq!(read(&bob.hub.download(home, f.entry).await.unwrap()), b"b");
+}

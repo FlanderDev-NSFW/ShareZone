@@ -9,9 +9,11 @@
 //! - [`transfer`]: files directly between devices that the zone log admits.
 //! - [`zone`]: a device's copy of a zone, kept up to date through mailboxes.
 //! - [`disk`]: zones on disk.
+//! - [`hub`]: all of a device's zones together, for the apps.
 //! - [`join`]: adding a person or a device with a link or QR code.
 
 pub mod disk;
+pub mod hub;
 pub mod join;
 pub mod live;
 pub mod log;
@@ -34,6 +36,8 @@ pub enum Error {
     LinkUsedTwice,
     #[error("the phrase doesn't belong to anyone in this zone")]
     WrongPhrase,
+    #[error("the other side said no")]
+    Declined,
     #[error("the other side didn't answer in time")]
     TimedOut,
     #[error("{0}")]

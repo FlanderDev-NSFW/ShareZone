@@ -76,8 +76,8 @@ pub struct Me {
 pub struct Person {
     pub member: OpId,
     pub name: String,
-    /// Tells people with the same name apart.
-    pub mark: String,
+    /// Tells people with the same name apart; only set if there are any.
+    pub mark: Option<String>,
     pub role: ZoneRole,
     pub devices: BTreeMap<DeviceId, String>,
     pub me: bool,
@@ -85,6 +85,15 @@ pub struct Person {
     pub removers: Vec<String>,
     /// This device's user can remove them.
     pub can_remove: bool,
+}
+
+impl Person {
+    pub fn label(&self) -> String {
+        match &self.mark {
+            Some(m) => format!("{} #{m}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 struct Channel {
@@ -511,6 +520,7 @@ impl Zone {
     /// Everyone in the zone: this device's user first, then owners, then by name.
     pub fn people(&self) -> Vec<Person> {
         let st = self.log.state();
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
         let me = st.members.iter().find(|(_, m)| m.devices.contains_key(&self.key.id())).map(|(id, _)| id);
         let mut all: Vec<Person> = st
             .members
@@ -521,7 +531,7 @@ impl Zone {
                 Person {
                     member: id.clone(),
                     name: m.name.clone(),
-                    mark: m.person[..6].into(),
+                    mark: (st.members.values().filter(|o| same(&o.name, &m.name)).count() > 1).then(|| m.person[..6].to_string()),
                     role: m.role,
                     devices: m.devices.clone(),
                     me: Some(id) == me,

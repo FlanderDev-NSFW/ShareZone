@@ -15,6 +15,7 @@ use tokio::{net::TcpStream, task::JoinHandle, time::Instant};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message};
 
 use crate::{
+    mailbox::Mailbox,
     server::{NEWS, PREFIX, WATCHING},
     transfer::Online,
 };
@@ -45,12 +46,41 @@ impl Online {
     }
 }
 
+/// One mailbox of its own, for whoever waits for something in it.
+pub(crate) struct Bell(Socket);
+
+impl Bell {
+    pub async fn hang(mailbox: &Mailbox) -> Result<Bell, String> {
+        let mut ws = dial(mailbox.server()).await?;
+        ws.send(Message::text(serde_json::to_string(&[mailbox.watch()]).expect("plain data"))).await.map_err(|e| e.to_string())?;
+        while hear(&mut ws).await? != WATCHING {}
+        Ok(Bell(ws))
+    }
+
+    /// Can be dropped and called again.
+    pub async fn ring(&mut self) -> Result<(), String> {
+        while hear(&mut self.0).await? != NEWS {}
+        Ok(())
+    }
+}
+
+/// `at`: the server's address, [`PREFIX`] included.
+async fn dial(at: &str) -> Result<Socket, String> {
+    let url = format!("{at}/live").replacen("http", "ws", 1);
+    let tls = Connector::Rustls(Arc::new(sharezone_core::api::tls_config()));
+    let connecting = connect_async_tls_with_config(url, None, false, Some(tls));
+    Ok(tokio::time::timeout(STEP, connecting).await.map_err(|_| "connecting takes too long")?.map_err(|e| e.to_string())?.0)
+}
+
 async fn stay(on: Weak<Online>) {
     let mut pause = Duration::from_secs(1);
     while on.strong_count() > 0 {
         let started = Instant::now();
         if let Err(e) = connected(&on).await {
             tracing::debug!("live updates: {e}");
+            if let Some(on) = on.upgrade() {
+                on.trouble(Some(e));
+            }
         }
         if started.elapsed() > MAX_PAUSE {
             pause = Duration::from_secs(1);
@@ -64,12 +94,10 @@ async fn stay(on: Weak<Online>) {
 /// `Ok` only once the zone isn't in use any more.
 async fn connected(on: &Weak<Online>) -> Result<(), String> {
     let Some(this) = on.upgrade() else { return Ok(()) };
-    let url = format!("{}{PREFIX}/live", this.server().await).replacen("http", "ws", 1);
+    let at = format!("{}{PREFIX}", this.server().await);
     let mut addr = this.endpoint().watch_addr();
     drop(this);
-    let tls = Connector::Rustls(Arc::new(sharezone_core::api::tls_config()));
-    let connecting = connect_async_tls_with_config(url, None, false, Some(tls));
-    let (mut ws, _) = tokio::time::timeout(STEP, connecting).await.map_err(|_| "connecting takes too long")?.map_err(|e| e.to_string())?;
+    let mut ws = dial(&at).await?;
     let mut watched = BTreeSet::new();
     loop {
         {

@@ -219,6 +219,8 @@ pub struct Online {
     known: RwLock<Arc<Known>>,
     changes: watch::Sender<()>,
     looked: Mutex<Option<Instant>>,
+    /// When the server last answered, and what's wrong since.
+    contact: Mutex<(Option<i64>, Option<String>)>,
     ep: Endpoint,
     /// Whether the relay was waited for.
     relayed: OnceCell<()>,
@@ -273,6 +275,7 @@ impl Online {
             known: RwLock::new(Known::of(&zone)),
             changes: watch::Sender::new(()),
             looked: Mutex::new(None),
+            contact: Default::default(),
             zone: tokio::sync::Mutex::new(zone),
             cfg,
             ep: ep.clone(),
@@ -314,7 +317,35 @@ impl Online {
         if r.is_ok() {
             *self.looked.lock().unwrap() = Some(Instant::now());
         }
+        self.trouble(r.as_ref().err().map(ToString::to_string));
         r
+    }
+
+    /// `None`: the server answers.
+    pub(crate) fn trouble(&self, why: Option<String>) {
+        let mut c = self.contact.lock().unwrap();
+        let differs = c.1.is_some() != why.is_some() || c.0.is_none();
+        *c = (if why.is_none() { Some(now_ms()) } else { c.0 }, why);
+        drop(c);
+        if differs {
+            self.changes.send_replace(());
+        }
+    }
+
+    /// When the server last answered, and what's wrong if it doesn't now.
+    pub fn contact(&self) -> (Option<i64>, Option<String>) {
+        self.contact.lock().unwrap().clone()
+    }
+
+    /// Tell the others that this device is off now, before it sleeps. The next [`Online::sync`]
+    /// takes it back.
+    pub async fn goodbye(&self) {
+        let mut z = self.zone.lock().await;
+        z.set_presence(None);
+        let _ = tokio::time::timeout(LOOK, z.sync()).await;
+        if let Err(e) = self.disk.save(&z) {
+            tracing::warn!("{e}");
+        }
     }
 
     fn learn(&self, z: &Zone) {
@@ -336,7 +367,7 @@ impl Online {
         &self.ep
     }
 
-    pub(crate) async fn server(&self) -> String {
+    pub async fn server(&self) -> String {
         self.zone.lock().await.server.trim_end_matches('/').into()
     }
 
@@ -499,16 +530,14 @@ impl Online {
         self.local.lock().unwrap().iter().map(|(e, l)| (*e, l.path.clone())).collect()
     }
 
+    /// Take no more requests, and end those that are running.
+    pub async fn close(&self) {
+        self.ep.close().await;
+    }
+
     /// Say goodbye and give the zone back.
     pub async fn stop(self: Arc<Self>) -> Option<Zone> {
-        {
-            let mut z = self.zone.lock().await;
-            z.set_presence(None);
-            let _ = tokio::time::timeout(LOOK, z.sync()).await;
-            if let Err(e) = self.disk.save(&z) {
-                tracing::warn!("{e}");
-            }
-        }
+        self.goodbye().await;
         self.ep.close().await;
         // The last connections may still hold it for a moment.
         let mut this = self;

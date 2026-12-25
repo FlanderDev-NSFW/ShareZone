@@ -413,6 +413,17 @@ impl Store {
         Ok(out)
     }
 
+    /// The same question for one entry of a list that isn't kept in here.
+    pub fn should_pull(&self, zone: &ZoneId, entry: &EntryId, created_at: i64) -> StoreResult<bool> {
+        self.c().query_row(
+            "SELECT EXISTS(SELECT 1 FROM zone_prefs WHERE zone_id = ?1 AND auto_pull = 1 AND auto_pull_since <= ?3)
+               AND NOT EXISTS (SELECT 1 FROM downloads WHERE entry_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM pull_attempts WHERE entry_id = ?2 AND (tries >= ?4 OR last_at > ?5))",
+            params![zone.to_string(), entry.to_string(), created_at, PULL_TRIES, now_ms() - PULL_RETRY_MS],
+            |r| r.get(0),
+        )
+    }
+
     /// A download of `entry` started (counts toward auto-pull's retry limit).
     pub fn record_pull_attempt(&self, entry: &EntryId) -> StoreResult<()> {
         self.c()

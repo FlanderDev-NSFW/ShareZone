@@ -323,7 +323,7 @@ fn prune(tx: &Transaction, table: &str, column: &str, zone: &str, keep: impl Fn(
 }
 
 /// Nobody else on this computer needs to read it. SQLite gives its extra files the same rights.
-fn private(p: &Path) -> std::io::Result<()> {
+pub(crate) fn private(p: &Path) -> std::io::Result<()> {
     let mut o = std::fs::File::options();
     o.create(true).append(true);
     #[cfg(unix)]

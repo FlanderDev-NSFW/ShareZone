@@ -53,6 +53,10 @@ impl Mailbox {
         (self.run, self.since) = (run, since);
     }
 
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
     pub fn address(&self) -> String {
         self.sign.id()
     }
