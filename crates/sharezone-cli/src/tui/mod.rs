@@ -134,6 +134,8 @@ struct App {
     /// Invitations and opened links that were shown here: when they're done, that's said, and
     /// they go off the list. Others belong to a command that waits for them.
     known: HashSet<u64>,
+    /// The zones can't be reached right now, which is what `said` says.
+    lost: bool,
     /// `q` was pressed, and something would end with this program.
     warned: bool,
 }
@@ -326,6 +328,7 @@ impl App {
             said: Default::default(),
             quit: false,
             known: Default::default(),
+            lost: false,
             warned: false,
             st,
         };
@@ -357,6 +360,11 @@ impl App {
         self.st.pairings.iter().filter(|p| p.zone.is_some() && matches!(p.stage, Stage::Compare { .. }))
     }
 
+    /// Invitations and opened links that still need something, or tell why they failed.
+    fn unfinished(&self) -> impl Iterator<Item = &Pairing> {
+        self.st.pairings.iter().filter(|p| !matches!(p.stage, Stage::Done(_)))
+    }
+
     /// The download of a file, if it runs or failed.
     fn download(&self, f: &File) -> Option<&Transfer> {
         self.st.transfers.iter().find(|t| t.entry == f.shared.entry && t.phase != Phase::Question)
@@ -380,13 +388,21 @@ impl App {
     fn hear(&mut self, m: Msg) -> Option<Do> {
         match m {
             Msg::Stop => self.quit = true,
-            Msg::Lost(why) => self.error(why),
+            Msg::Lost(why) => {
+                self.lost = true;
+                self.error(why);
+            }
             Msg::ServiceState(s) => self.svc = s,
             Msg::Files(z, f) if self.here().is_some_and(|h| h.id == z) => self.files = f,
             Msg::Files(..) => {}
-            Msg::State(st) => return self.update(*st),
+            Msg::State(st) => {
+                if std::mem::take(&mut self.lost) {
+                    self.said = Default::default();
+                }
+                return self.update(*st);
+            }
             Msg::Service(Ok(lines)) => {
-                self.info(lines.first().cloned().unwrap_or_default());
+                self.said = Default::default();
                 self.svc_lines = lines;
             }
             Msg::Service(Err(e)) => self.error(format!("{e:#}")),
@@ -547,7 +563,7 @@ impl App {
                 KeyCode::Char('y') => {
                     let r = Request::Setup { name: name.clone(), device: device.clone(), words: std::mem::take(words) };
                     self.mode = Mode::Normal;
-                    return self.act(Act::Call(r, say("Welcome. Make a zone (2, then n), or open a link that someone sent you (l).")));
+                    return self.act(Act::Call(r, say("Welcome. Make a zone (n), or open a link that someone sent you (l).")));
                 }
                 KeyCode::Esc => self.welcome(),
                 _ => {}
@@ -728,7 +744,7 @@ impl App {
 
     /// The questions of others come first, then invitations.
     fn attend(&mut self) {
-        let next = self.questions().next().map(|t| Mode::Question(t.id)).or_else(|| self.opened().next().or(self.st.pairings.first()).map(|p| Mode::Pairing(p.id)));
+        let next = self.questions().next().map(|t| Mode::Question(t.id)).or_else(|| self.opened().next().or(self.unfinished().next()).map(|p| Mode::Pairing(p.id)));
         if let Some(m) = next {
             if let Mode::Pairing(id) = m {
                 self.known.insert(id);
@@ -742,7 +758,7 @@ impl App {
         self.said = Default::default();
         self.warned &= key == KeyCode::Char('q');
         match key {
-            KeyCode::Char('q') if self.warned || self.st.service || self.st.pairings.is_empty() => {
+            KeyCode::Char('q') if self.warned || self.st.service || self.unfinished().next().is_none() => {
                 self.quit = true;
                 return None;
             }

@@ -580,4 +580,6 @@ File contents never touch the server's disk. The lists of shared files did, encr
 
 ## 15. Without accounts
 
-A design for zones without accounts, where the server only keeps blind mailboxes, is in [ACCOUNTLESS.md](ACCOUNTLESS.md); the code is `crates/sharezone-accountless`. The server supports it next to accounts, and the desktop app has changed over. Android and the command-line version haven't yet.
+A design for zones without accounts, where the server only keeps blind mailboxes, is in [ACCOUNTLESS.md](ACCOUNTLESS.md); the code is `crates/sharezone-accountless`. The server supports it next to accounts, and the desktop app and `sharezone-cli` have changed over. Android hasn't yet.
+
+**`sharezone-cli`: one program has the zones.** `zones.db` can only be open once, but commands and the terminal UI are used while the service runs. So whoever holds the lock file opens the zones and listens on a socket in the data folder: the service, an open terminal UI, or a command for as long as it takes. The others send their requests there, one per connection, as a line of JSON. Folder and socket are for the same user only. The first line names the version; if it differs, the command says to restart the service instead of guessing. A service that isn't set up yet keeps running and waits.

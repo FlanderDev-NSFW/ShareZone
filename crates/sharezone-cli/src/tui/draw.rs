@@ -40,7 +40,7 @@ impl App {
         let said_lines = if self.said.0.is_empty() { 0 } else { said.line_count(f.area().width).min(4) as u16 };
         let [head, top, body, note, foot] =
             Layout::vertical([Constraint::Length(3), Constraint::Length(banner.is_some() as u16), Constraint::Min(0), Constraint::Length(said_lines), Constraint::Length(1)]).areas(f.area());
-        let tabs = Tabs::new(TABS.iter().enumerate().map(|(i, t)| format!("{} {t}", i + 1))).select(self.tab).block(Block::bordered().title(" ShareZone ")).highlight_style(Modifier::BOLD | Modifier::REVERSED);
+        let tabs = Tabs::new(TABS.iter().enumerate().map(|(i, t)| format!("{} {t}", i + 1))).select(self.tab).divider("").block(Block::bordered().title(" ShareZone ")).highlight_style(Modifier::BOLD | Modifier::REVERSED);
         f.render_widget(tabs, head);
         if let Some(b) = banner {
             f.render_widget(Paragraph::new(b).style(Style::new().fg(Color::Black).bg(WARN)), top);
@@ -96,7 +96,11 @@ impl App {
         if self.opened().next().is_some() {
             return Some(" Someone opened your link: press ! to compare the number".into());
         }
-        self.st.pairings.iter().any(|p| p.zone.is_some()).then(|| " An invitation is open: press ! to see it".into())
+        self.unfinished().next().map(|p| match (&p.stage, p.zone) {
+            (Stage::Failed(_), _) => " A link didn't work: press ! to see why".into(),
+            (_, Some(_)) => " An invitation is open: press ! to see it".into(),
+            _ => " A link is being opened: press ! to see it".into(),
+        })
     }
 
     fn help(&self) -> &'static str {

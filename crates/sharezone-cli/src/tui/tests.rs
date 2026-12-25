@@ -241,6 +241,12 @@ fn inviting() {
     st.pairings[0].who = Some("Bob".into());
     assert_eq!(a.update(st), Some(Do::Call(Request::Cancel(7), Then::Nothing)));
     shows(&a, &["Bob is in “Home” now.", "› Home"]);
+    assert!(!screen(&a).contains("press !"), "nothing to do any more");
+    a.hear(Msg::Lost("The service ended meanwhile. Try again.".into()));
+    shows(&a, &["The service ended"]);
+    let st = a.st.clone();
+    a.hear(Msg::State(Box::new(st)));
+    assert!(!screen(&a).contains("The service ended"));
 }
 
 #[test]
