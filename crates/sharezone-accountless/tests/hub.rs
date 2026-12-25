@@ -172,6 +172,11 @@ async fn another_device_of_mine_gets_everything_with_one_code() {
     got.sort();
     zones.sort();
     assert_eq!(got, zones);
+    // The first device may end now, without leaving one of the zones to be linked.
+    anna.hub.linked(Duration::from_secs(20)).await;
+    for z in &zones {
+        assert_eq!(anna.hub.zone(z).unwrap().people[0].devices.len(), 2);
+    }
     // One person with two devices, who isn't asked among themselves.
     for z in &zones {
         until("two devices", || (anna.hub.zone(z)?.people[0].devices.len() == 2).then_some(())).await;

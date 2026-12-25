@@ -7861,16 +7861,21 @@ name = "sharezone-cli"
 version = "0.6.1"
 dependencies = [
  "anyhow",
- "blake3",
  "clap",
+ "qrcode",
  "ratatui",
  "serde",
  "serde_json",
+ "sharezone-accountless",
  "sharezone-core",
  "sharezone-crypto",
  "sharezone-proto",
+ "sharezone-server",
  "sharezone-update",
+ "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

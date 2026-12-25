@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{Config, Paths, UNIT};
+use crate::paths::{Paths, UNIT};
 
 /// `(enabled at login, running)`, as systemd words them. "unknown" where systemd isn't asked.
 pub fn state(paths: &Paths) -> (String, String) {
@@ -42,19 +42,16 @@ fn unit_text(exe: &Path, test_home: Option<&str>) -> String {
         exe.display()
     );
     if let Some(home) = test_home {
-        s.push_str(&format!("Environment=SHAREZONE_CLI_HOME={home}\n"));
+        s.push_str(&format!("Environment=\"SHAREZONE_CLI_HOME={home}\"\n"));
     }
     s.push_str("\n[Install]\nWantedBy=default.target\n");
     s
 }
 
-/// Write the unit, then enable and start it.
-pub fn install(paths: &Paths, cfg: &Config) -> Result<Vec<String>> {
-    if cfg.username.is_none() {
-        bail!("sign in first (sharezone-cli login)");
-    }
+/// Write the unit, then enable and start it. Works before this device is set up, too: the service waits for it.
+pub fn install(paths: &Paths) -> Result<Vec<String>> {
     let exe = std::env::current_exe()?;
-    let test_home = if paths.test { std::env::var("SHAREZONE_CLI_HOME").ok() } else { None };
+    let test_home = paths.test.then(|| paths.data_dir.parent().map(|p| p.display().to_string())).flatten();
     std::fs::create_dir_all(&paths.systemd_dir)?;
     std::fs::write(paths.unit_file(), unit_text(&exe, test_home.as_deref()))?;
     let mut lines = vec![format!("wrote {}", paths.unit_file().display())];
