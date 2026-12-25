@@ -9,7 +9,7 @@ use sharezone_accountless::{
     Error,
     join::{Extra, Invite, Join, Kind, Link, Purpose},
     phrase as words,
-    transfer::{Config, Offer, Online, Verdict, by_policy},
+    transfer::{by_path, Config, Offer, Online, Verdict, by_policy},
     zone::Zone,
 };
 use sharezone_core::RequestPolicy::{AlwaysAsk, AlwaysAuto};
@@ -195,7 +195,7 @@ fn photo() -> Vec<u8> {
 }
 
 fn config(dir: &Path, rules: sharezone_accountless::transfer::Rules) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules, disk: None }
+    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules, disk: None, open: by_path() }
 }
 
 #[tokio::test]

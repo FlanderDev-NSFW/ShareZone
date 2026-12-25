@@ -6,23 +6,42 @@ repository.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = ["standalone"]
+# The server program itself, accounts included. Without it, only the blind mailbox and the Web
+# Push encryption are left: that's what sharezone-accountless needs, also on Android.
+standalone = ["dep:tracing-subscriber", "dep:tower-http", "dep:rusqlite", "dep:reqwest", "dep:argon2", "dep:thiserror", "axum/macros"]
+
+[[bin]]
+name = "sharezone-server"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[[example]]
+name = "smoke"
+required-features = ["standalone"]
+
+[[test]]
+name = "flow"
+required-features = ["standalone"]
+
 [dependencies]
 sharezone-proto = { path = "../sharezone-proto" }
 sharezone-crypto = { path = "../sharezone-crypto" }
 anyhow = "1"
-thiserror = "2"
+thiserror = { version = "2", optional = true }
 tokio = { version = "1.54", features = ["full"] }
-axum = { version = "0.8.9", features = ["ws", "macros"] }
-tower-http = { version = "0.7", features = ["trace", "limit"] }
+axum = { version = "0.8.9", features = ["ws"] }
+tower-http = { version = "0.7", features = ["trace", "limit"], optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = { version = "1.29", features = ["v7", "serde"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"], optional = true }
 # Crypto: pinned to the stable, widely-deployed RustCrypto/dalek lines (upgrade deliberately, see docs).
-argon2 = "0.5"
+argon2 = { version = "0.5", optional = true }
 ed25519-dalek = "2.1"
 p256 = { version = "0.13", features = ["ecdh"] }
 aes-gcm = "0.10"

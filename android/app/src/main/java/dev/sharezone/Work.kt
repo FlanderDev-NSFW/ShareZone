@@ -12,10 +12,15 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 
-/** Background layer for detection and listing (DESIGN.md §7.2). No polling loops. */
+/**
+ * Background layer for detection and listing (DESIGN.md §7.2). No polling loops. WorkManager
+ * keeps the workers' names across updates of the app: jobs of the version with accounts still
+ * run, with what the workers of the same name do now.
+ */
 object Work {
     private const val INDEX = "media-index"
     private const val SYNC = "metadata-sync"
@@ -53,7 +58,10 @@ object Work {
         WorkManager.getInstance(ctx).enqueueUniqueWork(INDEX, policy, req)
     }
 
-    /** Hash, thumbnail, encrypt and upload; then fetch other devices' entries. */
+    /** Before the data is removed. The next first start arms it again. */
+    fun disarm(ctx: Context) = listOf(INDEX, CATCH_UP, SYNC, SAFETY).forEach { WorkManager.getInstance(ctx).cancelUniqueWork(it) }
+
+    /** Hash new files and tell the others; then get their news, and what is to be downloaded by itself. */
     fun syncSoon(ctx: Context) {
         val req = OneTimeWorkRequestBuilder<MetadataSyncWorker>()
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
@@ -92,16 +100,17 @@ class CatchUpWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
 class MetadataSyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
         val sz = Core.get() ?: return Result.success()
-        if (!sz.isSignedIn()) return Result.success()
         return try {
-            MediaScanner.hashPending(applicationContext, sz)
-            val r = sz.syncAll()
-            val failed = r.count { it.error != null }
-            Log.i("SZ.Work", "sync: ${r.size} zone(s), published ${r.sumOf { it.published.toInt() }}, fetched ${r.sumOf { it.entriesFetched.toInt() }}, failed $failed")
-            Transfers.autoPull(applicationContext)
+            Awake.during("sync") {
+                MediaScanner.share(applicationContext, sz)
+                sz.sync()
+                sz.pull()
+            }
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.w("SZ.Work", "sync failed: ${e.javaClass.simpleName}: ${e.message}")
+            Log.w("SZ.Work", "sync failed: ${e.javaClass.simpleName}")
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         }
     }
@@ -112,11 +121,13 @@ class SafetyNetWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(
     override suspend fun doWork(): Result {
         val sz = Core.get() ?: return Result.success()
         try {
-            MediaScanner.scan(applicationContext, sz)
-            MediaScanner.reconcile(applicationContext, sz)
-            MediaScanner.hashPending(applicationContext, sz)
-            if (sz.isSignedIn()) sz.syncAll()
-            // Share-sheet copies of entries that are gone or expired (M5).
+            Awake.during("safety net") {
+                MediaScanner.share(applicationContext, sz, gone = true)
+                sz.sync()
+                Push.arrange(applicationContext)
+                sz.pull()
+            }
+            // Share-sheet copies that nobody can get any more.
             val pruned = sz.pruneSharedCopies()
             if (pruned > 0u) Log.i("SZ.Work", "removed $pruned old share copies")
         } catch (e: Exception) {

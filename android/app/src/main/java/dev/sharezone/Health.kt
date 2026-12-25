@@ -18,36 +18,27 @@ import android.provider.Settings
 import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import org.unifiedpush.android.connector.UnifiedPush
-import uniffi.sharezone_ffi.EventListener
 
 /**
- * The setup check (DESIGN.md §7.3): everything that decides whether files are found and requests
+ * The setup check (DESIGN.md §7.3): everything that decides whether files are found and others
  * reach this phone, re-evaluated on every resume, each with the action that fixes it.
  */
 object Health {
@@ -58,14 +49,14 @@ object Health {
         val batteryExempt: Boolean,
         /** The UnifiedPush app (package), if one is installed. */
         val pushApp: String?,
-        val pushReady: Boolean,
+        val push: Push.State,
         val pushAppExempt: Boolean,
         val allFiles: Boolean,
         val presence: Boolean,
     ) {
         /** Things that stop ShareZone from working well (optional extras don't count). */
         val problems: Int
-            get() = listOf(!media, !notifications, !batteryExempt, pushApp == null && !presence, pushApp != null && !pushReady && !presence,
+            get() = listOf(!media, !notifications, !batteryExempt, pushApp == null && !presence, push == Push.State.Waiting && !presence,
                 pushApp != null && !pushAppExempt && !presence).count { it }
     }
 
@@ -80,7 +71,7 @@ object Health {
                 ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
             batteryExempt = pm.isIgnoringBatteryOptimizations(ctx.packageName),
             pushApp = push,
-            pushReady = Transfers.pushStatus(ctx).startsWith("Requests wake"),
+            push = Push.state(ctx),
             pushAppExempt = push != null && pm.isIgnoringBatteryOptimizations(push),
             allFiles = access.allFiles,
             presence = Presence.enabled(ctx),
@@ -143,79 +134,46 @@ object Health {
 }
 
 @Composable
-fun HealthScreen(vm: AppViewModel, onRequestAccess: () -> Unit) {
+fun HealthPage(s: Health.State, onRequestAccess: () -> Unit, does: Actions) {
     val ctx = LocalContext.current
-    val h by vm.health.collectAsStateWithLifecycle()
-    val s = h ?: return
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Text(if (s.problems == 0) "Everything is set up." else "${s.problems} thing(s) need attention. Each one is fixed in Android's settings; come back here afterwards.",
-                style = MaterialTheme.typography.bodyMedium)
+    Text(when (s.problems) {
+        0 -> "Everything is set up."
+        1 -> "One thing needs attention. It's fixed in Android's settings; come back here afterwards."
+        else -> "${s.problems} things need attention. Each one is fixed in Android's settings; come back here afterwards."
+    })
+    Check(s.media, "Photos and videos", when {
+        s.media -> "ShareZone sees new photos, videos and screenshots."
+        s.partialMedia -> "Only photos you picked are visible, so new ones are missed."
+        else -> "ShareZone can't see your photos and videos."
+    }) { Button(onClick = onRequestAccess) { Text("Allow access") } }
+    Check(s.notifications, "Notifications", if (s.notifications) "You hear of it when someone wants a file or opens your link." else "You won't hear of it when someone wants a file or opens your link.") {
+        Button(onClick = { Health.openNotificationSettings(ctx) }) { Text("Allow notifications") }
+    }
+    Check(s.batteryExempt, "Battery: ShareZone unrestricted",
+        if (s.batteryExempt) "Android lets ShareZone send a file when someone wakes it." else "Android may stop ShareZone when someone wants a file; you'd get a notification to tap instead.") {
+        Button(onClick = { Health.requestBatteryExemption(ctx) }) { Text("Allow") }
+    }
+    when {
+        s.presence -> Check(true, "Wake-ups", "Stay-connected mode is on, so no push app is needed.") {}
+        s.pushApp == null -> Check(false, "Wake-ups: push app",
+            "No UnifiedPush app is installed, so others only reach this phone while ShareZone is open. Install ntfy (or turn on stay-connected mode below).") {
+            Button(onClick = { Health.installPushApp(ctx) }) { Text("Get ntfy") }
         }
-        item {
-            Check(s.media, "Photos and videos", when {
-                s.media -> "ShareZone sees new photos, videos and screenshots."
-                s.partialMedia -> "Only photos you picked are visible, so new ones are missed."
-                else -> "ShareZone can't see your photos and videos."
-            }) { Button(onClick = onRequestAccess) { Text("Allow access") } }
-        }
-        item {
-            Check(s.notifications, "Notifications", if (s.notifications) "Requests and progress can be shown." else "Requests from other people can't be shown.") {
-                Button(onClick = { Health.openNotificationSettings(ctx) }) { Text("Allow notifications") }
+        else -> {
+            val app = Push.appName(ctx, s.pushApp)
+            Check(s.push != Push.State.Waiting, "Wake-ups: $app", Push.status(ctx)) { Button(does::setUpPush) { Text("Set up again") } }
+            Check(s.pushAppExempt, "Battery: $app unrestricted",
+                if (s.pushAppExempt) "The push app can stay connected." else "If Android stops the push app, nobody can wake this phone any more. Set its battery usage to \"Unrestricted\".") {
+                Button(onClick = { Health.openAppSettings(ctx, s.pushApp) }) { Text("Open its settings") }
             }
         }
-        item {
-            Check(s.batteryExempt, "Battery: ShareZone unrestricted",
-                if (s.batteryExempt) "Android lets ShareZone start a transfer when a request wakes it." else "Android may refuse to start a transfer in the background; you'd get a \"tap to share\" notification instead.") {
-                Button(onClick = { Health.requestBatteryExemption(ctx) }) { Text("Allow") }
-            }
-        }
-        item {
-            when {
-                s.presence -> Check(true, "Wake-ups", "Stay-connected mode is on, so no push app is needed.") {}
-                s.pushApp == null -> Check(false, "Wake-ups: push app",
-                    "No UnifiedPush app is installed, so requests only reach this phone while ShareZone is open. Install ntfy (or turn on stay-connected mode below).") {
-                    Button(onClick = { Health.installPushApp(ctx) }) { Text("Get ntfy") }
-                }
-                else -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Check(s.pushReady, "Wake-ups: ${Transfers.appName(ctx, s.pushApp)}", Transfers.pushStatus(ctx)) {
-                        Button(onClick = vm::setUpPush) { Text("Set up again") }
-                    }
-                    Check(s.pushAppExempt, "Battery: ${Transfers.appName(ctx, s.pushApp)} unrestricted",
-                        if (s.pushAppExempt) "The push app can stay connected." else "If Android stops the push app, requests no longer wake this phone. Set its battery usage to \"Unrestricted\".") {
-                        Button(onClick = { Health.openAppSettings(ctx, s.pushApp) }) { Text("Open its settings") }
-                    }
-                }
-            }
-        }
-        Health.oemAdvice()?.let { (tip, url) ->
-            item {
-                Check(null, "Your phone's maker", tip) { OutlinedButton(onClick = { Health.openUrl(ctx, url) }) { Text("Step-by-step guide") } }
-            }
-        }
-        item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Optional", style = MaterialTheme.typography.titleMedium)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Share all new downloads")
-                            Text("Also PDFs, archives and other files in Download, not only photos and videos. Needs \"All files access\".",
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        Switch(s.allFiles, { Health.allFilesAccess(ctx) })
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Stay connected")
-                            Text("Keeps a connection to the server with a permanent notification, for phones whose maker stops push apps. Uses a little more battery.",
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        Switch(s.presence, { vm.setPresence(it) })
-                    }
-                }
-            }
-        }
+    }
+    Health.oemAdvice()?.let { (tip, url) ->
+        Check(null, "Your phone's maker", tip) { OutlinedButton(onClick = { Health.openUrl(ctx, url) }) { Text("Step-by-step guide") } }
+    }
+    Group("Optional") {
+        Toggle("Share all new downloads", s.allFiles, "Also PDFs, archives and other files in Download, not only photos and videos. Needs \"All files access\".") { Health.allFilesAccess(ctx) }
+        Toggle("Stay connected", s.presence, "Keeps this phone reachable with a permanent notification, for phones whose maker stops push apps. Uses a little more battery.", does::setPresence)
     }
 }
 
@@ -240,22 +198,17 @@ private fun Check(ok: Boolean?, title: String, text: String, action: @Composable
 // ---------------------------------------------------------------- presence mode
 
 /**
- * Stay-connected mode (DESIGN.md §7.2 `PresenceService`): a long-lived `connectedDevice` service
- * with a permanent notification keeps the event stream open, so requests arrive without a push
- * app. Restarted after a reboot.
+ * Stay-connected mode (DESIGN.md §7.2): a long-lived `connectedDevice` service with a permanent
+ * notification keeps this phone reachable, so that no push app is needed. Restarted after a
+ * reboot.
  */
 object Presence {
-    /** Event kinds the service received, for the screen if one is open. */
-    val events = MutableSharedFlow<String>(extraBufferCapacity = 64)
-    /** Among [events]: the service ended, the screen needs an event stream of its own again. */
-    const val STOPPED = "service_stopped"
-
     private const val KEY = "presence"
 
-    fun enabled(ctx: Context) = ctx.getSharedPreferences(Transfers.PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
+    fun enabled(ctx: Context) = ctx.getSharedPreferences(Core.PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
 
     fun set(ctx: Context, on: Boolean) {
-        ctx.getSharedPreferences(Transfers.PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY, on).apply()
+        ctx.getSharedPreferences(Core.PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY, on).apply()
         if (on) start(ctx) else ctx.stopService(Intent(ctx, PresenceService::class.java))
     }
 
@@ -275,10 +228,11 @@ class PresenceService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val n: Notification = Notification.Builder(this, Transfers.CH_ACTIVE)
+        val n = Notification.Builder(this, Notes.CH_ACTIVE)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentTitle("ShareZone is connected")
-            .setContentText("Requests for your files arrive right away.")
+            .setContentText("Others can get your files right away.")
+            .setContentIntent(Notes.app(this))
             .setOngoing(true)
             .build()
         try {
@@ -288,38 +242,15 @@ class PresenceService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val sz = Core.get()
-        if (sz == null || !sz.isSignedIn()) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val ctx = applicationContext
-        scope.launch {
-            runCatching { sz.goOnline() }
-            // Called on the thread that runs all of the core's requests: never wait for one here.
-            sz.startEvents(object : EventListener {
-                override fun onConnected(resync: Boolean) {
-                    scope.launch { runCatching { sz.incomingRequests() }.getOrDefault(emptyList()).forEach { Transfers.serve(ctx, it) } }
-                    Work.syncSoon(ctx)
-                }
-
-                override fun onEvent(kind: String, zoneId: String?, serve: String?) {
-                    if (serve != null) Transfers.serve(ctx, serve)
-                    Presence.events.tryEmit(kind)
-                    if (kind.startsWith("entry_") || kind == "roster_changed" || kind == "keys_updated" || kind == "zone_updated" || kind == "device_changed") Work.syncSoon(ctx)
-                }
-
-                override fun onDisconnected(reason: String) {}
-            })
-        }
+        Awake.hold("presence")
+        // After an update from the app with accounts there's nobody to be connected with yet.
+        scope.launch { if (Core.get() == null) stopSelf() }
         return START_STICKY
     }
 
     override fun onDestroy() {
         scope.cancel()
-        Core.get()?.stopEvents()
-        // That also ended the stream of the app's screen, if it already started its own.
-        Presence.events.tryEmit(Presence.STOPPED)
+        Awake.release("presence")
         super.onDestroy()
     }
 

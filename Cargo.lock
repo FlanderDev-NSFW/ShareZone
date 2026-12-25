@@ -7963,13 +7963,14 @@ dependencies = [
 name = "sharezone-ffi"
 version = "0.6.1"
 dependencies = [
- "serde_json",
+ "axum",
+ "sharezone-accountless",
  "sharezone-core",
  "sharezone-crypto",
  "sharezone-proto",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "uniffi",
  "uuid",
 ]

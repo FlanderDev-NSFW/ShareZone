@@ -12,7 +12,7 @@ use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use sharezone_accountless::{
     disk::Disk,
     notes::{Note, Signed},
-    transfer::{by_policy, Config, Online},
+    transfer::{by_path, by_policy, Config, Online},
     wake::Push,
     zone::Zone,
 };
@@ -40,7 +40,7 @@ struct Phone {
 impl Phone {
     fn config(&self) -> (Arc<Disk>, Config) {
         let disk = Arc::new(Disk::open(Some(&self.dir.path().join("zones.db")), None).unwrap());
-        (disk.clone(), Config { relay_url: None, relay_only: false, download_dir: self.dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk) })
+        (disk.clone(), Config { relay_url: None, relay_only: false, download_dir: self.dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk), open: by_path() })
     }
 
     async fn start(&self) -> Arc<Online> {
@@ -104,7 +104,7 @@ async fn anna_and_bob(h: &Host) -> (Arc<Phone>, Push, String, EntryId, Arc<Onlin
     std::fs::write(&file, b"hello").unwrap();
     let e = on.offer(&file, Duration::from_secs(86400)).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None };
+    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None, open: by_path() };
     let bob = Online::start(bob, cfg).await.unwrap().0;
     bob.sync().await.unwrap();
     (phone, push, id, e, bob, dir)

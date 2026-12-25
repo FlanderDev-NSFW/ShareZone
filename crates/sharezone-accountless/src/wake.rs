@@ -6,12 +6,13 @@ use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use sharezone_core::store::now_ms;
-use sharezone_proto::{DeviceId, b64};
+use sharezone_proto::{DeviceId, ZoneId, b64};
 // Moves to the client's side once the server doesn't send any more.
 use sharezone_server::push;
 
 use crate::{
     Error, Result,
+    log::State,
     notes::{Note, Signed},
     zone::Zone,
 };
@@ -92,17 +93,21 @@ impl Zone {
     /// Something came in at the push address, decrypted already. Is it from someone in this zone
     /// who wants this device to go online now?
     pub fn knocked(&self, message: &[u8]) -> bool {
-        let Ok(s) = serde_json::from_slice::<Signed<Knock>>(message) else { return false };
-        let from_here = self.log.state().devices().contains(&s.author);
-        from_here && s.check(&self.log.zone).is_some_and(|k| k.to == self.key.id() && now_ms().abs_diff(k.at) < KNOCK_MS as u64)
+        knocked(message, &self.log.zone, &self.log.state(), &self.key.id())
     }
+}
+
+pub(crate) fn knocked(message: &[u8], zone: &ZoneId, now: &State, me: &str) -> bool {
+    let Ok(s) = serde_json::from_slice::<Signed<Knock>>(message) else { return false };
+    let from_here = now.devices().contains(&s.author);
+    from_here && s.check(zone).is_some_and(|k| k.to == me && now_ms().abs_diff(k.at) < KNOCK_MS as u64)
 }
 
 /// Have the push service wake a device. Its address isn't mentioned in errors: whoever has it
 /// can wake the device.
 pub(crate) async fn send(to: &Push, knock: &[u8], test: bool) -> std::result::Result<(), String> {
     static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        let b = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        let b = reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::api::tls_config()).timeout(Duration::from_secs(10));
         // Neither elsewhere, nor along with what this device told the last one.
         b.redirect(reqwest::redirect::Policy::none()).pool_max_idle_per_host(0).build().expect("plain client")
     });

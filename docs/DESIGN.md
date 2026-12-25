@@ -245,6 +245,14 @@ Requester R                    Server                        Source S (phone, as
 
 ## 7. Android app
 
+> **Since the app works without accounts** ([ACCOUNTLESS.md](ACCOUNTLESS.md)), the parts below about the server, requests and devices describe the version before that. Detection, the workers and the setup check are the same. What is different:
+> - `sharezone-ffi` has one object, `ShareZone`, over the `Hub` that the desktop app uses, too. Its data is in `files/zones`; its storage key is wrapped by the Android Keystore. Rust asks the app for three things: opening a `content://` file, keeping a finished download in MediaStore, and whether the connection is metered or the battery low.
+> - `Awake` (`ShareZoneApp.kt`) decides when the phone is connected: as long as something holds it (the screen, the transfer service, a worker, a knock, stay-connected mode). There is no WebSocket client in Kotlin any more.
+> - `TransferService` runs while a file is on its way or a question or an invitation is open. Making a link and then switching to a messenger to send it therefore works.
+> - Workers keep their old class names, since WorkManager still has jobs of the old version after an update.
+> - A tapped or scanned `sharezone:` link opens a page that says what the link does. Joining takes another tap.
+> - The recovery phrase can't be captured in screenshots (`FLAG_SECURE`), and is marked as sensitive when it is copied.
+
 ### 7.1 Modules
 Planned: `app` (Compose UI, navigation) · `core-ffi` (generated UniFFI Kotlin plus `.so` files per ABI, built with cargo-ndk; about 10.5 MB per ABI with iroh) · `detect` (workers) · `transfer` (TransferService, UIDT jobs) · `push` (UnifiedPush connector 3.x) · `discovery` (NsdManager into the core).
 

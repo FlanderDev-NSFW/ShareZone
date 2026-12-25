@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use sharezone_accountless::{
     disk::{Disk, Local},
     join::Kind,
-    transfer::{by_policy, Config, Online},
+    transfer::{by_path, by_policy, Config, Online},
     zone::Zone,
 };
 use sharezone_core::{KeyWrapper, RequestPolicy::AlwaysAuto, store::now_ms};
@@ -148,7 +148,7 @@ async fn swapped_and_damaged() {
 }
 
 fn config(dir: &Path, disk: &Arc<Disk>) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk.clone()) }
+    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk.clone()), open: by_path() }
 }
 
 /// The program is killed, not stopped. Afterwards it still has its zone and shares its files.

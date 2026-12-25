@@ -475,6 +475,28 @@ impl Store {
         Ok(alive.into_iter().filter(|(_, (_, live))| !live).map(|(id, (uri, _))| (id, uri)).collect())
     }
 
+    /// All share-sheet copies with their publications: `(local id, path, [(entry, state)])`.
+    #[allow(clippy::type_complexity)]
+    pub fn shared_copies(&self) -> StoreResult<Vec<(i64, String, Vec<(EntryId, String)>)>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT f.id, f.uri, p.entry_id, p.state FROM local_files f LEFT JOIN publications p ON p.local_id = f.id
+             WHERE f.volume = ?1 AND f.deleted = 0 ORDER BY f.id",
+        )?;
+        let rows = q.query_map([SHARED_VOLUME], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)))?;
+        let mut all: Vec<(i64, String, Vec<(EntryId, String)>)> = vec![];
+        for row in rows {
+            let (id, uri, entry, state) = row?;
+            if all.last().is_none_or(|l| l.0 != id) {
+                all.push((id, uri, vec![]));
+            }
+            if let (Some(e), Some(s), Some(l)) = (entry.and_then(|e| Uuid::parse_str(&e).ok()), state, all.last_mut()) {
+                l.2.push((e, s));
+            }
+        }
+        Ok(all)
+    }
+
     /// Forget a share-sheet copy that was removed (its publications are dropped too).
     pub fn drop_shared_copy(&self, id: i64) -> StoreResult<()> {
         let mut c = self.c();

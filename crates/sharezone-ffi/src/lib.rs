@@ -1,26 +1,33 @@
-//! UniFFI bindings over `sharezone-core` for the Android app (DESIGN.md §7.1, M3).
+//! UniFFI bindings over `sharezone-accountless` for the Android app (docs/DESIGN.md §7.1).
 //!
 //! Kotlin sees one object, `ShareZone`, plus plain records. IDs cross the boundary as strings;
-//! `async` methods become `suspend` functions run on a tokio runtime.
+//! `async` methods become `suspend` functions run on a tokio runtime. What starts something in
+//! the background has to be `async` for that reason, even if it doesn't wait for anything.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashSet},
     os::fd::{FromRawFd, OwnedFd},
     path::Path,
     sync::Arc,
 };
 
+use sharezone_accountless::{
+    Error,
+    hub::{self, Hub, Platform},
+    join::{Kind, Link},
+    phrase,
+    wake::Push,
+};
 use sharezone_core::{
-    CachedEntry, Core, CoreError, DetectOutcome, DetectedFile, EntryKind, KeyWrapper,
-    api::ApiError,
+    Conditions, DetectOutcome, DetectedFile, EntryKind, KeyWrapper, gps,
     store::{SHARED_VOLUME, now_ms},
 };
-use sharezone_crypto::CryptoError;
-use sharezone_proto::{CreateInviteReq, GlobalRole, Platform, ZoneId, ZoneInfo, ZoneRole, ZoneSettingsPatch};
+use sharezone_crypto::hash;
+use tokio::sync::{Mutex, mpsc::UnboundedReceiver, watch};
 use uuid::Uuid;
 
-mod transfers;
-pub use transfers::*;
+mod records;
+pub use records::*;
 
 uniffi::setup_scaffolding!();
 
@@ -28,34 +35,20 @@ uniffi::setup_scaffolding!();
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum SzError {
-    /// The server refused the request (`status` is the HTTP status, `code` the server's code).
+    /// The server can't be reached; what was asked for may still be told later.
     #[error("{msg}")]
-    Server { status: u16, code: String, msg: String },
-    /// The server couldn't be reached.
-    #[error("{msg}")]
-    Network { msg: String },
-    /// Something the server sent failed verification: treat as an alarm, not a glitch.
-    #[error("{msg}")]
-    Security { msg: String },
+    Unreachable { msg: String },
     #[error("{msg}")]
     Other { msg: String },
 }
 
-impl From<CoreError> for SzError {
-    fn from(e: CoreError) -> Self {
-        let message = e.to_string();
+impl From<Error> for SzError {
+    fn from(e: Error) -> Self {
+        let msg = hub::explain(&e);
         match e {
-            CoreError::Api(ApiError::Http { status, code, message }) => Self::Server { status, code, msg: message },
-            CoreError::Api(ApiError::Transport(_)) => Self::Network { msg: message },
-            CoreError::Crypto(_) => Self::Security { msg: message },
-            _ => Self::Other { msg: message },
+            Error::Server(_) => Self::Unreachable { msg },
+            _ => Self::Other { msg },
         }
-    }
-}
-
-impl From<CryptoError> for SzError {
-    fn from(e: CryptoError) -> Self {
-        Self::Security { msg: e.to_string() }
     }
 }
 
@@ -63,485 +56,380 @@ fn other(m: impl std::fmt::Display) -> SzError {
     SzError::Other { msg: m.to_string() }
 }
 
-fn zone_id(s: &str) -> Result<ZoneId, SzError> {
-    Uuid::parse_str(s).map_err(|_| other("bad zone id"))
+type Result<T> = std::result::Result<T, SzError>;
+
+fn uuid(s: &str) -> Result<Uuid> {
+    Uuid::parse_str(s).map_err(|_| other("bad id"))
 }
 
-fn role(s: &str) -> Result<ZoneRole, SzError> {
-    ZoneRole::parse(s).ok_or_else(|| other("role must be owner, member or viewer"))
-}
-
-// ---------------------------------------------------------------- key wrapping
+// ---------------------------------------------------------------- what Kotlin does for Rust
 
 /// Implemented in Kotlin with an Android Keystore key.
 #[uniffi::export(with_foreign)]
 pub trait SeedWrapper: Send + Sync {
-    fn wrap(&self, plain: Vec<u8>) -> Result<Vec<u8>, SzError>;
-    fn unwrap(&self, wrapped: Vec<u8>) -> Result<Vec<u8>, SzError>;
+    fn wrap(&self, plain: Vec<u8>) -> Result<Vec<u8>>;
+    fn unwrap(&self, wrapped: Vec<u8>) -> Result<Vec<u8>>;
 }
 
 struct Wrap(Arc<dyn SeedWrapper>);
 
 impl KeyWrapper for Wrap {
-    fn wrap(&self, plain: Vec<u8>) -> Result<Vec<u8>, String> {
+    fn wrap(&self, plain: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
         self.0.wrap(plain).map_err(|e| e.to_string())
     }
-    fn unwrap(&self, wrapped: Vec<u8>) -> Result<Vec<u8>, String> {
+    fn unwrap(&self, wrapped: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
         self.0.unwrap(wrapped).map_err(|e| e.to_string())
     }
 }
 
-// ---------------------------------------------------------------- records
-
-/// A zone member who started over with new devices; nothing is shared with those until
-/// `confirm_identity` (DESIGN.md §5.6).
-#[derive(uniffi::Record)]
-pub struct NewIdentityRecord {
-    pub user_id: String,
-    pub anchor: String,
-    /// Must equal the account fingerprint the person sees under Devices.
-    pub fingerprint: String,
-    /// Earlier times they started over that this device never confirmed.
-    pub skipped: u32,
+/// The phone's part. Called on threads that may wait.
+#[uniffi::export(with_foreign)]
+pub trait Phone: Send + Sync {
+    /// Opens what the index stored: a content URI, or a path for share-sheet copies. Ownership
+    /// of the descriptor passes to Rust (`ParcelFileDescriptor.detachFd()`).
+    fn open_fd(&self, uri: String) -> Result<i32>;
+    /// Puts a finished download where the user finds it, and returns its URI.
+    fn keep(&self, file: ArrivedRecord) -> Result<String>;
+    fn conditions(&self) -> ConditionsRecord;
 }
 
-#[derive(uniffi::Record)]
-pub struct DeviceRecord {
-    pub id: String,
-    pub name: String,
-    pub platform: String,
-    /// pending, active or revoked
-    pub state: String,
-    pub is_this_device: bool,
-    pub trusted: bool,
-    pub link_code: String,
-    pub fingerprint: String,
-    pub created_at: i64,
-    pub last_seen: i64,
+fn owned(fd: i32) -> std::io::Result<std::fs::File> {
+    if fd < 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the caller hands over an open descriptor it no longer uses.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) }.into())
 }
 
-#[derive(uniffi::Record)]
-pub struct MemberRecord {
-    pub user_id: String,
-    pub username: String,
-    pub role: String,
-}
-
-/// An entry auto-pull should download now.
-#[derive(uniffi::Record)]
-pub struct PullRecord {
-    pub zone_id: String,
-    pub entry_id: String,
-    pub mime: Option<String>,
-}
-
-#[derive(uniffi::Record)]
-pub struct ZoneRecord {
-    pub id: String,
-    pub name: String,
-    pub my_role: String,
-    pub current_epoch: u32,
-    pub expiry_days: u32,
-    pub members: Vec<MemberRecord>,
-    pub pending_members: Vec<MemberRecord>,
-    /// The owner asks every member to remove GPS data from shared photos.
-    pub strip_gps: bool,
-}
-
-impl From<ZoneInfo> for ZoneRecord {
-    fn from(z: ZoneInfo) -> Self {
-        let m = |v: Vec<sharezone_proto::ZoneMember>| {
-            v.into_iter().map(|m| MemberRecord { user_id: m.user_id.to_string(), username: m.username, role: m.role.as_str().into() }).collect()
-        };
-        Self {
-            id: z.id.to_string(),
-            name: z.settings.name,
-            my_role: z.my_role.as_str().into(),
-            current_epoch: z.current_epoch,
-            expiry_days: z.settings.expiry_days,
-            members: m(z.members),
-            pending_members: m(z.pending_members),
-            strip_gps: z.settings.strip_gps_default,
-        }
+fn platform(downloads: String, phone: Arc<dyn Phone>) -> Platform {
+    let (opens, keeps) = (phone.clone(), phone.clone());
+    Platform {
+        open: Arc::new(move |p| owned(opens.open_fd(p.to_string_lossy().into_owned()).map_err(std::io::Error::other)?)),
+        keep: Some(Arc::new(move |a| {
+            let phone = keeps.clone();
+            Box::pin(async move {
+                let failed = |e: String| Error::Transfer(format!("saving the file: {e}"));
+                let done = tokio::task::spawn_blocking(move || phone.keep(a.into())).await.map_err(|e| failed(e.to_string()))?;
+                done.map(Into::into).map_err(|e| failed(e.to_string()))
+            })
+        })),
+        // Kotlin says when: usually this is only opened to look for new photos.
+        awake: false,
+        ..Platform::new(
+            downloads.into(),
+            Arc::new(move || {
+                let phone = phone.clone();
+                Box::pin(async move {
+                    let now = tokio::task::spawn_blocking(move || phone.conditions()).await;
+                    now.map_or_else(|_| Conditions::default(), |c| Conditions { metered: c.metered, low_battery: c.low_battery })
+                })
+            }),
+        )
     }
 }
 
-#[derive(uniffi::Record)]
-pub struct EntryRecord {
-    pub id: String,
-    pub zone_id: String,
-    pub source_device: String,
-    /// Published by this device.
-    pub mine: bool,
-    pub name: Option<String>,
-    pub size: u64,
-    pub mime: Option<String>,
-    pub kind: Option<String>,
-    pub blake3: Option<String>,
-    pub taken_at: Option<i64>,
-    pub thumb: Option<Vec<u8>>,
-    pub created_at: i64,
-    pub expires_at: i64,
-    /// Why the entry can't be shown (no key yet, untrusted source…); `None` when it's fine.
-    pub problem: Option<String>,
-    /// Where this device saved the file, if it downloaded it (M4).
-    pub downloaded: Option<String>,
-    /// For this device's own entries: its file (content URI or path), if it's still there.
-    pub own_file: Option<String>,
+// ---------------------------------------------------------------- links and phrases
+
+/// Twelve new words. They aren't stored anywhere; [`ShareZone::introduce`] takes them.
+#[uniffi::export]
+pub fn new_phrase() -> String {
+    phrase::new().to_string()
 }
 
-#[derive(uniffi::Record)]
-pub struct SyncRecord {
-    pub zone_id: String,
-    pub error: Option<String>,
-    pub keys_received: u32,
-    pub keys_sent: u32,
-    pub published: u32,
-    pub deleted: u32,
-    pub entries_fetched: u32,
-}
-
-#[derive(uniffi::Record)]
-pub struct DetectedRecord {
-    pub volume: String,
-    pub media_id: i64,
-    pub uri: String,
-    pub name: String,
-    pub size: u64,
-    pub mime: String,
-    /// photo, video, screenshot, screen_recording, download, other
-    pub kind: String,
-    pub taken_at: Option<i64>,
-    pub added_at: i64,
-}
-
-#[derive(uniffi::Record)]
-pub struct DetectResult {
-    pub local_id: i64,
-    pub is_new: bool,
-}
-
-#[derive(uniffi::Record)]
-pub struct HashJob {
-    pub local_id: i64,
-    pub uri: String,
-}
-
-#[derive(uniffi::Record)]
-pub struct ScanCursor {
-    pub version: String,
-    pub generation: i64,
-}
-
-#[derive(uniffi::Record)]
-pub struct InviteRecord {
-    pub token: String,
-    pub expires_at: i64,
-}
-
-fn count(n: usize) -> u32 {
-    n.min(u32::MAX as usize) as u32
+/// The link in a text or QR code, if there is a complete one.
+#[uniffi::export]
+pub fn parse_link(text: String) -> Option<LinkRecord> {
+    let l: Link = text.parse().ok()?;
+    Some(LinkRecord { purpose: l.purpose.into(), server: l.server.clone(), link: l.to_string() })
 }
 
 // ---------------------------------------------------------------- the object
 
 #[derive(uniffi::Object)]
 pub struct ShareZone {
-    core: Arc<Core>,
-    server: String,
-    transfers: std::sync::Mutex<Option<Arc<sharezone_core::Transfers>>>,
-    events: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    hub: Arc<Hub>,
+    events: Mutex<UnboundedReceiver<hub::Event>>,
+    news: Mutex<watch::Receiver<u64>>,
+    progress: Mutex<watch::Receiver<()>>,
+    /// A copy that is being added looks as if nobody needed it.
+    copies: std::sync::Mutex<()>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ShareZone {
-    /// Open the device state in `db_path` for `server` (origin, e.g. `https://sharezone.flander.dev`).
+    /// `folder` holds the data and has to exist. Nobody hears of this device before
+    /// [`ShareZone::wake`].
     #[uniffi::constructor]
-    pub fn open(db_path: String, server: String, wrapper: Option<Arc<dyn SeedWrapper>>) -> Result<Arc<Self>, SzError> {
-        let w = wrapper.map(Wrap);
-        let core = Core::open_with(Some(Path::new(&db_path)), &server, w.as_ref().map(|w| w as &dyn KeyWrapper))?;
-        Ok(Arc::new(Self {
-            core: Arc::new(core),
-            server: server.trim().trim_end_matches('/').to_string(),
-            transfers: Default::default(),
-            events: Default::default(),
-        }))
+    pub async fn open(folder: String, downloads: String, wrapper: Arc<dyn SeedWrapper>, phone: Arc<dyn Phone>) -> Result<Arc<Self>> {
+        let (hub, events) = Hub::open_on(Some(Path::new(&folder)), Some(&Wrap(wrapper)), platform(downloads, phone)).await?;
+        let (news, progress) = (Mutex::new(hub.news()), Mutex::new(hub.progress()));
+        Ok(Arc::new(ShareZone { hub, events: Mutex::new(events), news, progress, copies: Default::default() }))
     }
 
-    pub fn device_id(&self) -> String {
-        self.core.device_id()
+    /// The end, before the data is removed or the process ends.
+    pub async fn close(&self) {
+        self.hub.shut_down().await;
     }
 
-    pub fn link_code(&self) -> String {
-        self.core.link_code()
+    /// Connect, or connect anew after the network changed.
+    pub async fn wake(&self) {
+        self.hub.wake();
     }
 
-    pub fn fingerprint(&self) -> String {
-        self.core.fingerprint()
+    /// Say goodbye to the others and disconnect. Knocks can still wake this phone.
+    pub async fn sleep(&self) {
+        self.hub.sleep().await;
     }
 
-    pub fn link_qr_payload(&self) -> String {
-        self.core.link_qr_payload()
+    /// Look for news now. Works without [`ShareZone::wake`], too, but the others then take this
+    /// phone to be reachable until [`ShareZone::sleep`].
+    pub async fn sync(&self) -> Result<()> {
+        Ok(self.hub.sync().await?)
     }
 
-    pub fn user_id(&self) -> Option<String> {
-        self.core.user_id().ok().flatten().map(|u| u.to_string())
+    /// Download now what is set to be downloaded by itself; returns when that's done.
+    pub async fn pull(&self) {
+        self.hub.pull().await;
     }
 
-    pub fn is_signed_in(&self) -> bool {
-        self.core.is_signed_in()
+    // ------------------------------------------------------------ waiting for something
+    // For one listener each: what one was told, another doesn't hear.
+
+    /// Zones, people or files changed since the last call.
+    pub async fn wait_news(&self) {
+        let _ = self.news.lock().await.changed().await;
     }
 
-    // ------------------------------------------------------------ account
-
-    pub async fn redeem_invite(&self, token: String, username: String, password: String) -> Result<String, SzError> {
-        Ok(self.core.redeem_invite(token.trim(), username.trim(), &password).await?.to_string())
+    /// Transfers or invitations moved on since the last call.
+    pub async fn wait_progress(&self) {
+        let _ = self.progress.lock().await.changed().await;
     }
 
-    /// Returns the device state: `active` or `pending` (needs approval from another device).
-    pub async fn login(&self, username: String, password: String, device_name: String) -> Result<String, SzError> {
-        Ok(self.core.login(username.trim(), &password, device_name.trim(), Platform::Android).await?.as_str().into())
+    /// The name of a zone that this phone or its user was removed from. Everything else that
+    /// happens is in [`ShareZone::transfers`] and [`ShareZone::pairings`].
+    pub async fn wait_removed(&self) -> Option<String> {
+        let mut events = self.events.lock().await;
+        loop {
+            if let hub::Event::Removed { zone } = events.recv().await? {
+                return Some(zone);
+            }
+        }
     }
 
-    pub async fn logout(&self) -> Result<(), SzError> {
-        Ok(self.core.logout().await?)
+    // ------------------------------------------------------------ this person
+
+    /// `None` before the first start is done.
+    pub fn me(&self) -> Option<MeRecord> {
+        self.hub.me().map(|m| MeRecord { name: m.name, device: m.device })
     }
 
-    /// Sign out for good: revoke this device (its zones change their keys), end the session.
-    /// Fails if the server can't be reached; see `Core::sign_out`.
-    pub async fn sign_out(&self) -> Result<(), SzError> {
-        self.core.sign_out().await?;
-        self.stop_events();
-        Ok(())
+    pub fn introduce(&self, person: String, device: String, words: String) -> Result<()> {
+        Ok(self.hub.introduce(&person, &device, &words)?)
     }
 
-    pub async fn set_member_role(&self, zone: String, user_id: String, role: String) -> Result<(), SzError> {
-        let user = Uuid::parse_str(&user_id).map_err(|_| other("bad user id"))?;
-        let role = ZoneRole::parse(&role).ok_or_else(|| other("unknown role"))?;
-        Ok(self.core.set_role(&zone_id(&zone)?, &user, role).await?)
+    /// Whether the phrase was typed since the app started, so that it needn't be again.
+    pub fn knows_phrase(&self) -> bool {
+        self.hub.knows_phrase()
     }
 
-    pub async fn rename_zone(&self, zone: String, name: String) -> Result<(), SzError> {
-        Ok(self.core.rename_zone(&zone_id(&zone)?, &name).await?)
+    pub fn prefs(&self) -> PrefsRecord {
+        self.hub.prefs().into()
     }
 
-    pub async fn set_zone_strip_gps(&self, zone: String, on: bool) -> Result<(), SzError> {
-        Ok(self.core.set_zone_strip_gps(&zone_id(&zone)?, on).await?)
-    }
-
-    pub fn auto_pull(&self, zone: String) -> Result<bool, SzError> {
-        Ok(self.core.store().auto_pull(&zone_id(&zone)?).map_err(CoreError::from)?)
-    }
-
-    /// Download new entries of `zone` automatically (from now on; see `auto_pull_candidates`).
-    pub fn set_auto_pull(&self, zone: String, on: bool) -> Result<(), SzError> {
-        Ok(self.core.store().set_auto_pull(&zone_id(&zone)?, on).map_err(CoreError::from)?)
-    }
-
-    pub fn auto_pull_candidates(&self) -> Result<Vec<PullRecord>, SzError> {
-        Ok(self
-            .core
-            .auto_pull_candidates()?
-            .into_iter()
-            .map(|(z, e, mime)| PullRecord { zone_id: z.to_string(), entry_id: e.to_string(), mime })
-            .collect())
-    }
-
-    /// Delete share-sheet copies whose entries are gone or expired; returns how many.
-    pub fn prune_shared_copies(&self) -> u32 {
-        self.core.prune_shared_copies() as u32
-    }
-
-    pub async fn device_state(&self) -> Result<String, SzError> {
-        Ok(self.core.device_state().await?.as_str().into())
-    }
-
-    // ------------------------------------------------------------ devices
-
-    pub async fn own_devices(&self) -> Result<Vec<DeviceRecord>, SzError> {
-        Ok(self
-            .core
-            .own_devices()
-            .await?
-            .into_iter()
-            .map(|d| DeviceRecord {
-                id: d.info.id,
-                name: d.info.name,
-                platform: d.info.platform.as_str().into(),
-                state: d.info.state.as_str().into(),
-                is_this_device: d.is_this_device,
-                trusted: d.trusted,
-                link_code: d.link_code,
-                fingerprint: d.fingerprint,
-                created_at: d.info.created_at,
-                last_seen: d.info.last_seen,
-            })
-            .collect())
-    }
-
-    pub fn new_identities(&self) -> Result<Vec<NewIdentityRecord>, SzError> {
-        Ok(self
-            .core
-            .new_identities()?
-            .into_iter()
-            .map(|n| NewIdentityRecord { user_id: n.user_id.to_string(), anchor: n.anchor, fingerprint: n.fingerprint, skipped: count(n.skipped) })
-            .collect())
-    }
-
-    pub fn confirm_identity(&self, user_id: String, anchor: String) -> Result<(), SzError> {
-        let user = Uuid::parse_str(&user_id).map_err(|_| other("bad user id"))?;
-        Ok(self.core.confirm_identity(&user, &anchor)?)
-    }
-
-    /// The same on all of the user's devices.
-    pub fn account_fingerprint(&self) -> Option<String> {
-        self.core.account_fingerprint()
-    }
-
-    /// No other device could approve a new one.
-    pub async fn is_only_device(&self) -> Result<bool, SzError> {
-        Ok(self.core.is_only_device().await?)
-    }
-
-    /// `device` is a scanned QR payload or a device id.
-    pub async fn approve_device(&self, device: String, name: String) -> Result<(), SzError> {
-        Ok(self.core.approve_device(device.trim(), name.trim()).await?)
-    }
-
-    pub async fn revoke_device(&self, device_id: String) -> Result<(), SzError> {
-        Ok(self.core.revoke_device(&device_id).await?)
+    pub async fn set_prefs(&self, prefs: PrefsRecord) -> Result<()> {
+        Ok(self.hub.set_prefs(prefs.into()).await?)
     }
 
     // ------------------------------------------------------------ zones
 
-    pub async fn zones(&self) -> Result<Vec<ZoneRecord>, SzError> {
-        Ok(self.core.zones().await?.into_iter().map(Into::into).collect())
+    pub fn zones(&self) -> Vec<ZoneRecord> {
+        self.hub.zones().into_iter().map(|z| self.zone_record(z)).collect()
     }
 
-    /// Names of the devices in a zone by device id, as the server lists them (for display only).
-    pub async fn device_names(&self, zone: String) -> Result<HashMap<String, String>, SzError> {
-        let devices = self.core.api().zone_devices(&zone_id(&zone)?).await.map_err(CoreError::from)?;
-        Ok(devices.into_iter().map(|d| (d.device.id, d.device.name)).collect())
+    /// Why zones that are there can't be opened.
+    pub fn broken(&self) -> Vec<String> {
+        self.hub.broken().into_iter().map(|(_, why)| why).collect()
     }
 
-    pub async fn create_zone(&self, name: String) -> Result<String, SzError> {
-        Ok(self.core.create_zone(name.trim()).await?.to_string())
+    pub async fn create_zone(&self, server: String, name: String) -> Result<String> {
+        Ok(self.hub.create(&server, &name).await?.to_string())
     }
 
-    /// An invite link token for a new account that joins `zone` with `role` once an owner confirms.
-    pub async fn create_zone_invite(&self, zone: String, role_name: String) -> Result<InviteRecord, SzError> {
-        let r = self
-            .core
-            .api()
-            .create_invite(&CreateInviteReq { role: GlobalRole::User, zone_id: Some(zone_id(&zone)?), zone_role: Some(role(&role_name)?), expires_in_hours: None })
-            .await
-            .map_err(CoreError::from)?;
-        Ok(InviteRecord { token: r.token, expires_at: r.expires_at })
+    pub async fn rename_zone(&self, zone: String, name: String) -> Result<()> {
+        Ok(self.hub.change_settings(&uuid(&zone)?, |s| s.name = name.trim().into()).await?)
     }
 
-    pub async fn add_member(&self, zone: String, user_id: String, role_name: String) -> Result<(), SzError> {
-        let user = Uuid::parse_str(&user_id).map_err(|_| other("bad user id"))?;
-        Ok(self.core.add_member(&zone_id(&zone)?, &user, role(&role_name)?).await?)
+    pub async fn set_days(&self, zone: String, days: u32) -> Result<()> {
+        Ok(self.hub.change_settings(&uuid(&zone)?, |s| s.days = days).await?)
     }
 
-    pub async fn remove_member(&self, zone: String, user_id: String) -> Result<(), SzError> {
-        let user = Uuid::parse_str(&user_id).map_err(|_| other("bad user id"))?;
-        Ok(self.core.remove_member(&zone_id(&zone)?, &user).await?)
+    pub async fn set_zone_strip_gps(&self, zone: String, on: bool) -> Result<()> {
+        Ok(self.hub.change_settings(&uuid(&zone)?, |s| s.strip_gps = on).await?)
     }
 
-    pub async fn set_zone_expiry(&self, zone: String, days: u32) -> Result<(), SzError> {
-        let patch = ZoneSettingsPatch { expiry_days: Some(days), ..Default::default() };
-        self.core.api().patch_zone_settings(&zone_id(&zone)?, &patch).await.map_err(CoreError::from)?;
-        Ok(())
+    pub async fn set_role(&self, zone: String, member: String, role: Role) -> Result<()> {
+        Ok(self.hub.set_role(&uuid(&zone)?, &member, role.into()).await?)
     }
 
-    pub fn zone_publish(&self, zone: String) -> Result<bool, SzError> {
-        Ok(self.core.store().zone_publish(&zone_id(&zone)?).map_err(CoreError::from)?)
+    pub async fn remove_person(&self, zone: String, member: String) -> Result<()> {
+        Ok(self.hub.remove_person(&uuid(&zone)?, &member).await?)
     }
 
-    /// Whether files detected on this device are published to `zone` (from now on).
-    pub fn set_zone_publish(&self, zone: String, publish: bool) -> Result<(), SzError> {
-        self.core.store().set_zone_publish(&zone_id(&zone)?, publish).map_err(CoreError::from)?;
-        Ok(())
+    pub async fn remove_device(&self, zone: String, device: String) -> Result<()> {
+        Ok(self.hub.remove_device(&uuid(&zone)?, &device).await?)
     }
 
-    // ------------------------------------------------------------ sync and listing
-
-    pub async fn sync_zone(&self, zone: String) -> Result<SyncRecord, SzError> {
-        let r = self.core.sync_zone(&zone_id(&zone)?).await?;
-        Ok(SyncRecord {
-            zone_id: zone,
-            error: None,
-            keys_received: count(r.keys_received),
-            keys_sent: count(r.keys_sent),
-            published: count(r.published),
-            deleted: count(r.deleted),
-            entries_fetched: count(r.entries_fetched),
-        })
+    pub async fn leave(&self, zone: String) -> Result<()> {
+        Ok(self.hub.leave(&uuid(&zone)?).await?)
     }
 
-    /// Sync every zone; one failing zone is reported in its record and doesn't stop the rest.
-    pub async fn sync_all(&self) -> Result<Vec<SyncRecord>, SzError> {
-        Ok(self
-            .core
-            .sync_all()
-            .await?
+    /// Take this phone out of all zones, before its data is removed. If it fails, others go on
+    /// seeing it.
+    pub async fn leave_all(&self) -> Result<()> {
+        Ok(self.hub.leave_all().await?)
+    }
+
+    /// Remove a zone from this phone only.
+    pub async fn forget(&self, zone: String) -> Result<()> {
+        Ok(self.hub.forget(&uuid(&zone)?).await?)
+    }
+
+    /// Whether files found on this phone are shared in `zone` from now on.
+    pub fn set_zone_publish(&self, zone: String, on: bool) -> Result<()> {
+        self.hub.store.set_zone_publish(&uuid(&zone)?, on).map_err(other)
+    }
+
+    /// Whether what others share there from now on is downloaded by itself.
+    pub fn set_auto_pull(&self, zone: String, on: bool) -> Result<()> {
+        self.hub.store.set_auto_pull(&uuid(&zone)?, on).map_err(other)
+    }
+
+    // ------------------------------------------------------------ files
+
+    /// Newest first, as far as they are known here.
+    pub fn files(&self, zone: String) -> Result<Vec<FileRecord>> {
+        let id = uuid(&zone)?;
+        let files = self.hub.files(&id);
+        let Some(z) = self.hub.zone(&id) else { return Ok(vec![]) };
+        let mut local = self.hub.local(&id, &files);
+        Ok(files
             .into_iter()
-            .map(|(z, r)| match r {
-                Ok(r) => SyncRecord {
-                    zone_id: z.to_string(),
-                    error: None,
-                    keys_received: count(r.keys_received),
-                    keys_sent: count(r.keys_sent),
-                    published: count(r.published),
-                    deleted: count(r.deleted),
-                    entries_fetched: count(r.entries_fetched),
-                },
-                Err(e) => SyncRecord { zone_id: z.to_string(), error: Some(e), keys_received: 0, keys_sent: 0, published: 0, deleted: 0, entries_fetched: 0 },
+            .map(|f| FileRecord {
+                id: f.entry.to_string(),
+                zone_id: zone.clone(),
+                mine: f.device == z.device,
+                from: z.whose(&f.device),
+                here: f.device == z.device || z.here.contains(&f.device),
+                name: f.meta.name,
+                size: f.meta.size,
+                mime: f.meta.mime,
+                kind: f.meta.kind.as_str().into(),
+                taken_at: f.meta.taken_at,
+                thumb: f.preview.and_then(|p| self.hub.preview(&id, &p)),
+                shared_at: f.at,
+                expires_at: f.until,
+                local: local.remove(&f.entry).map(|p| p.to_string_lossy().into_owned()),
             })
             .collect())
     }
 
-    /// Cached entries of a zone, newest first (no network).
-    pub fn entries(&self, zone: String) -> Result<Vec<EntryRecord>, SzError> {
-        let me = self.core.device_id();
-        Ok(self
-            .core
-            .entries(&zone_id(&zone)?)?
-            .into_iter()
-            .map(|e: CachedEntry| EntryRecord {
-                id: e.entry_id.to_string(),
-                zone_id: e.zone_id.to_string(),
-                mine: e.source_device == me,
-                source_device: e.source_device,
-                size: e.meta.as_ref().map_or(0, |m| m.size),
-                name: e.meta.as_ref().map(|m| m.name.clone()),
-                mime: e.meta.as_ref().map(|m| m.mime.clone()),
-                kind: e.meta.as_ref().map(|m| m.kind.as_str().into()),
-                blake3: e.meta.as_ref().map(|m| m.blake3.clone()),
-                taken_at: e.meta.as_ref().and_then(|m| m.taken_at),
-                thumb: e.thumb,
-                created_at: e.created_at,
-                expires_at: e.expires_at,
-                downloaded: self.core.store().download_path(&e.entry_id).ok().flatten(),
-                own_file: self.core.store().own_file(&e.entry_id).ok().flatten(),
-                problem: e.problem,
-            })
-            .collect())
+    /// Get a file; returns where [`Phone::keep`] put it. Goes on if nobody waits for it. If it
+    /// fails, that's in [`ShareZone::transfers`], too, as soon as it had begun.
+    pub async fn download(&self, zone: String, file: String) -> Result<String> {
+        Ok(self.hub.download(uuid(&zone)?, uuid(&file)?).await?.to_string_lossy().into_owned())
+    }
+
+    /// Tell the others about files that are new or gone. Returns how many were new.
+    pub async fn publish(&self) -> Result<u32> {
+        Ok(count(self.hub.publish().await?))
+    }
+
+    /// Take a file of this phone out of its zone. It stays where it is.
+    pub async fn unshare(&self, file: String) -> Result<()> {
+        Ok(self.hub.unshare(&uuid(&file)?).await?)
+    }
+
+    /// Running and failed downloads, and questions; the latest first.
+    pub fn transfers(&self) -> Vec<TransferRecord> {
+        self.hub.transfers().into_iter().map(Into::into).collect()
+    }
+
+    /// What this phone is sending right now.
+    pub fn sending(&self) -> Vec<SendingRecord> {
+        self.hub.sending().into_iter().map(|s| SendingRecord { name: s.name, who: s.who, done: s.done, total: s.total }).collect()
+    }
+
+    /// Stop a download, or take a failed one off the list.
+    pub fn stop(&self, transfer: u64) {
+        self.hub.stop(transfer);
+    }
+
+    /// Answer a question. `false`: the other side has given up meanwhile.
+    pub fn decide(&self, transfer: u64, yes: bool) -> bool {
+        self.hub.decide(transfer, yes)
+    }
+
+    // ------------------------------------------------------------ invitations
+
+    /// Invitations from here and links that were opened here, the latest first.
+    pub fn pairings(&self) -> Vec<PairingRecord> {
+        self.hub.pairings().into_iter().map(Into::into).collect()
+    }
+
+    /// `role` is for a new person only.
+    pub async fn invite(&self, zone: String, purpose: Purpose, role: Role) -> Result<u64> {
+        let (kind, valid) = match purpose {
+            Purpose::Person => (Kind::Person(role.into()), hub::PERSON_VALID),
+            Purpose::Device => (Kind::Device, hub::DEVICE_VALID),
+            Purpose::Recover => (Kind::Recover, hub::DEVICE_VALID),
+        };
+        Ok(self.hub.invite(uuid(&zone)?, kind, valid).await?)
+    }
+
+    /// Open a link. `device`: this phone's name, if it wasn't introduced yet. `words`: the
+    /// recovery phrase, for a link for someone who lost their devices.
+    pub async fn join(&self, link: String, device: Option<String>, words: Option<String>) -> Result<u64> {
+        Ok(self.hub.join(&link, device.as_deref(), words.as_deref()).await?)
+    }
+
+    /// Both sides see the same number: let the other one in.
+    pub fn confirm_pairing(&self, id: u64) {
+        self.hub.confirm_pairing(id);
+    }
+
+    /// Say no, stop waiting, or take a finished one off the list.
+    pub fn cancel_pairing(&self, id: u64) {
+        self.hub.cancel_pairing(id);
+    }
+
+    // ------------------------------------------------------------ push
+
+    /// UnifiedPush gave this phone an address (with Web Push keys, base64url) for a zone.
+    pub async fn set_push(&self, zone: String, url: String, p256dh: String, auth: String) -> Result<()> {
+        Ok(self.hub.set_push(&uuid(&zone)?, Some(Push { url, p256dh, auth })).await?)
+    }
+
+    pub async fn clear_push(&self, zone: String) -> Result<()> {
+        Ok(self.hub.set_push(&uuid(&zone)?, None).await?)
+    }
+
+    /// Something came in by push, decrypted. The zone of whoever wants this phone to
+    /// [`ShareZone::wake`]; `None` if it's nothing of the kind.
+    pub fn knocked(&self, message: Vec<u8>) -> Option<String> {
+        self.hub.knocked(&message).map(|z| z.to_string())
     }
 
     // ------------------------------------------------------------ local index (detection workers)
 
-    pub fn scan_cursor(&self, volume: String) -> Result<Option<ScanCursor>, SzError> {
-        Ok(self.core.store().scan_cursor(&volume).map_err(CoreError::from)?.map(|(version, generation)| ScanCursor { version, generation }))
+    pub fn scan_cursor(&self, volume: String) -> Result<Option<ScanCursor>> {
+        Ok(self.hub.store.scan_cursor(&volume).map_err(other)?.map(|(version, generation)| ScanCursor { version, generation }))
     }
 
-    pub fn set_scan_cursor(&self, volume: String, version: String, generation: i64) -> Result<(), SzError> {
-        self.core.store().set_scan_cursor(&volume, &version, generation).map_err(CoreError::from)?;
-        Ok(())
+    pub fn set_scan_cursor(&self, volume: String, version: String, generation: i64) -> Result<()> {
+        self.hub.store.set_scan_cursor(&volume, &version, generation).map_err(other)
     }
 
-    pub fn record_detected(&self, file: DetectedRecord) -> Result<DetectResult, SzError> {
+    pub fn record_detected(&self, file: DetectedRecord) -> Result<DetectResult> {
         let f = DetectedFile {
             volume: file.volume,
             media_id: file.media_id,
@@ -553,91 +441,118 @@ impl ShareZone {
             taken_at: file.taken_at,
             added_at: file.added_at,
         };
-        Ok(match self.core.store().record_detected(&f).map_err(CoreError::from)? {
+        Ok(match self.hub.store.record_detected(&f).map_err(other)? {
             DetectOutcome::New(local_id) => DetectResult { local_id, is_new: true },
             DetectOutcome::Known(local_id) => DetectResult { local_id, is_new: false },
         })
     }
 
-    pub fn files_needing_hash(&self, limit: u32) -> Result<Vec<HashJob>, SzError> {
-        Ok(self
-            .core
-            .store()
-            .files_needing_hash(limit)
-            .map_err(CoreError::from)?
-            .into_iter()
-            .map(|(local_id, uri)| HashJob { local_id, uri })
-            .collect())
+    pub fn files_needing_hash(&self, limit: u32) -> Result<Vec<HashJob>> {
+        Ok(self.hub.store.files_needing_hash(limit).map_err(other)?.into_iter().map(|(local_id, uri)| HashJob { local_id, uri }).collect())
     }
 
     /// Hash the file behind `fd` (ownership passes to Rust, which closes it; Kotlin uses
     /// `ParcelFileDescriptor.detachFd()`). Returns `false` if it duplicates an indexed file.
-    pub fn set_hash_from_fd(&self, local_id: i64, fd: i32) -> Result<bool, SzError> {
-        if fd < 0 {
-            return Err(other("invalid file descriptor"));
-        }
-        // SAFETY: the caller hands over an open descriptor it no longer uses.
-        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let store = self.core.store();
-        let mime = store.local_file(local_id).map_err(CoreError::from)?.map(|f| f.file.mime).unwrap_or_default();
-        // Hashed as it will be published: without GPS data when that is asked for (M5).
-        let (h, _, stripped) = self.core.hash_local(&mime, file).map_err(other)?;
-        Ok(store.set_hash_variant(local_id, &h, stripped).map_err(CoreError::from)?)
+    pub fn set_hash_from_fd(&self, local_id: i64, fd: i32) -> Result<bool> {
+        let file = owned(fd).map_err(other)?;
+        let mime = self.hub.store.local_file(local_id).map_err(other)?.map(|f| f.file.mime).unwrap_or_default();
+        let (h, _, stripped) = self.hashed(&mime, file)?;
+        self.hub.store.set_hash_variant(local_id, &h, stripped).map_err(other)
     }
 
-    pub fn set_thumbnail(&self, local_id: i64, webp: Vec<u8>) -> Result<(), SzError> {
-        self.core.store().set_thumbnail(local_id, &webp).map_err(CoreError::from)?;
-        Ok(())
+    pub fn set_thumbnail(&self, local_id: i64, webp: Vec<u8>) -> Result<()> {
+        self.hub.store.set_thumbnail(local_id, &webp).map_err(other)
     }
 
-    pub fn mark_deleted(&self, volume: String, media_id: i64) -> Result<(), SzError> {
-        self.core.store().mark_deleted(&volume, media_id).map_err(CoreError::from)?;
-        Ok(())
+    pub fn mark_deleted(&self, volume: String, media_id: i64) -> Result<()> {
+        self.hub.store.mark_deleted(&volume, media_id).map_err(other)
     }
 
     /// Safety net: every indexed file of `volume` missing from `present` counts as deleted.
-    pub fn reconcile_volume(&self, volume: String, present: Vec<i64>) -> Result<u32, SzError> {
+    pub fn reconcile_volume(&self, volume: String, present: Vec<i64>) -> Result<u32> {
         let set: BTreeSet<i64> = present.into_iter().collect();
-        Ok(count(self.core.store().reconcile_volume(&volume, &set).map_err(CoreError::from)?))
+        Ok(count(self.hub.store.reconcile_volume(&volume, &set).map_err(other)?))
     }
 
-    /// Share-sheet target: a file the app copied into its own storage at `path`, published to
-    /// `zone` only. `thumb` is an optional WebP thumbnail.
-    pub fn add_shared_file(&self, path: String, name: String, mime: String, zone: String, thumb: Option<Vec<u8>>) -> Result<bool, SzError> {
-        let z = zone_id(&zone)?;
-        let file = std::fs::File::open(&path).map_err(other)?;
-        let (h, size, stripped) = self.core.hash_local(&mime, file).map_err(other)?;
-        let store = self.core.store();
-        if store.publishes_hash(&z, &h).map_err(CoreError::from)? {
-            return Ok(false); // already in this zone from this device: the caller drops its copy
+    /// Share-sheet target: a file the app copied into its own storage at `path`, for `zone`
+    /// only. `thumb` is an optional WebP picture. `false`: this phone shares the same there
+    /// already, and the copy isn't needed.
+    pub fn add_shared_file(&self, path: String, name: String, mime: String, zone: String, thumb: Option<Vec<u8>>) -> Result<bool> {
+        let (z, store) = (uuid(&zone)?, &self.hub.store);
+        let (h, size, stripped) = self.hashed(&mime, std::fs::File::open(&path).map_err(other)?)?;
+        let listed: HashSet<Uuid> = self.hub.files(&z).into_iter().map(|f| f.entry).collect();
+        let before = store.publications_of(&z, &h).map_err(other)?;
+        if before.iter().any(|(e, state)| state == "pending" || state == "published" && listed.contains(e)) {
+            return Ok(false);
         }
-        let now = now_ms();
-        let kind = if mime.starts_with("image/") {
-            EntryKind::Photo
-        } else if mime.starts_with("video/") {
-            EntryKind::Video
-        } else {
-            EntryKind::Other
+        let kind = match mime.split('/').next() {
+            Some("image") => EntryKind::Photo,
+            Some("video") => EntryKind::Video,
+            _ => EntryKind::Other,
         };
-        let f = DetectedFile {
-            volume: SHARED_VOLUME.into(),
-            media_id: now,
-            uri: path,
-            name,
-            size,
-            mime,
-            kind,
-            taken_at: None,
-            added_at: now,
-        };
-        let id = match store.record_detected(&f).map_err(CoreError::from)? {
-            DetectOutcome::New(id) | DetectOutcome::Known(id) => id,
-        };
+        // Any number that no other copy has.
+        let _one = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        let media_id = (Uuid::now_v7().as_u128() >> 65) as i64;
+        let f = DetectedFile { volume: SHARED_VOLUME.into(), media_id, uri: path, name, size, mime, kind, taken_at: None, added_at: now_ms() };
+        let (DetectOutcome::New(id) | DetectOutcome::Known(id)) = store.record_detected(&f).map_err(other)?;
         if let Some(t) = thumb {
-            store.set_thumbnail(id, &t).map_err(CoreError::from)?;
+            store.set_thumbnail(id, &t).map_err(other)?;
         }
-        store.set_hash_variant(id, &h, stripped).map_err(CoreError::from)?;
-        store.queue_publication(id, &z).map_err(CoreError::from)?;
+        store.set_hash_variant(id, &h, stripped).map_err(other)?;
+        store.publish_anew(id, &z).map_err(other)?;
         Ok(true)
     }
+
+    /// Delete share-sheet copies that nobody can get any more. Returns how many.
+    pub fn prune_shared_copies(&self) -> Result<u32> {
+        let _one = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0;
+        for (id, path) in self.hub.stale_copies()? {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => continue,
+                _ => self.hub.store.drop_shared_copy(id).map_err(other)?,
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+impl ShareZone {
+    /// As it will be handed out: without location data if that is asked for.
+    fn hashed(&self, mime: &str, file: std::fs::File) -> Result<(hash::Hash, u64, bool)> {
+        let strip = self.hub.strip_gps() && gps::applies_to(mime);
+        let f = std::io::BufReader::new(file);
+        let (h, size) = if strip { gps::hash_stripped(f) } else { hash::blake3_reader(f) }.map_err(other)?;
+        Ok((h, size, strip))
+    }
+
+    fn zone_record(&self, z: hub::ZoneView) -> ZoneRecord {
+        let store = &self.hub.store;
+        let push = self.hub.push(&z.id);
+        ZoneRecord {
+            id: z.id.to_string(),
+            can_share: z.can_share(),
+            owner: z.owner(),
+            publish: store.zone_publish(&z.id).unwrap_or(false),
+            auto_pull: store.auto_pull(&z.id).unwrap_or(false),
+            push: match push {
+                None => PushState::None,
+                Some((_, false)) => PushState::Fine,
+                Some((_, true)) => PushState::Outdated,
+            },
+            people: z.people.iter().map(|p| person(p, &z.here, &z.device)).collect(),
+            name: z.settings.name,
+            days: z.settings.days,
+            strip_gps: z.settings.strip_gps,
+            is_in: z.is_in,
+            leaving: z.leaving,
+            last_contact: z.last_contact,
+            problem: z.problem,
+        }
+    }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }

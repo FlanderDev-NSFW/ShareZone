@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Card
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,33 +44,29 @@ class ShareActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val sz = Core.get()
-        if (sz == null || !sz.isSignedIn()) {
-            Toast.makeText(this, "Set up ShareZone first", Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
         val uris = sharedUris(intent)
         if (uris.isEmpty()) {
             finish()
             return
         }
         lifecycleScope.launch {
-            zones = runCatching { withContext(Dispatchers.IO) { sz.zones() } }.getOrElse {
-                Toast.makeText(this@ShareActivity, "Can't reach the server", Toast.LENGTH_LONG).show()
+            val sz = Core.get()
+            if (sz == null) {
+                Toast.makeText(this@ShareActivity, "Set up ShareZone first", Toast.LENGTH_LONG).show()
                 finish()
                 return@launch
-            }.filter { it.myRole != "viewer" }
+            }
+            zones = withContext(Dispatchers.IO) { sz.zones() }.filter { it.canShare }
         }
         setContent {
             ShareZoneTheme {
                 Surface {
                     Column(Modifier.safeDrawingPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Share ${uris.size} file(s) to…", style = MaterialTheme.typography.titleLarge)
+                        Text(if (uris.size == 1) "Share a file with…" else "Share ${uris.size} files with…", style = MaterialTheme.typography.titleLarge)
                         val list = zones
                         when {
-                            list == null -> Text("Loading zones…")
-                            list.isEmpty() -> Text("You're not a member of any zone you can share to.")
+                            list == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                            list.isEmpty() -> Text("You're not in a zone that you can share with.")
                             else -> list.forEach { z ->
                                 Card(Modifier.fillMaxWidth().clickable { share(z.id, uris) }) {
                                     Text(z.name, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
@@ -95,10 +92,12 @@ class ShareActivity : ComponentActivity() {
     }
 
     private fun share(zone: String, uris: List<Uri>) {
-        val sz = Core.require()
+        val sz = Core.now() ?: return
+        // One tap is enough, and copying may take a while.
+        zones = null
         lifecycleScope.launch {
             val ok = withContext(Dispatchers.IO) {
-                val dir = File(filesDir, "shared").apply { mkdirs() }
+                val dir = File(Core.folder(this@ShareActivity), "shared").apply { mkdirs() }
                 uris.count { uri ->
                     val dest = File(dir, UUID.randomUUID().toString())
                     runCatching {
@@ -110,7 +109,7 @@ class ShareActivity : ComponentActivity() {
                         val input = contentResolver.openInputStream(uri) ?: error("provider returned no stream")
                         input.use { dest.outputStream().use { out -> it.copyTo(out) } }
                         if (!sz.addSharedFile(dest.path, name, mime, zone, MediaScanner.thumbnail(this@ShareActivity, uri))) {
-                            dest.delete() // already shared to this zone from here
+                            dest.delete() // shared there from here already
                         }
                     }.onFailure {
                         dest.delete()

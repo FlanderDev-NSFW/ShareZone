@@ -16,7 +16,7 @@ use sharezone_accountless::{
     live::Live,
     mailbox::Mailbox,
     server::{Limits, NEWS, Server, WATCHING, Watch},
-    transfer::{by_policy, Config, Online},
+    transfer::{by_path, by_policy, Config, Online},
     zone::Zone,
 };
 use sharezone_core::RequestPolicy::AlwaysAuto;
@@ -38,7 +38,7 @@ struct Dev {
 async fn live(zone: Zone) -> Dev {
     let dir = tempfile::tempdir().unwrap();
     let id = zone.key.id();
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None };
+    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None, open: by_path() };
     let (on, _asks) = Online::start(zone, cfg).await.unwrap();
     Dev { _live: on.live(), on, dir, id }
 }

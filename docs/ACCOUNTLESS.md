@@ -1,6 +1,6 @@
 # ShareZone without accounts
 
-**Status (2026-12-25): the desktop app works this way; Android, the command-line version and the admin pages still use accounts** as in [DESIGN.md](DESIGN.md). The two can't share zones with each other. The code is `crates/sharezone-accountless`; the server has both sides next to each other. Parts marked *design only* have no code yet.
+**Status (2026-12-25): the desktop app and the Android app work this way; the command-line version and the admin pages still use accounts** as in [DESIGN.md](DESIGN.md). The two can't share zones with each other. The code is `crates/sharezone-accountless`; the server has both sides next to each other. Parts marked *design only* have no code yet.
 
 ## 1. Goal
 
@@ -124,7 +124,8 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - The push service sees the sender's IP address and that this phone is woken, but not by whom or for what. ShareZone's server has no part in it.
 - The address is a member's choice, so knocks go out over HTTPS only and never follow a redirect. Otherwise a member could make others send something into their own home network.
 - A device that is set to relay only doesn't knock, since that would show its IP address to a service that another member chose. It can get files only from devices that are awake.
-- Someone who has left still knows the address. They can't read anything with it, and their knocks are ignored, but each one costs a little battery. A device notices this, even if it slept through that person's whole stay, and the app then has to ask UnifiedPush for a new address.
+- Someone who has left still knows the address. They can't read anything with it, and their knocks are ignored, but each one costs a little battery. A device notices this, even if it slept through that person's whole stay, and the app then asks UnifiedPush for a new address.
+- **On Android** each zone has a registration of its own with the push app (`Push.kt`). The app is connected while it's on screen, sends or receives something, has a question or an invitation open, or was knocked for; otherwise it says goodbye and keeps only the push addresses. After a knock it stays for 40 seconds. If Android doesn't let it start its service from the background, it tries without, and shows a notification to tap.
 
 **On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
 
@@ -177,7 +178,7 @@ Not tested: a real push service, different networks, phones, large zones, and lo
 1. ~~Zone log, mailboxes and joining as a prototype~~
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
 3. ~~Keeping zones on disk; live updates; waking phones by push; previews~~
-4. The apps: first start with a name only, zones by link or QR code, recovery phrase. ~~Desktop~~ (the old zones stay in `state.db`, which the new version neither reads nor deletes), Android, command line.
+4. The apps: first start with a name only, zones by link or QR code, recovery phrase. ~~Desktop, Android~~ (the old zones stay in `state.db`, which the new versions neither read nor delete), command line.
 5. Take out accounts, sessions, admin pages and the server's database.
 
 **Related work:** [Keyhive](https://inkandswitch.com/keyhive/notebook/02) (group keys without a server), [local-first/auth](https://github.com/local-first-web/auth), [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0), and [SimpleX](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/SIMPLEX.md) (messaging without user ids).
