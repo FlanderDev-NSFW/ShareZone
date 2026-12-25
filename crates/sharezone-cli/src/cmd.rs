@@ -2,7 +2,7 @@
 //! rest on standard error.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -616,7 +616,7 @@ impl Ctx {
         let all = self.files(&st, zone).await?;
         let (zone, f) = find_file(&all, what)?;
         if let Some(p) = &f.path {
-            println!("{}", p.display());
+            print_path(p);
             return Ok(());
         }
         let entry = f.shared.entry;
@@ -639,7 +639,7 @@ impl Ctx {
         if tty {
             eprint!("\r\x1b[K");
         }
-        println!("{}", r?.display());
+        print_path(&r?);
         self.under(None);
         Ok(())
     }
@@ -729,6 +729,11 @@ fn may_change(z: &ZoneView, p: &Person) -> Result<()> {
         bail!("{}", cant(p));
     }
     Ok(())
+}
+
+/// Exactly, for scripts; in a terminal, the name does no harm.
+fn print_path(p: &Path) {
+    if std::io::stdout().is_terminal() { println!("{}", text::path(p)) } else { println!("{}", p.display()) }
 }
 
 /// Why an owner can't do anything about someone.
