@@ -195,10 +195,15 @@ impl Loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
-        let tx = self.tx.clone();
+        let (tx, client) = (self.tx.clone(), self.client.clone());
         tokio::spawn(async move {
             daemon::stopped().await;
             let _ = tx.send(Msg::Stop);
+            // Once the terminal is gone (ssh lost the connection), reading from it never ends,
+            // and the service couldn't have the zones.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            client.close().await;
+            std::process::exit(1);
         });
         loop {
             let zone = self.app.here().map(|z| z.id);
