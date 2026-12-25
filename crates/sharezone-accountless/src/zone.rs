@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sharezone_core::{EntryMeta, store::now_ms};
 use sharezone_crypto::{DeviceKey, sealed};
-use sharezone_proto::{ZoneId, ZoneRole, b64};
+use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, ZoneRole, b64};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -14,7 +15,11 @@ use crate::{
     Error, Result,
     log::{Action, Card, Log, Op, OpId},
     mailbox::{MAX_MESSAGE, Mailbox},
+    notes::{Listing, MAX_LISTED_MS, Presence, Signed},
 };
+
+/// Files a device keeps track of at most, per device that shares them.
+const MAX_FILES: usize = 5000;
 
 /// Mailboxes to look into at most; someone in the zone could make up any number of keys.
 const MAX_BOXES: usize = 32;
@@ -25,6 +30,24 @@ enum Message {
     Ops { ops: Vec<Op> },
     /// In an earlier key's mailbox: a key op, sealed to the devices that are still here.
     Next { op: Op },
+    /// Only ever in the current key's mailbox: someone who was removed may still read others.
+    Notes {
+        #[serde(default)]
+        files: Vec<Signed<Listing>>,
+        #[serde(default)]
+        here: Vec<Signed<Presence>>,
+    },
+}
+
+/// A file that someone in the zone shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub device: DeviceId,
+    pub member: OpId,
+    pub entry: EntryId,
+    pub meta: EntryMeta,
+    pub at: i64,
+    pub until: i64,
 }
 
 struct Channel {
@@ -32,8 +55,12 @@ struct Channel {
     nr: u64,
     key: Zeroizing<[u8; 32]>,
     mailbox: Mailbox,
-    /// Ops that are in there.
-    there: BTreeSet<OpId>,
+    /// Ops and notes that are in there.
+    there: BTreeSet<String>,
+    /// How often it was read since it was found empty or new.
+    reads: u32,
+    /// This device made the key.
+    mine: bool,
 }
 
 pub struct Zone {
@@ -43,6 +70,8 @@ pub struct Zone {
     channels: BTreeMap<String, Channel>,
     /// Where to write while no key is right (someone left, and a new key isn't made yet).
     last: Option<String>,
+    files: BTreeMap<(DeviceId, EntryId), (Signed<Listing>, Listing)>,
+    here: BTreeMap<DeviceId, (Signed<Presence>, Presence)>,
 }
 
 fn key_id(zone: &ZoneId, key: &[u8; 32]) -> String {
@@ -65,7 +94,7 @@ impl Zone {
     }
 
     pub(crate) fn new(server: &str, key: DeviceKey, log: Log) -> Zone {
-        Zone { server: server.into(), key, log, channels: BTreeMap::new(), last: None }
+        Zone { server: server.into(), key, log, channels: BTreeMap::new(), last: None, files: BTreeMap::new(), here: BTreeMap::new() }
     }
 
     /// The zone key in use, if this device has it.
@@ -93,7 +122,7 @@ impl Zone {
         }
         let nr = self.channels.values().map(|c| c.nr + 1).max().unwrap_or(0);
         let mailbox = Mailbox::new(&self.server, &key);
-        self.channels.insert(id.clone(), Channel { nr, key: Zeroizing::new(key), mailbox, there: BTreeSet::new() });
+        self.channels.insert(id.clone(), Channel { nr, key: Zeroizing::new(key), mailbox, there: BTreeSet::new(), reads: 0, mine: false });
         id
     }
 
@@ -117,7 +146,9 @@ impl Zone {
         let ctx = key_context(&self.log.zone, &id);
         let sealed = self.log.state().devices().into_iter().map(|d| Ok((d.clone(), b64::encode(&sealed::seal(&d, &ctx, &key)?)))).collect::<Result<_>>()?;
         self.log.act(&self.key, Action::Key { key: id, sealed })?;
-        self.last = Some(self.learn(key));
+        let id = self.learn(key);
+        self.channels.get_mut(&id).expect("just learnt").mine = true;
+        self.last = Some(id);
         Ok(())
     }
 
@@ -131,15 +162,25 @@ impl Zone {
             let (messages, fresh) = c.mailbox.read::<Message>().await?;
             if fresh {
                 c.there.clear();
+                c.reads = 0;
             }
-            let mut ops = vec![];
+            c.reads += 1;
+            let (mut ops, mut notes) = (vec![], vec![]);
             for m in messages {
                 match m {
                     Message::Ops { ops: o } => ops.extend(o),
                     Message::Next { op } => ops.push(op),
+                    Message::Notes { files, here } => {
+                        c.there.extend(files.iter().map(Signed::id).chain(here.iter().map(Signed::id)));
+                        notes.push((files, here));
+                    }
                 }
             }
             c.there.extend(ops.iter().map(Op::id));
+            for (files, here) in notes {
+                files.into_iter().for_each(|f| self.hear_file(f));
+                here.into_iter().for_each(|h| self.hear_presence(h));
+            }
             for op in ops {
                 self.unseal(&op);
                 // One bad op doesn't spoil the others.
@@ -172,6 +213,7 @@ impl Zone {
                 rest = later;
             }
         }
+        self.tell_notes().await?;
         // Only now, so that whoever follows finds everything there. One step is enough, the next
         // mailbox leads on: those who were removed needn't see every later change.
         let Some((next, current)) = self.log.current_key().filter(|(_, k)| self.channels.contains_key(k)) else { return Ok(()) };
@@ -185,6 +227,120 @@ impl Zone {
             }
         }
         Ok(())
+    }
+
+    /// Put notes into the current mailbox that aren't there. Those of others at once if this
+    /// device made the key, so that someone new sees everything right away; otherwise only if
+    /// they are still missing the next time, or everyone would do it.
+    async fn tell_notes(&mut self) -> Result<()> {
+        let now = now_ms();
+        self.files.retain(|_, (_, l)| l.until > now);
+        let Some((current, _)) = self.current() else { return Ok(()) };
+        let (me, sharers, devices) = (self.key.id(), self.sharers(), self.log.state().devices());
+        let c = self.channels.get_mut(&current).expect("has the key");
+        let due = |author: &str| author == me || c.mine || c.reads > 1;
+        let mut files: Vec<Signed<Listing>> = self.files.values().map(|(s, _)| s).filter(|s| sharers.contains_key(&s.author) && due(&s.author) && !c.there.contains(&s.id())).cloned().collect();
+        let mut here: Vec<Signed<Presence>> = self.here.values().map(|(s, _)| s).filter(|s| devices.contains(&s.author) && due(&s.author) && !c.there.contains(&s.id())).cloned().collect();
+        while !files.is_empty() || !here.is_empty() {
+            let mut size = here.iter().map(Signed::size).sum::<usize>();
+            let n = files.iter().take_while(|f| {
+                size += f.size();
+                size < MAX_MESSAGE
+            });
+            let rest = files.split_off(n.count());
+            let ids: Vec<String> = files.iter().map(Signed::id).chain(here.iter().map(Signed::id)).collect();
+            c.mailbox.put(&Message::Notes { files, here }).await?;
+            c.there.extend(ids);
+            (files, here) = (rest, vec![]);
+        }
+        Ok(())
+    }
+
+    /// Later ones replace earlier ones; from whom they count is decided when they're used, since
+    /// the log may still change.
+    fn hear_file(&mut self, s: Signed<Listing>) {
+        let Some(l) = s.check(&self.log.zone) else { return };
+        let at = (s.author.clone(), l.entry);
+        let known = self.files.get(&at);
+        let now = now_ms();
+        if l.until <= now || l.until > now + MAX_LISTED_MS || known.is_some_and(|(_, k)| k.seq >= l.seq) {
+            return;
+        }
+        let all = (s.author.clone(), EntryId::nil())..=(s.author.clone(), EntryId::max());
+        if known.is_some() || self.files.range(all).count() < MAX_FILES {
+            self.files.insert(at, (s, l));
+        }
+    }
+
+    fn hear_presence(&mut self, s: Signed<Presence>) {
+        let Some(p) = s.check(&self.log.zone) else { return };
+        if self.here.get(&s.author).is_none_or(|(_, k)| p.seq > k.seq) {
+            self.here.insert(s.author.clone(), (s, p));
+        }
+    }
+
+    /// Devices that may share files, and whose they are.
+    fn sharers(&self) -> BTreeMap<DeviceId, OpId> {
+        let st = self.log.state();
+        let may = st.members.into_iter().filter(|(_, m)| m.role >= ZoneRole::Member);
+        may.flat_map(|(id, m)| m.devices.into_keys().map(move |d| (d, id.clone()))).collect()
+    }
+
+    /// What is shared in the zone now, newest first.
+    pub fn files(&self) -> Vec<Shared> {
+        let (now, sharers) = (now_ms(), self.sharers());
+        let mut v: Vec<Shared> = self
+            .files
+            .iter()
+            .filter(|(_, (_, l))| l.until > now)
+            .filter_map(|((device, entry), (_, l))| {
+                let (member, meta) = (sharers.get(device)?.clone(), l.file.clone()?);
+                Some(Shared { device: device.clone(), member, entry: *entry, meta, at: l.at, until: l.until })
+            })
+            .collect();
+        v.sort_by(|a, b| (b.at, &b.entry).cmp(&(a.at, &a.entry)));
+        v
+    }
+
+    fn next_seq(&self) -> i64 {
+        let me = self.key.id();
+        let last = self.files.iter().filter(|((d, _), _)| *d == me).map(|(_, (_, l))| l.seq).chain(self.here.get(&me).map(|(_, p)| p.seq)).max();
+        now_ms().max(last.unwrap_or(0) + 1)
+    }
+
+    /// List a file. The others hear of it with the next [`Zone::sync`].
+    pub fn share(&mut self, meta: EntryMeta, until: i64) -> Result<EntryId> {
+        if !self.sharers().contains_key(&self.key.id()) {
+            return Err(Error::NotAllowed);
+        }
+        let entry = Uuid::from_bytes(rand::random());
+        self.list(Listing { entry, seq: self.next_seq(), at: now_ms(), until, file: Some(meta) });
+        if self.files.contains_key(&(self.key.id(), entry)) { Ok(entry) } else { Err(Error::Invalid("listing")) }
+    }
+
+    pub fn unshare(&mut self, entry: &EntryId) {
+        if let Some((_, l)) = self.files.get(&(self.key.id(), *entry)) {
+            let l = Listing { seq: self.next_seq(), file: None, ..l.clone() };
+            self.list(l);
+        }
+    }
+
+    fn list(&mut self, l: Listing) {
+        let s = Signed::new(&self.key, &self.log.zone, &l);
+        self.hear_file(s);
+    }
+
+    /// Say how this device can be reached; `None`: not any more.
+    pub fn set_presence(&mut self, transport: Option<(String, DeviceAddr)>) {
+        let (transport, addr) = transport.unwrap_or((String::new(), DeviceAddr { relay_url: None, direct_addrs: vec![], updated_at: 0 }));
+        let p = Presence { seq: self.next_seq(), transport, addr };
+        let s = Signed::new(&self.key, &self.log.zone, &p);
+        self.hear_presence(s);
+    }
+
+    /// Where a device of the zone was last, unless it has said goodbye.
+    pub fn presence(&self, device: &str) -> Option<&Presence> {
+        self.here.get(device).map(|(_, p)| p).filter(|p| !p.transport.is_empty())
     }
 
     /// This person's ownership that reaches furthest: the one nearest to the creator's.

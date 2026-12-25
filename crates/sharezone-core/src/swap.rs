@@ -32,7 +32,7 @@ use tokio::{sync::broadcast, task::JoinSet, time::Instant};
 use crate::{
     Core, Transfers, ZoneView,
     lists::Have,
-    transfer::{endpoint_addr, read_msg_max, timed, write_msg},
+    net::{endpoint_addr, read_msg_max, timed, write_msg},
 };
 
 pub(crate) const ALPN: &[u8] = b"sharezone/list/1";

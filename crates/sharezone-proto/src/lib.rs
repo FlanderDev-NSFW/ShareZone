@@ -230,7 +230,7 @@ pub struct PushEndpointReq {
     pub auth: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DeviceAddr {
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,

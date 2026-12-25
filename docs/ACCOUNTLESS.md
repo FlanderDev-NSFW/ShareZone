@@ -93,18 +93,39 @@ Each person has a *recovery phrase*, made on the first start and shown once. Dev
 
 After losing all devices: enter the phrase on a new one, and let any member send a link. The phrase opens the recovery key, which signs in the new device and removes the old ones; membership and role stay. *The keys and ops for this work in the prototype; the link for it is design only.* Without a phrase, one is simply invited again as a new person. The creator of a zone should have it, since nobody else can restore their place.
 
-## 7. Transfers, presence and push (*design only*)
+## 7. Files
 
-- **Presence.** Devices tell each other through the mailbox how they can be reached: an encrypted, signed note with the transport address and a time. The transport key is a new one at every start and has nothing to do with the device keys, because the relay sees it.
-- **Lists.** As in DESIGN.md §14, swapped directly between devices, admitted by the zone log. Small updates can go through the mailbox, so that two devices don't have to be online at the same time; that would remove the main drawback of §14.
-- **Push.** Members know each other's push address and send the encrypted wake-up straight there. The address is changed after a removal. The push service sees the sender's IP address.
-- **Live updates.** A WebSocket for several mailboxes instead of asking again and again.
+**What devices tell each other.** Besides the log, the current key's mailbox holds two kinds of signed notes. Of several about the same thing, the author's latest counts. They never go into earlier keys' mailboxes, where someone who was removed could still read them.
+
+- *Listing:* a file's name, size, type and BLAKE3 hash, until when it's shared, or that it no longer is. So the lists reach devices that are never online at the same time, which DESIGN.md §14 can't do. Any device may pass them on, for example after the server restarted. Only listings by members and owners count. A device may have 5000 at once.
+- *Presence:* the device's transport key and addresses.
+
+**Transport keys** are random, new at every start and for every zone. The relay sees them, and with one key for all zones, someone who is in two of them could tell that it's the same person. The price is one endpoint, and one connection to the relay, per zone.
+
+**Getting a file.** The receiver calls the source directly; no server takes part. It knows the source's transport key from its signed presence. For itself, it signs both transport keys and the zone with its device key, so that the proof is of no use for any other connection. Then the source checks, in this order:
+
+1. The proof. If it's wrong, the answer is the same as for a device that isn't in the zone.
+2. Its own zone log, after looking for news on the server (at most every two seconds, for up to five seconds). If the server can't be reached, what is known has to do: devices that know each other don't need the server for a transfer.
+3. That it shares this file right now.
+4. Its user, depending on the request policy as today: own devices get files without asking, by default. After the answer, steps 2 and 3 are repeated.
+5. That the file hasn't changed since it was listed. What is in there now was never shared.
+
+Interrupted downloads continue where they stopped, and the whole file is checked against the hash. That part is the code the apps use today (`core/src/net.rs`). If the source has started again and moved, the receiver looks for its new presence and tries once more.
+
+**Relay only.** A device can send everything through the relay and leave its addresses out of its presence. Then other members don't learn its IP address.
+
+**Design only**
+- *Waking phones.* Members know each other's push address and send the encrypted wake-up straight there. The address is changed after a removal. The push service sees the sender's IP address. Until then, the source has to be running.
+- *Live updates:* a WebSocket for several mailboxes instead of asking again and again.
+- *Previews* are too large for the mailbox (8 MiB per zone key). They would come directly from the source, once it's online.
+- *The relay* has to let everyone in, or ask for the server's access code, because it can't know who belongs to the server any more.
 
 ## 8. What this doesn't hide
 
 - **From the server:** IP addresses, when a device connects, and which mailboxes it asks for over the same connection. From that, a curious operator can guess that these mailboxes belong together, and that the devices asking for the same mailbox share a zone. Separate connections and random delays blur it; Tor or a VPN hide the address.
-- **From other members:** the IP address on direct transfers. A "relay only" setting would hide it, at the cost of speed. Members also see each other's names, number of devices and all changes since the zone began.
-- **From the relay:** that two addresses exchange data, and how much.
+- **From other members:** the IP address, unless the device is set to "relay only", which costs speed. Members also see each other's names, number of devices and all changes since the zone began.
+- **From the relay:** that two addresses exchange data, and how much. Not which devices or people those are, beyond their IP addresses.
+- **From someone who was removed, until the others know:** if the server is down, a device that hasn't heard of a removal still answers. The removal takes effect there once it can reach the server.
 
 ## 9. Open points
 
@@ -123,15 +144,16 @@ After losing all devices: enter the phrase on a new one, and let any member send
 - **Agreement:** random zones, with everyone acting on what they happen to know, come out the same for any order of the ops.
 - **Removed owners:** random attacks by removed owners, on their own old state and on the full one, change nothing for the others. These runs found holes that the design on paper had: rules 5 and 6 come from them. So did three in the prototype: made-up changes that kept putting the current key out of use, viewers who couldn't add a second device, and someone who was removed and promoted at the same time, and then waited for a key in the wrong mailbox.
 - **Over a real server** (HTTP, on one machine): random zones with joining, removals, absences and restarts of the server. Everyone who is in agrees after at most two rounds, and nobody who is out has the current key.
-- **What the server has** was searched for names, ids and keys: nothing.
+- **What the server has** was searched for names, ids, keys, file names and addresses: nothing.
+- **Files:** real transfers over iroh on one machine, directly and through a real relay with direct connections turned off. Also an interrupted download that continues, damaged parts, a restart of the source, a server that is away, and a changed or withdrawn file. Strangers, a removed member, and a stolen or replayed proof are all refused.
 
-Not tested: different networks, phones, large zones, and long absences beyond the 30 days.
+Not tested: different networks, phones, large zones, and long absences beyond the 30 days. Devices keep nothing across a restart of the program yet.
 
 ## 11. The way there
 
 1. ~~Zone log, mailboxes and joining as a prototype~~
-2. Presence and transfers admitted by the zone log, next to the present ones.
-3. Lists through mailboxes and direct swapping; push.
+2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
+3. Keeping zones on disk; waking phones by push; live updates; previews.
 4. The apps: first start with a name only, zones by link or QR code, recovery phrase.
 5. Take out accounts, sessions, admin pages and the server's database.
 

@@ -7,6 +7,7 @@
 //! - [`client`]: the engine tying them together ([`Core`]).
 //! - [`events`]: the WebSocket event stream (M4).
 //! - [`lists`]: file lists kept on the devices, for servers that don't store them.
+//! - [`net`]: endpoint, framing and moving files, for every kind of transfer.
 //! - `swap`: devices handing each other those lists directly.
 //! - [`transfer`]: iroh transfers and the request flow (M4).
 
@@ -16,6 +17,7 @@ pub mod events;
 pub mod gps;
 pub mod lists;
 pub mod meta;
+pub mod net;
 pub mod store;
 mod swap;
 pub mod transfer;

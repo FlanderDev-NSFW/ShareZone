@@ -48,9 +48,8 @@ impl Mailbox {
         self.sign.id()
     }
 
-    fn request(&self, method: reqwest::Method, body: Vec<u8>) -> reqwest::RequestBuilder {
+    fn request(&self, method: reqwest::Method, since: u64, body: Vec<u8>) -> reqwest::RequestBuilder {
         let (address, time) = (self.address(), now());
-        let since = if method == reqwest::Method::GET { self.since } else { 0 };
         let signature = self.sign.sign(&request_bytes(method.as_str(), &address, since, time, &body));
         let url = format!("{}/box/{address}?since={since}", self.server);
         self.http.request(method, url).header("x-time", time).header("x-signature", b64::encode(&signature)).body(body)
@@ -58,7 +57,7 @@ impl Mailbox {
 
     pub async fn put(&self, message: &impl Serialize) -> Result<()> {
         let sealed = self.seal(message)?;
-        let r = self.request(reqwest::Method::POST, sealed).send().await?;
+        let r = self.request(reqwest::Method::POST, 0, sealed).send().await?;
         if r.status().is_success() { Ok(()) } else { Err(Error::Server(r.status().to_string())) }
     }
 
@@ -87,29 +86,34 @@ impl Mailbox {
 
     /// What is new, and whether the server has started over: then this is everything it has, and
     /// what it lost has to be put there again. Skips what can't be read.
+    ///
+    /// Remembers how far it got only at the end: if it fails or is dropped on the way, the next
+    /// one brings all of it.
     pub async fn read<T: DeserializeOwned>(&mut self) -> Result<(Vec<T>, bool)> {
         let (mut out, mut fresh) = (vec![], false);
+        let (mut since, mut run) = (self.since, self.run.clone());
         loop {
-            let r = self.request(reqwest::Method::GET, vec![]).send().await?;
+            let r = self.request(reqwest::Method::GET, since, vec![]).send().await?;
             if !r.status().is_success() {
                 return Err(Error::Server(r.status().to_string()));
             }
             let page: Page = r.json().await?;
-            if page.run != self.run {
+            if page.run != run {
                 fresh = true;
-                self.run = page.run;
+                run = page.run;
                 out.clear();
-                if self.since > 0 {
-                    self.since = 0;
+                if since > 0 {
+                    since = 0;
                     continue;
                 }
             }
             out.extend(page.items.iter().filter_map(|i| self.open(i)));
-            if page.next < self.since || (page.more && page.next == self.since) {
+            if page.next < since || (page.more && page.next == since) {
                 return Err(Error::Server("goes backwards".into()));
             }
-            self.since = page.next;
+            since = page.next;
             if !page.more {
+                (self.since, self.run) = (since, run);
                 return Ok((out, fresh));
             }
         }

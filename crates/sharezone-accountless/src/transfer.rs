@@ -1,0 +1,453 @@
+//! Files directly between two devices of a zone (docs/ACCOUNTLESS.md §7). The receiver calls the
+//! source; one connection per file:
+//!
+//! ```text
+//! R → S  Hello {v, device, proof, entry, offset}
+//! S → R  Wait*                      the source's user is being asked
+//! S → R  Ready {size} | Refuse {reason}, then the raw bytes from `offset`
+//! R → S  Outcome {ok, detail}
+//! ```
+//!
+//! No server takes part. The transport keys are random, so they say nothing about who that is:
+//! the receiver knows the source's from its signed presence, and shows with `proof` which device
+//! of the zone it is itself. The source checks that against its zone log.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock, Weak},
+    time::Duration,
+};
+
+use iroh::{
+    Endpoint, SecretKey,
+    endpoint::{Connection, Incoming, RecvStream, SendStream},
+};
+use serde::{Deserialize, Serialize};
+use sharezone_core::{
+    EntryKind, EntryMeta, RequestPolicy,
+    net::{self, Watch, endpoint_addr, read_msg_max, timed, write_msg},
+    store::now_ms,
+};
+use sharezone_crypto::{DeviceKey, hash, keys};
+use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, b64};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
+
+use crate::{
+    Error, Result,
+    log::{OpId, State},
+    notes::Presence,
+    zone::{Shared, Zone},
+};
+
+const ALPN: &[u8] = b"sharezone/file/2";
+const PROTOCOL: u32 = 2;
+const MAX_MSG: u32 = 16 * 1024;
+const PROOF: &[u8] = b"sharezone/v2/connect\0";
+const STEP: Duration = Duration::from_secs(20);
+/// How long the source's user may take to answer.
+const ASK: Duration = Duration::from_secs(120);
+/// A request makes the source look whether someone was removed, but not more often than this.
+const FRESH: Duration = Duration::from_secs(2);
+/// If the server doesn't answer by then, what's known has to do.
+const LOOK: Duration = Duration::from_secs(5);
+/// The same for a zone that isn't this one and for a device that isn't in it.
+const OUTSIDE: &str = "not in this zone";
+
+pub struct Config {
+    /// `None`: direct connections only, for tests.
+    pub relay_url: Option<String>,
+    /// Everything through the relay: slower, but other members don't learn the IP address.
+    pub relay_only: bool,
+    pub download_dir: PathBuf,
+    /// Who gets files without asking.
+    pub policy: RequestPolicy,
+}
+
+/// Someone wants a file; answer with `answer`.
+pub struct Ask {
+    pub device: DeviceId,
+    /// The names of that person's devices.
+    pub who: String,
+    pub file: String,
+    pub answer: oneshot::Sender<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    v: u32,
+    device: DeviceId,
+    #[serde(with = "b64")]
+    proof: Vec<u8>,
+    entry: EntryId,
+    offset: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Reply {
+    Wait,
+    Ready { size: u64 },
+    Refuse { reason: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Outcome {
+    ok: bool,
+    detail: Option<String>,
+}
+
+/// Only good for this zone and this pair of transport keys, both of which TLS vouches for. So
+/// it's of no use to anyone who sees it.
+fn proof(zone: &ZoneId, from: &[u8; 32], to: &[u8; 32]) -> Vec<u8> {
+    [PROOF, zone.as_bytes(), from, to].concat()
+}
+
+struct Local {
+    path: PathBuf,
+    size: u64,
+    hash: hash::Hash,
+}
+
+/// What requests are checked against; a copy, so that a slow server doesn't hold them up.
+struct Known {
+    state: State,
+    files: Vec<Shared>,
+    presence: HashMap<DeviceId, Presence>,
+}
+
+impl Known {
+    fn of(z: &Zone) -> Arc<Known> {
+        let state = z.log.state();
+        let presence = state.devices().into_iter().filter_map(|d| z.presence(&d).cloned().map(|p| (d, p))).collect();
+        Arc::new(Known { state, files: z.files(), presence })
+    }
+
+    fn person(&self, device: &str) -> Option<&OpId> {
+        self.state.members.iter().find(|(_, m)| m.devices.contains_key(device)).map(|(id, _)| id)
+    }
+}
+
+/// A zone that's in use on this device: online, serving its files and getting those of others.
+pub struct Online {
+    cfg: Config,
+    zone_id: ZoneId,
+    device: DeviceId,
+    sign: DeviceKey,
+    zone: tokio::sync::Mutex<Zone>,
+    known: RwLock<Arc<Known>>,
+    looked: Mutex<Option<Instant>>,
+    ep: Endpoint,
+    local: Mutex<HashMap<EntryId, Arc<Local>>>,
+    receiving: Mutex<HashSet<EntryId>>,
+    asks: mpsc::UnboundedSender<Ask>,
+}
+
+struct Unwatched;
+
+impl Watch for Unwatched {
+    fn moved(&self, _: u64) {}
+}
+
+struct Report<'a>(&'a (dyn Fn(u64) + Sync));
+
+impl Watch for Report<'_> {
+    fn moved(&self, done: u64) {
+        (self.0)(done)
+    }
+}
+
+/// Takes the entry off the list of running downloads, however the download ends.
+struct Receiving<'a>(&'a Online, EntryId);
+
+impl Drop for Receiving<'_> {
+    fn drop(&mut self) {
+        self.0.receiving.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl Online {
+    pub async fn start(zone: Zone, cfg: Config) -> Result<(Arc<Online>, mpsc::UnboundedReceiver<Ask>)> {
+        if cfg.relay_only && cfg.relay_url.is_none() {
+            return Err(Error::Invalid("relay only without a relay"));
+        }
+        let ep = net::bind(SecretKey::from_bytes(&rand::random()), cfg.relay_url.as_deref(), !cfg.relay_only, &[ALPN]).await.map_err(Error::Transfer)?;
+        let (asks, rx) = mpsc::unbounded_channel();
+        let this = Arc::new(Online {
+            zone_id: zone.log.zone,
+            device: zone.key.id(),
+            sign: DeviceKey::from_seed(&zone.key.seed()),
+            known: RwLock::new(Known::of(&zone)),
+            looked: Mutex::new(None),
+            zone: tokio::sync::Mutex::new(zone),
+            cfg,
+            ep: ep.clone(),
+            local: Default::default(),
+            receiving: Default::default(),
+            asks,
+        });
+        tokio::spawn(accept_loop(Arc::downgrade(&this), ep));
+        if this.cfg.relay_url.is_some() {
+            // Without it, nobody could reach this device through the relay yet.
+            let _ = tokio::time::timeout(STEP, this.ep.online()).await;
+        }
+        Ok((this, rx))
+    }
+
+    /// Bring this device and the zone up to date. To be called now and then.
+    pub async fn sync(&self) -> Result<()> {
+        let mut z = self.zone.lock().await;
+        let mut addr = net::advertised(&self.ep, self.cfg.relay_url.as_deref());
+        if self.cfg.relay_only {
+            addr.direct_addrs.clear();
+        }
+        let transport = hex::encode(self.ep.id().as_bytes());
+        let same = |a: &DeviceAddr| {
+            let set = |a: &DeviceAddr| a.direct_addrs.iter().cloned().collect::<HashSet<_>>();
+            a.relay_url == addr.relay_url && set(a) == set(&addr)
+        };
+        if !z.presence(&self.device).is_some_and(|p| p.transport == transport && same(&p.addr)) {
+            z.set_presence(Some((transport, addr)));
+        }
+        let r = z.sync().await;
+        *self.known.write().unwrap() = Known::of(&z);
+        if r.is_ok() {
+            *self.looked.lock().unwrap() = Some(Instant::now());
+        }
+        r
+    }
+
+    /// Up to date, or as good as it gets right now.
+    async fn look(&self) -> Arc<Known> {
+        if self.looked.lock().unwrap().is_none_or(|t| t.elapsed() > FRESH) {
+            match tokio::time::timeout(LOOK, self.sync()).await {
+                Ok(Ok(())) => {}
+                _ => tracing::debug!("the server can't be reached; going by what's known"),
+            }
+        }
+        self.known()
+    }
+
+    fn known(&self) -> Arc<Known> {
+        self.known.read().unwrap().clone()
+    }
+
+    /// Change something in the zone, then tell the others.
+    pub async fn change<T>(&self, f: impl FnOnce(&mut Zone) -> Result<T>) -> Result<T> {
+        let r = {
+            let mut z = self.zone.lock().await;
+            let r = f(&mut z)?;
+            *self.known.write().unwrap() = Known::of(&z);
+            r
+        };
+        self.sync().await?;
+        Ok(r)
+    }
+
+    /// What is shared in the zone, newest first, as of the last sync.
+    pub fn files(&self) -> Vec<Shared> {
+        self.known().files.clone()
+    }
+
+    /// Share a file of this device for some time.
+    pub async fn offer(&self, path: &Path, valid: Duration) -> Result<EntryId> {
+        let io = |e: std::io::Error| Error::Transfer(format!("reading the file: {}", e.kind()));
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(Error::Invalid("file name"))?;
+        let path = tokio::fs::canonicalize(path).await.map_err(io)?;
+        let (hash, size) = hashed(path.clone()).await.map_err(io)?;
+        let meta = EntryMeta { name, size, mime: "application/octet-stream".into(), kind: EntryKind::Other, blake3: hex::encode(hash), taken_at: None };
+        // As with the server's limits: a name that's too long is shortened.
+        let meta = EntryMeta::from_bytes(&meta.to_bytes()).expect("just made");
+        let entry = self.zone.lock().await.share(meta, now_ms() + valid.as_millis() as i64)?;
+        self.local.lock().unwrap().insert(entry, Arc::new(Local { path, size, hash }));
+        self.sync().await?;
+        Ok(entry)
+    }
+
+    pub async fn withdraw(&self, entry: &EntryId) -> Result<()> {
+        self.local.lock().unwrap().remove(entry);
+        self.change(|z| {
+            z.unshare(entry);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Say goodbye and give the zone back.
+    pub async fn stop(self: Arc<Self>) -> Option<Zone> {
+        {
+            let mut z = self.zone.lock().await;
+            z.set_presence(None);
+            let _ = tokio::time::timeout(LOOK, z.sync()).await;
+        }
+        self.ep.close().await;
+        // The last connections may still hold it for a moment.
+        let mut this = self;
+        for _ in 0..50 {
+            match Arc::try_unwrap(this) {
+                Ok(o) => return Some(o.zone.into_inner()),
+                Err(t) => this = t,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ getting files
+
+    /// Get a file from the device that shares it. `moved` hears how far it is.
+    pub async fn get(&self, device: &str, entry: &EntryId, moved: &(dyn Fn(u64) + Sync)) -> Result<PathBuf> {
+        let find = |k: &Known| k.files.iter().find(|f| f.device == device && f.entry == *entry).map(|f| f.meta.clone());
+        let mut known = self.known();
+        if find(&known).is_none() || !known.presence.contains_key(device) {
+            let _ = tokio::time::timeout(LOOK, self.sync()).await;
+            known = self.known();
+        }
+        let meta = find(&known).ok_or_else(|| Error::Transfer("the file is no longer shared".into()))?;
+        if !self.receiving.lock().unwrap().insert(*entry) {
+            return Err(Error::Transfer("already being downloaded".into()));
+        }
+        let _running = Receiving(self, *entry);
+        let conn = match self.connect(&known, device).await {
+            Ok(c) => c,
+            // It may have started again meanwhile and be somewhere else.
+            Err(e) => {
+                let _ = tokio::time::timeout(LOOK, self.sync()).await;
+                let now = self.known();
+                if now.presence.get(device) == known.presence.get(device) {
+                    return Err(Error::Transfer(e));
+                }
+                self.connect(&now, device).await.map_err(Error::Transfer)?
+            }
+        };
+        let r = self.fetch(&conn, entry, &meta, &Report(moved)).await;
+        conn.close(0u32.into(), b"bye");
+        r.map_err(Error::Transfer)
+    }
+
+    async fn connect(&self, known: &Known, device: &str) -> std::result::Result<Connection, String> {
+        let p = known.presence.get(device).ok_or("the other device isn't online")?;
+        let to = endpoint_addr(&p.transport, &p.addr)?;
+        timed(STEP, "connecting", async { self.ep.connect(to, ALPN).await.map_err(|e| format!("the other device can't be reached: {e}")) }).await
+    }
+
+    async fn fetch(&self, conn: &Connection, entry: &EntryId, meta: &EntryMeta, watch: &impl Watch) -> std::result::Result<PathBuf, String> {
+        // By content: the name in the listing is someone else's choice.
+        let blake3 = Some(meta.blake3.to_lowercase()).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("bad listing")?;
+        let partial = self.cfg.download_dir.join(".sharezone-partial").join(format!("{entry}-{}.part", &blake3[..16]));
+        let offset = net::resume_at(&partial, meta.size).await;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        let proof = self.sign.sign(&proof(&self.zone_id, self.ep.id().as_bytes(), conn.remote_id().as_bytes()));
+        write_msg(&mut send, &Hello { v: PROTOCOL, device: self.device.clone(), proof, entry: *entry, offset }).await?;
+        let size = loop {
+            match timed(ASK + STEP, "the answer", read_msg_max(&mut recv, MAX_MSG)).await? {
+                Reply::Wait => {}
+                Reply::Ready { size } => break size,
+                Reply::Refuse { reason } => return Err(format!("refused: {}", reason.chars().take(200).collect::<String>())),
+            }
+        };
+        if size != meta.size {
+            return Err("the file's size differs from its listing".into());
+        }
+        let r = net::receive(&mut recv, &partial, offset, size, &blake3, watch).await;
+        let r = match r {
+            Ok(()) => net::keep(&partial, &self.cfg.download_dir, &meta.name).await,
+            Err(e) => Err(e),
+        };
+        let _ = write_msg(&mut send, &Outcome { ok: r.is_ok(), detail: r.as_ref().err().cloned() }).await;
+        let _ = send.finish();
+        // Closing right away could overtake the outcome.
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        r
+    }
+
+    // ------------------------------------------------------------ giving files
+
+    async fn handle(self: Arc<Self>, incoming: Incoming) -> std::result::Result<(), String> {
+        let conn = incoming.await.map_err(|e| e.to_string())?;
+        let (mut send, mut recv) = timed(STEP, "stream", async { conn.accept_bi().await.map_err(|e| e.to_string()) }).await?;
+        let r = self.serve(&conn, &mut send, &mut recv).await;
+        if let Err(reason) = &r {
+            let _ = write_msg(&mut send, &Reply::Refuse { reason: reason.clone() }).await;
+            let _ = send.finish();
+            // The receiver closes once it has read that.
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        }
+        conn.close(0u32.into(), b"bye");
+        r
+    }
+
+    async fn serve(&self, conn: &Connection, send: &mut SendStream, recv: &mut RecvStream) -> std::result::Result<(), String> {
+        let hello: Hello = timed(STEP, "hello", read_msg_max(recv, MAX_MSG)).await?;
+        let expected = proof(&self.zone_id, conn.remote_id().as_bytes(), self.ep.id().as_bytes());
+        keys::verify(&hello.device, &expected, &hello.proof).map_err(|_| OUTSIDE)?;
+        // Someone may have been removed since the last look.
+        let known = self.look().await;
+        let person = known.person(&hello.device).ok_or(OUTSIDE)?.clone();
+        if hello.v != PROTOCOL {
+            return Err("unsupported protocol version".into());
+        }
+        let (local, name) = self.shared(&known, &hello.entry).ok_or("the file is no longer shared")?;
+        if hello.offset > local.size {
+            return Err("bad resume offset".into());
+        }
+        let ask = match self.cfg.policy {
+            RequestPolicy::AlwaysAuto => false,
+            RequestPolicy::OwnAuto => known.person(&self.device) != Some(&person),
+            RequestPolicy::AlwaysAsk => true,
+        };
+        if ask {
+            write_msg(send, &Reply::Wait).await?;
+            let who = known.state.members[&person].devices.values().cloned().collect::<Vec<_>>().join(", ");
+            let (answer, rx) = oneshot::channel();
+            self.asks.send(Ask { device: hello.device.clone(), who, file: name, answer }).map_err(|_| "nobody is there to answer")?;
+            let yes = tokio::select! {
+                a = tokio::time::timeout(ASK, rx) => matches!(a, Ok(Ok(true))),
+                _ = conn.closed() => return Err("the other device gave up".into()),
+            };
+            if !yes {
+                return Err("declined".into());
+            }
+            // That may have taken a while.
+            let known = self.look().await;
+            known.person(&hello.device).ok_or(OUTSIDE)?;
+            self.shared(&known, &hello.entry).ok_or("the file is no longer shared")?;
+        }
+        // Edited since: what's in there now was never shared.
+        let is = hashed(local.path.clone()).await.map_err(|_| "the file is gone from the other device")?;
+        if is != (local.hash, local.size) {
+            return Err("the file changed on the other device since it was shared".into());
+        }
+        let f = tokio::fs::File::open(&local.path).await.map_err(|_| "the file is gone from the other device")?;
+        write_msg(send, &Reply::Ready { size: local.size }).await?;
+        net::send(send, f, hello.offset, local.size, false, &Unwatched).await?;
+        let out: Outcome = timed(Duration::from_secs(600), "confirmation", read_msg_max(recv, MAX_MSG)).await?;
+        if !out.ok {
+            tracing::debug!("the receiver rejected the file: {:?}", out.detail);
+        }
+        Ok(())
+    }
+
+    fn shared(&self, known: &Known, entry: &EntryId) -> Option<(Arc<Local>, String)> {
+        let f = known.files.iter().find(|f| f.device == self.device && f.entry == *entry && f.until > now_ms())?;
+        Some((self.local.lock().unwrap().get(entry)?.clone(), f.meta.name.clone()))
+    }
+}
+
+async fn hashed(path: PathBuf) -> std::io::Result<(hash::Hash, u64)> {
+    tokio::task::spawn_blocking(move || hash::blake3_reader(std::io::BufReader::new(std::fs::File::open(path)?))).await.map_err(std::io::Error::other)?
+}
+
+async fn accept_loop(this: Weak<Online>, ep: Endpoint) {
+    while let Some(incoming) = ep.accept().await {
+        let Some(t) = this.upgrade() else { break };
+        tokio::spawn(async move {
+            if let Err(e) = t.handle(incoming).await {
+                tracing::debug!("request for a file: {e}");
+            }
+        });
+    }
+}

@@ -20,7 +20,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -30,26 +29,23 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey,
-    endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
+    Endpoint, SecretKey,
+    endpoint::{Connection, Incoming, RecvStream, SendStream},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sharezone_proto::{DeviceAddr, EntryId, Event, EventKind, ListedAt, RequestId, RequestInfo, RequestStatus, ZoneId};
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{Notify, oneshot, watch},
-};
+use sharezone_proto::{EntryId, Event, EventKind, ListedAt, RequestId, RequestInfo, RequestStatus, ZoneId};
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::{
     Core, CoreError, CoreResult, EntryMeta,
     api::ApiError,
+    net::{self, endpoint_addr, read_msg_max, timed, write_msg},
     store::{LocalFile, now_ms},
 };
 
 pub const ALPN: &[u8] = b"sharezone/xfer/1";
 const PROTOCOL: u32 = 1;
 const MAX_CONTROL: u32 = 16 * 1024;
-const CHUNK: usize = 256 * 1024;
 /// How long a download may sit without any sign of life (status change or bytes).
 const STALL: Duration = Duration::from_secs(180);
 /// Finished transfers stay in [`Transfers::list`] this long.
@@ -236,30 +232,8 @@ struct Outcome {
     detail: Option<String>,
 }
 
-pub(crate) async fn write_msg(s: &mut SendStream, m: &impl Serialize) -> Result<(), String> {
-    let body = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-    s.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(|e| format!("send: {e}"))?;
-    s.write_all(&body).await.map_err(|e| format!("send: {e}"))
-}
-
 async fn read_msg<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T, String> {
     read_msg_max(r, MAX_CONTROL).await
-}
-
-pub(crate) async fn read_msg_max<T: DeserializeOwned>(r: &mut RecvStream, max: u32) -> Result<T, String> {
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len).await.map_err(|e| format!("receive: {e}"))?;
-    let len = u32::from_be_bytes(len);
-    if len > max {
-        return Err("oversized control message".into());
-    }
-    let mut body = vec![0u8; len as usize];
-    r.read_exact(&mut body).await.map_err(|e| format!("receive: {e}"))?;
-    serde_json::from_slice(&body).map_err(|e| format!("bad control message: {e}"))
-}
-
-pub(crate) async fn timed<T>(d: Duration, what: &str, f: impl Future<Output = Result<T, String>>) -> Result<T, String> {
-    tokio::time::timeout(d, f).await.map_err(|_| format!("{what} timed out"))?
 }
 
 // ---------------------------------------------------------------- the engine
@@ -381,6 +355,19 @@ impl Transfers {
         self.update(id, |t| t.phase = p);
     }
 
+    fn watch<'a>(&'a self, id: &'a RequestId) -> impl net::Watch + 'a {
+        struct W<'a>(&'a Transfers, &'a RequestId);
+        impl net::Watch for W<'_> {
+            fn moved(&self, done: u64) {
+                self.0.update(self.1, |t| t.done = done);
+            }
+            fn cancelled(&self) -> bool {
+                self.0.is_cancelled(self.1)
+            }
+        }
+        W(self, id)
+    }
+
     fn is_cancelled(&self, id: &RequestId) -> bool {
         self.cancelled.lock().unwrap().contains(id)
     }
@@ -393,15 +380,7 @@ impl Transfers {
             return Ok(e.clone());
         }
         let sk = SecretKey::from_bytes(&self.core.device_key().seed());
-        let mut b = Endpoint::builder(presets::Minimal).secret_key(sk).alpns(vec![ALPN.to_vec(), crate::swap::ALPN.to_vec()]);
-        b = match &self.cfg.relay_url {
-            Some(u) => {
-                let url: RelayUrl = u.parse().map_err(|e| err(format!("relay url: {e}")))?;
-                b.relay_mode(RelayMode::Custom(RelayMap::from_iter([url])))
-            }
-            None => b.relay_mode(RelayMode::Disabled),
-        };
-        let ep = b.bind().await.map_err(|e| err(format!("starting the transfer endpoint: {e}")))?;
+        let ep = net::bind(sk, self.cfg.relay_url.as_deref(), true, &[ALPN, crate::swap::ALPN]).await.map_err(err)?;
         tokio::spawn(accept_loop(Arc::downgrade(self), ep.clone()));
         *g = Some(ep.clone());
         Ok(ep)
@@ -411,13 +390,13 @@ impl Transfers {
     /// it. Publishes again once the relay is connected and the network report is in.
     pub async fn go_online(self: &Arc<Self>) -> CoreResult<()> {
         let ep = self.endpoint().await?;
-        self.core.api().put_addr(&self.device_addr(&ep)).await?;
+        self.core.api().put_addr(&net::advertised(&ep, self.cfg.relay_url.as_deref())).await?;
         if !self.republishing.swap(true, Ordering::SeqCst) {
             let this = Arc::downgrade(self);
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(15), ep.online()).await;
                 if let Some(this) = this.upgrade() {
-                    if let Err(e) = this.core.api().put_addr(&this.device_addr(&ep)).await {
+                    if let Err(e) = this.core.api().put_addr(&net::advertised(&ep, this.cfg.relay_url.as_deref())).await {
                         tracing::debug!("republishing the address: {e}");
                     }
                     this.republishing.store(false, Ordering::SeqCst);
@@ -444,24 +423,6 @@ impl Transfers {
         self.core.swap.address_gone();
         if let Some(ep) = self.ep.lock().await.take() {
             ep.close().await;
-        }
-    }
-
-    fn device_addr(&self, ep: &Endpoint) -> DeviceAddr {
-        let a = ep.addr();
-        let mut direct: Vec<String> = a.ip_addrs().filter(|s| !is_documentation(s)).map(|s| s.to_string()).collect();
-        if self.cfg.relay_url.is_none() {
-            for s in ep.bound_sockets() {
-                let lo = if s.is_ipv4() { format!("127.0.0.1:{}", s.port()) } else { format!("[::1]:{}", s.port()) };
-                if !direct.contains(&lo) {
-                    direct.push(lo);
-                }
-            }
-        }
-        DeviceAddr {
-            relay_url: a.relay_urls().next().map(|u| u.to_string()).or_else(|| self.cfg.relay_url.clone()),
-            direct_addrs: direct,
-            updated_at: now_ms(),
         }
     }
 
@@ -679,68 +640,14 @@ impl Transfers {
 
     async fn receive(&self, id: &RequestId, p: &PendingDownload, send: &mut SendStream, recv: &mut RecvStream) -> Result<PathBuf, String> {
         let partial = self.partial_path(&p.entry);
-        let dir = partial.parent().expect("partial path has a parent");
-        tokio::fs::create_dir_all(dir).await.map_err(|e| format!("download folder: {}", e.kind()))?;
-        let mut offset = tokio::fs::metadata(&partial).await.map(|m| m.len()).unwrap_or(0);
-        if offset > p.meta.size {
-            let _ = tokio::fs::remove_file(&partial).await;
-            offset = 0;
-        }
+        let offset = net::resume_at(&partial, p.meta.size).await;
         write_msg(send, &Reply::Ready { offset }).await?;
         let header: Header = timed(Duration::from_secs(60), "header", read_msg(recv)).await?;
         if header.size != p.meta.size {
             return Err("the file's size differs from its listing".into());
         }
-        let mut f = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&partial)
-            .await
-            .map_err(|e| format!("saving: {}", e.kind()))?;
-        let mut done = offset;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut reported = done;
-        while done < header.size {
-            if self.is_cancelled(id) {
-                return Err("cancelled".into());
-            }
-            let n = match tokio::time::timeout(Duration::from_secs(60), recv.read(&mut buf)).await {
-                Err(_) => return Err("the connection stalled".into()),
-                Ok(Err(e)) => return Err(format!("connection lost: {e}")),
-                Ok(Ok(None)) => break,
-                Ok(Ok(Some(n))) => n,
-            };
-            let n = n.min((header.size - done) as usize);
-            f.write_all(&buf[..n]).await.map_err(|e| format!("saving: {}", e.kind()))?;
-            done += n as u64;
-            if done - reported >= CHUNK as u64 || done == header.size {
-                reported = done;
-                self.update(id, |t| t.done = done);
-            }
-        }
-        f.flush().await.map_err(|e| format!("saving: {}", e.kind()))?;
-        f.sync_all().await.map_err(|e| format!("saving: {}", e.kind()))?;
-        drop(f);
-        if done != header.size {
-            return Err(format!("connection lost after {done} of {} bytes", header.size));
-        }
-
-        // Check the whole file, resumed parts included.
-        let path = partial.clone();
-        let hash = tokio::task::spawn_blocking(move || {
-            let f = std::fs::File::open(&path)?;
-            sharezone_crypto::hash::blake3_reader(std::io::BufReader::new(f))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("checking: {}", e.kind()))?;
-        if hex::encode(hash.0) != p.meta.blake3.to_lowercase() || hash.1 != p.meta.size {
-            let _ = tokio::fs::remove_file(&partial).await;
-            return Err("the received file didn't match its listing and was discarded".into());
-        }
-        let target = unique_path(&self.cfg.download_dir, &safe_name(&p.meta.name));
-        tokio::fs::rename(&partial, &target).await.map_err(|e| format!("saving: {}", e.kind()))?;
-        mark_received(&target);
+        net::receive(recv, &partial, offset, p.meta.size, &p.meta.blake3, &self.watch(id)).await?;
+        let target = net::keep(&partial, &self.cfg.download_dir, &p.meta.name).await?;
         self.core.store().record_download(&p.zone, &p.entry, &target.to_string_lossy()).map_err(|e| e.to_string())?;
         Ok(target)
     }
@@ -926,7 +833,7 @@ impl Transfers {
         let opener = self.opener.clone();
         let uri = local.file.uri.clone();
         let file = tokio::task::spawn_blocking(move || opener.open(&uri)).await.map_err(|e| e.to_string())?.map_err(|e| format!("opening the file: {e}"))?;
-        let mut f = tokio::fs::File::from_std(file);
+        let f = tokio::fs::File::from_std(file);
         let len = f.metadata().await.map_err(|e| e.kind().to_string())?.len();
         if len != local.file.size {
             return Err("the file changed since it was shared".into());
@@ -935,39 +842,7 @@ impl Transfers {
             return Err("bad resume offset".into());
         }
         write_msg(&mut send, &Header { size: len }).await?;
-        let mut done = offset;
-        let mut reported = done;
-        self.update(id, |t| t.done = done);
-        if local.gps_stripped {
-            // The published variant: the head with its GPS data removed, then the rest as is.
-            let mut head = vec![0u8; crate::gps::HEAD.min(len as usize)];
-            f.read_exact(&mut head).await.map_err(|e| format!("reading the file: {}", e.kind()))?;
-            crate::gps::strip_jpeg_head(&mut head);
-            if (done as usize) < head.len() {
-                send.write_all(&head[done as usize..]).await.map_err(|e| format!("connection lost: {e}"))?;
-                done = head.len() as u64;
-            }
-        }
-        f.seek(std::io::SeekFrom::Start(done)).await.map_err(|e| e.kind().to_string())?;
-        let mut buf = vec![0u8; 64 * 1024];
-        while done < len {
-            if self.is_cancelled(id) {
-                let _ = send.reset(1u32.into());
-                return Err("cancelled".into());
-            }
-            let n = f.read(&mut buf).await.map_err(|e| format!("reading the file: {}", e.kind()))?;
-            if n == 0 {
-                return Err("the file got shorter while sending".into());
-            }
-            let n = n.min((len - done) as usize);
-            send.write_all(&buf[..n]).await.map_err(|e| format!("connection lost: {e}"))?;
-            done += n as u64;
-            if done - reported >= CHUNK as u64 || done == len {
-                reported = done;
-                self.update(id, |t| t.done = done);
-            }
-        }
-        send.finish().map_err(|e| e.to_string())?;
+        net::send(&mut send, f, offset, len, local.gps_stripped, &self.watch(id)).await?;
         // The requester hashes the whole file before answering.
         let out: Outcome = timed(Duration::from_secs(600), "confirmation", read_msg(&mut recv)).await?;
         if out.ok { Ok(()) } else { Err(out.detail.unwrap_or_else(|| "the requesting device rejected the file".into())) }
@@ -990,127 +865,5 @@ async fn close_request(core: &Core, id: &RequestId, reason: &str) {
     let detail: String = reason.chars().take(200).collect();
     if let Err(e) = core.api().request_status(id, RequestStatus::Failed, Some(detail)).await {
         tracing::debug!(request = %id, "closing the request: {e}");
-    }
-}
-
-pub(crate) fn endpoint_addr(device: &str, a: &DeviceAddr) -> Result<EndpointAddr, String> {
-    let bytes = sharezone_crypto::keys::device_id_bytes(device).map_err(|e| e.to_string())?;
-    let pk = PublicKey::from_bytes(&bytes).map_err(|e| e.to_string())?;
-    let mut addr = EndpointAddr::new(pk);
-    if let Some(u) = &a.relay_url {
-        if let Ok(u) = u.parse::<RelayUrl>() {
-            addr = addr.with_relay_url(u);
-        }
-    }
-    for d in &a.direct_addrs {
-        if let Ok(s) = d.parse::<SocketAddr>() {
-            addr = addr.with_ip_addr(s);
-        }
-    }
-    if addr.is_empty() {
-        return Err("the other device has no usable address".into());
-    }
-    Ok(addr)
-}
-
-/// VPN apps advertise documentation ranges (192.0.2.0/24, 2001:db8::/32); nobody can reach them.
-fn is_documentation(s: &SocketAddr) -> bool {
-    match s.ip() {
-        std::net::IpAddr::V4(v) => v.octets()[..3] == [192, 0, 2] || v.octets()[..3] == [198, 51, 100] || v.octets()[..3] == [203, 0, 113],
-        std::net::IpAddr::V6(v) => v.segments()[0] == 0x2001 && v.segments()[1] == 0x0db8,
-    }
-}
-
-/// A plain file name from metadata another device wrote: no folders, no hidden or empty names.
-pub fn safe_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = base.chars().map(|c| if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').to_string();
-    let name = if trimmed.is_empty() { "file".into() } else { trimmed };
-    if cfg!(windows) { windows_name(name) } else { name }
-}
-
-/// Names that Windows can't store: it drops dots and spaces at the end, and `CON`, `NUL.txt`
-/// and the like are devices.
-fn windows_name(name: String) -> String {
-    let name = name.trim_end_matches(['.', ' ']);
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
-    if name.is_empty() {
-        "file".into()
-    } else if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
-        format!("_{name}")
-    } else {
-        name.into()
-    }
-}
-
-/// Mark a received file as coming from elsewhere, as browsers do: Windows then warns before
-/// it runs a program, and Office opens documents protected. Best effort (NTFS only).
-fn mark_received(path: &Path) {
-    if cfg!(windows) {
-        let mut stream = path.as_os_str().to_owned();
-        stream.push(":Zone.Identifier");
-        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
-    }
-}
-
-/// `dir/name`, or `dir/stem (2).ext` and so on if taken.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
-    (2..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .expect("some name is free")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_from_other_devices_are_tamed() {
-        assert_eq!(safe_name("../../etc/passwd"), "passwd");
-        assert_eq!(safe_name("C:\\x\\a.jpg"), "a.jpg");
-        assert_eq!(safe_name(".bashrc"), "bashrc");
-        assert_eq!(safe_name(""), "file");
-        assert_eq!(safe_name("a\nb?.png"), "a_b_.png");
-    }
-
-    #[test]
-    fn names_windows_cannot_store() {
-        let w = |n: &str| windows_name(n.into());
-        assert_eq!(w("photo.jpg"), "photo.jpg");
-        assert_eq!(w("report. ."), "report");
-        assert_eq!(w("..."), "file");
-        assert_eq!(w("con"), "_con");
-        assert_eq!(w("NUL.tar.gz"), "_NUL.tar.gz");
-        assert_eq!(w("com1 .txt"), "_com1 .txt");
-        assert_eq!(w("COM10.txt"), "COM10.txt");
-        assert_eq!(w("console.log"), "console.log");
-    }
-
-    #[test]
-    fn taken_names_get_a_number() {
-        let d = tempfile::tempdir().unwrap();
-        assert_eq!(unique_path(d.path(), "a.jpg"), d.path().join("a.jpg"));
-        std::fs::write(d.path().join("a.jpg"), b"x").unwrap();
-        assert_eq!(unique_path(d.path(), "a.jpg"), d.path().join("a (2).jpg"));
-        std::fs::write(d.path().join("README"), b"x").unwrap();
-        assert_eq!(unique_path(d.path(), "README"), d.path().join("README (2)"));
-    }
-
-    #[test]
-    fn documentation_ranges() {
-        assert!(is_documentation(&"192.0.2.1:5".parse().unwrap()));
-        assert!(is_documentation(&"[2001:db8::1]:5".parse().unwrap()));
-        assert!(!is_documentation(&"192.168.1.2:5".parse().unwrap()));
     }
 }

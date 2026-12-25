@@ -4,13 +4,17 @@
 //! - [`log`]: who is in a zone, agreed on by its devices without a server that orders changes.
 //! - [`server`]: the blind mailbox. Knows neither people, devices nor zones.
 //! - [`mailbox`]: the devices' side of it: encrypted, padded, signed for.
+//! - [`notes`]: files that are shared, and how devices can be reached.
+//! - [`transfer`]: files directly between devices that the zone log admits.
 //! - [`zone`]: a device's copy of a zone, kept up to date through mailboxes.
 //! - [`join`]: adding a person or a device with a link or QR code.
 
 pub mod join;
 pub mod log;
 pub mod mailbox;
+pub mod notes;
 pub mod server;
+pub mod transfer;
 pub mod zone;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +27,8 @@ pub enum Error {
     LinkUsedTwice,
     #[error("the other side didn't answer in time")]
     TimedOut,
+    #[error("{0}")]
+    Transfer(String),
     #[error("server: {0}")]
     Server(String),
     #[error(transparent)]

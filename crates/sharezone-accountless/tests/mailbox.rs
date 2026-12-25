@@ -7,76 +7,18 @@ use sharezone_accountless::{
     join::{Hello, Invite, Join, Kind, Link},
     log::{Action, Body, Card, Op},
     mailbox::Mailbox,
-    server::{Limits, SIZES, Server, now, request_bytes},
+    server::{Limits, SIZES, now, request_bytes},
     zone::Zone,
 };
+use sharezone_core::store::now_ms;
 use sharezone_crypto::DeviceKey;
 use sharezone_proto::{
-    ZoneRole::{self, Member, Owner, Viewer},
+    ZoneRole::{Member, Owner, Viewer},
     b64,
 };
-use tokio::task::JoinHandle;
 
-const SOON: Duration = Duration::from_secs(20);
-
-struct Host {
-    url: String,
-    server: Server,
-    task: JoinHandle<()>,
-}
-
-async fn host_at(addr: &str, limits: Limits) -> Host {
-    let server = Server::new(limits);
-    let mut tries = 0;
-    let l = loop {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(l) => break l,
-            Err(e) if tries > 50 => panic!("{e}"),
-            Err(_) => tries += 1,
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    let url = format!("http://{}", l.local_addr().unwrap());
-    let app = server.router();
-    Host { url, server, task: tokio::spawn(async move { axum::serve(l, app).await.unwrap() }) }
-}
-
-async fn host() -> Host {
-    host_at("127.0.0.1:0", Limits::default()).await
-}
-
-fn phrase() -> DeviceKey {
-    DeviceKey::generate()
-}
-
-async fn join(by: &mut Zone, kind: Kind, name: &str, phrase: &DeviceKey) -> Zone {
-    let mut invite = Invite::new(by, kind, SOON).unwrap();
-    // As text, the way it's shown or sent.
-    let link: Link = invite.link.to_string().parse().unwrap();
-    let theirs = async {
-        let mut j = Join::start(&link, name, SOON).await.unwrap();
-        let code = j.code(&phrase.id()).await.unwrap();
-        (code, j.finish().await.unwrap())
-    };
-    let ours = async {
-        let (who, code) = invite.wait().await.unwrap();
-        assert_eq!(who, name);
-        invite.confirm(by).await.unwrap();
-        code
-    };
-    let ((theirs, zone), ours) = tokio::join!(theirs, ours);
-    assert_eq!(theirs, ours);
-    assert_eq!(theirs.len(), 6);
-    zone
-}
-
-async fn person(by: &mut Zone, role: ZoneRole, name: &str) -> Zone {
-    join(by, Kind::Person(role), name, &phrase()).await
-}
-
-fn me(z: &Zone) -> String {
-    z.log.member_of(&z.key.id()).unwrap().0
-}
+mod common;
+use common::*;
 
 /// Everyone looks again and again until nothing changes; then they have to agree.
 async fn settle(zones: &mut [&mut Zone]) {
@@ -413,16 +355,16 @@ async fn rubbish_from_a_member() {
 async fn random_zones_over_the_server() {
     let given = std::env::var("SEEDS").ok().and_then(|s| s.split_once("..").map(|(a, b)| a.parse().unwrap()..b.parse().unwrap()));
     let runs: Vec<_> = given.unwrap_or(0..8u64).map(|seed| tokio::spawn(random_run(seed))).collect();
-    let mut sum = (0, 0, 0);
+    let mut sum = (0, 0, 0, 0);
     for r in runs {
-        let (present, gone, rounds) = r.await.unwrap();
-        sum = (sum.0 + present, sum.1 + gone, sum.2.max(rounds));
+        let (present, gone, rounds, files) = r.await.unwrap();
+        sum = (sum.0 + present, sum.1 + gone, sum.2.max(rounds), sum.3 + files);
     }
-    println!("{} devices in, {} out, agreed after at most {} rounds", sum.0, sum.1, sum.2);
-    assert!(sum.0 > 8 && sum.1 > 3);
+    println!("{} devices in, {} out, {} files, agreed after at most {} rounds", sum.0, sum.1, sum.3, sum.2);
+    assert!(sum.0 > 8 && sum.1 > 3 && sum.3 > 8);
 }
 
-async fn random_run(seed: u64) -> (usize, usize, usize) {
+async fn random_run(seed: u64) -> (usize, usize, usize, usize) {
     use rand::{Rng, SeedableRng, seq::SliceRandom};
     let mut r = rand::rngs::StdRng::seed_from_u64(seed);
     let mut h = host().await;
@@ -461,6 +403,14 @@ async fn random_run(seed: u64) -> (usize, usize, usize) {
                 h.task.abort();
                 h = host_at(&addr, Limits::default()).await;
             }
+            8 | 9 => {
+                let n = zones[i].files().len();
+                let _ = zones[i].share(file(&format!("{seed}-{i}-{n}")), now_ms() + 3_600_000);
+                let own = zones[i].files().into_iter().filter(|f| f.device == zones[i].key.id()).map(|f| f.entry).collect::<Vec<_>>();
+                if let Some(e) = own.choose(&mut r).filter(|_| r.gen_bool(0.3)) {
+                    zones[i].unshare(e);
+                }
+            }
             _ => zones[i].sync().await.unwrap(),
         }
     }
@@ -475,11 +425,17 @@ async fn random_run(seed: u64) -> (usize, usize, usize) {
         let st = creator.log.state();
         let here = st.devices();
         let key = creator.current().map(|c| c.0);
-        let agree = zones.iter().filter(|z| here.contains(&z.key.id())).all(|z| z.log.state() == st && z.current().map(|c| c.0) == key);
+        let agree = zones.iter().filter(|z| here.contains(&z.key.id())).all(|z| z.log.state() == st && z.current().map(|c| c.0) == key && z.files() == creator.files());
         if key.is_some() && agree {
             let gone: Vec<&Zone> = zones.iter().filter(|z| !here.contains(&z.key.id())).collect();
             assert!(gone.iter().all(|z| z.current().map(|c| c.0) != key), "seed {seed}: someone removed has the key");
-            return (here.len(), gone.len(), rounds);
+            let files = creator.files();
+            assert!(files.iter().all(|f| here.contains(&f.device)));
+            // What the members have for themselves, all of them know.
+            for z in zones.iter().filter(|z| here.contains(&z.key.id())) {
+                assert_eq!(z.files(), files, "seed {seed}");
+            }
+            return (here.len(), gone.len(), rounds, files.len());
         }
         assert!(rounds < 12, "seed {seed}: they don't come to agree");
     }
