@@ -398,6 +398,8 @@ async fn out_of_all_zones() {
     assert!(bob.hub.leave_all().await.is_err());
     let _h = host_at(&addr, Limits::default()).await;
     bob.hub.leave_all().await.unwrap();
+    // By itself she'd look again after a pause, which grows while the server is away.
+    anna.hub.sync().await.unwrap();
     until("Bob being gone", || bobs(&anna.hub).is_none().then_some(())).await;
     bob.hub.leave_all().await.unwrap();
 }

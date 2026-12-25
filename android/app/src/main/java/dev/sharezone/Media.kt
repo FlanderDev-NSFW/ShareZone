@@ -13,6 +13,8 @@ import android.util.Log
 import android.util.Size
 import uniffi.sharezone_ffi.DetectedRecord
 import uniffi.sharezone_ffi.ShareZone
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 
 /**
@@ -43,14 +45,25 @@ object MediaScanner {
         return Access(full, partial, allFiles)
     }
 
+    private val sharing = Mutex()
+
+    /** Look for new files and tell the zones; with [gone], also for deleted ones. */
+    suspend fun share(ctx: Context, sz: ShareZone, gone: Boolean = false) = sharing.withLock {
+        scan(ctx, sz)
+        if (gone) reconcile(ctx, sz)
+        hashPending(ctx, sz)
+        val n = sz.publish()
+        if (n > 0u) Log.i(TAG, "shared $n file(s)")
+    }
+
     private fun volumes(ctx: Context): Set<String> = MediaStore.getExternalVolumeNames(ctx)
 
     /** Selection for the rows ShareZone indexes: images and videos, plus downloads with All files access. */
     private fun scope(allFiles: Boolean): String {
         val media = "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN ($TYPE_IMAGE, $TYPE_VIDEO)"
         val base = if (allFiles) "($media OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE 'Download/%')" else media
-        // Files received from other devices (Transfers.kt) are theirs, not new files of this one.
-        val notReceived = "${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '${Transfers.RECEIVED_DIR}/%'"
+        // Files received from other devices are theirs, not new files of this one.
+        val notReceived = "${MediaStore.MediaColumns.RELATIVE_PATH} NOT LIKE '${Files.RECEIVED_DIR}/%'"
         return "$base AND $notReceived AND ${MediaStore.MediaColumns.IS_PENDING} = 0" +
             if (Build.VERSION.SDK_INT >= 30) " AND ${MediaStore.MediaColumns.IS_TRASHED} = 0" else ""
     }
@@ -130,7 +143,7 @@ object MediaScanner {
         return added
     }
 
-    /** Safety net: anything indexed that MediaStore no longer has was deleted. */
+    /** Anything indexed that MediaStore no longer has was deleted. */
     fun reconcile(ctx: Context, sz: ShareZone): Int {
         val access = access(ctx)
         if (!access.media && !access.allFiles) return 0 // partial access can't tell deleted from hidden

@@ -6,7 +6,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -26,7 +29,8 @@ use crate::{
     live::Live,
     log::{MAX_NAME, Settings},
     phrase,
-    transfer::{Ask, Config, Offer, Online, Rules, Verdict, verdict},
+    transfer::{Ask, Config, Offer, Online, Opener, Rules, Sending, Verdict, by_path, verdict},
+    wake::Push,
     zone::{Me, Person, Shared, Zone},
 };
 
@@ -71,6 +75,41 @@ impl Default for Prefs {
 
 /// Asks the platform for the situation right now.
 pub type Situation = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Conditions> + Send>> + Send + Sync>;
+
+/// A finished download.
+#[derive(Debug, Clone)]
+pub struct Arrived {
+    pub zone: ZoneId,
+    pub entry: EntryId,
+    pub path: PathBuf,
+    pub meta: EntryMeta,
+    /// Whose device it came from.
+    pub who: String,
+    /// Not asked for just now, but because the user wants everything from this zone.
+    pub by_itself: bool,
+}
+
+/// Puts a finished download where it belongs, and says where that is.
+pub type Keep = Arc<dyn Fn(Arrived) -> Pin<Box<dyn Future<Output = Result<PathBuf>> + Send>> + Send + Sync>;
+
+/// What differs between the platforms.
+pub struct Platform {
+    /// Where downloads are written to.
+    pub downloads: PathBuf,
+    pub situation: Situation,
+    /// Paths of files to share may be something else than that, like Android's `content://`.
+    pub open: Opener,
+    /// `None`: finished downloads stay where they are.
+    pub keep: Option<Keep>,
+    /// `false`: nobody hears of this device before [`Hub::wake`].
+    pub awake: bool,
+}
+
+impl Platform {
+    pub fn new(downloads: PathBuf, situation: Situation) -> Platform {
+        Platform { downloads, situation, open: by_path(), keep: None, awake: true }
+    }
+}
 
 /// Something the user may want to be told while the app isn't visible.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,8 +230,8 @@ struct Open {
 pub struct Hub {
     pub store: Store,
     disk: Arc<Disk>,
-    downloads: PathBuf,
-    situation: Situation,
+    platform: Platform,
+    awake: AtomicBool,
     zones: Mutex<Vec<Arc<Open>>>,
     /// Zones on disk that can't be opened, and why.
     broken: Mutex<Vec<(ZoneId, String)>>,
@@ -259,9 +298,19 @@ fn name(typed: &str) -> Result<String> {
     }
 }
 
+/// Not a path, but something that only the platform can open. Whether it's still there would
+/// take too long to ask each time.
+fn is_address(p: &Path) -> bool {
+    p.to_str().is_some_and(|s| s.starts_with("content://"))
+}
+
 impl Hub {
     /// `folder` holds the device's data (`None`: in memory). Opens the zones in it.
     pub async fn open(folder: Option<&Path>, wrapper: Option<&dyn KeyWrapper>, downloads: PathBuf, situation: Situation) -> Result<(Arc<Hub>, mpsc::UnboundedReceiver<Event>)> {
+        Self::open_on(folder, wrapper, Platform::new(downloads, situation)).await
+    }
+
+    pub async fn open_on(folder: Option<&Path>, wrapper: Option<&dyn KeyWrapper>, platform: Platform) -> Result<(Arc<Hub>, mpsc::UnboundedReceiver<Event>)> {
         let disk = Arc::new(Disk::open(folder.map(|f| f.join("zones.db")).as_deref(), wrapper)?);
         let store = match folder.map(|f| f.join("index.db")) {
             Some(p) => {
@@ -279,8 +328,8 @@ impl Hub {
             prefs: Mutex::new(kept(&store, PREFS).unwrap_or_default()),
             store,
             disk,
-            downloads,
-            situation,
+            awake: AtomicBool::new(platform.awake),
+            platform,
             zones: Default::default(),
             broken: Default::default(),
             secret: Default::default(),
@@ -431,7 +480,7 @@ impl Hub {
             true => mine.remove(&f.entry),
             false => self.store.download_path(&f.entry).ok().flatten().map(PathBuf::from),
         };
-        files.iter().filter_map(|f| Some((f.entry, find(f).filter(|p| p.exists())?))).collect()
+        files.iter().filter_map(|f| Some((f.entry, find(f).filter(|p| is_address(p) || p.exists())?))).collect()
     }
 
     pub async fn create(self: &Arc<Self>, server: &str, zone: &str) -> Result<ZoneId> {
@@ -459,7 +508,7 @@ impl Hub {
             let hub = hub.upgrade();
             Box::pin(async move {
                 let Some(hub) = hub else { return Verdict::Refuse("shutting down".into()) };
-                let (p, now) = (hub.prefs(), (hub.situation)().await);
+                let (p, now) = (hub.prefs(), (hub.platform.situation)().await);
                 if p.wifi_only && now.metered {
                     Verdict::Refuse("the other device doesn't send on a metered connection".into())
                 } else if p.pause_on_low_battery && now.low_battery {
@@ -470,14 +519,21 @@ impl Hub {
             })
         });
         let relay_url = relay_of(&z.server);
-        let cfg = Config { relay_only: self.prefs().relay_only && relay_url.is_some(), relay_url, download_dir: self.downloads.clone(), rules, disk: Some(self.disk.clone()) };
+        let cfg = Config { relay_only: self.prefs().relay_only && relay_url.is_some(), relay_url, download_dir: self.platform.downloads.clone(), rules, disk: Some(self.disk.clone()), open: self.platform.open.clone() };
         let (on, asks) = Online::start(z, cfg).await?;
-        let o = Arc::new(Open { live: Mutex::new(Some(on.live())), on, pull: Notify::new(), tasks: Default::default() });
+        let o = Arc::new(Open { live: Mutex::new(self.awake.load(Relaxed).then(|| on.live())), on, pull: Notify::new(), tasks: Default::default() });
         {
             let mut t = lock(&o.tasks);
             t.spawn(answer(Arc::downgrade(self), o.on.zone_id(), asks));
             t.spawn(follow(Arc::downgrade(self), Arc::downgrade(&o)));
             t.spawn(pull(Arc::downgrade(self), Arc::downgrade(&o)));
+            let (hub, mut sending) = (Arc::downgrade(self), o.on.sending());
+            t.spawn(async move {
+                while sending.changed().await.is_ok() {
+                    let Some(h) = hub.upgrade() else { return };
+                    h.progress.send_replace(());
+                }
+            });
         }
         lock(&self.zones).push(o);
         Ok(())
@@ -502,17 +558,46 @@ impl Hub {
         self.close_zones().await;
     }
 
-    /// Before the computer sleeps.
+    /// Before the computer sleeps, or the app isn't needed any more for now. Whoever has this
+    /// device's [`Push`] can still wake it.
     pub async fn sleep(&self) {
+        self.awake.store(false, Relaxed);
         let all = self.all();
         all.iter().for_each(|o| drop(lock(&o.live).take()));
         futures_util::future::join_all(all.iter().map(|o| o.on.goodbye())).await;
     }
 
+    /// Also after the network changed, where the system doesn't tell programs by itself.
     pub fn wake(&self) {
+        self.awake.store(true, Relaxed);
         for o in self.all() {
             *lock(&o.live) = Some(o.on.live());
+            o.pull.notify_one();
+            tokio::spawn(async move { o.on.endpoint().network_change().await });
         }
+    }
+
+    /// Where this device can be woken for a zone, and whether it should get a new address
+    /// because someone who knows this one has left. [`Hub::news`] tells of that.
+    pub fn push(&self, zone: &ZoneId) -> Option<(Push, bool)> {
+        self.open_one(zone).ok()?.on.push()
+    }
+
+    /// Each zone should have its own address: people in two of them needn't know that it's the
+    /// same device.
+    pub async fn set_push(&self, zone: &ZoneId, push: Option<Push>) -> Result<()> {
+        let o = self.open_one(zone)?;
+        match o.on.set_push(push).await {
+            // Told with the next contact.
+            Err(Error::Server(_)) => Ok(()),
+            r => r,
+        }
+    }
+
+    /// Something came in at a push address. Is it someone who wants this device to
+    /// [`Hub::wake`]? Returns the zone they are in.
+    pub fn knocked(&self, message: &[u8]) -> Option<ZoneId> {
+        self.all().iter().find(|o| o.on.is_in() && o.on.knocked(message)).map(|o| o.on.zone_id())
     }
 
     /// Look for news in all zones now.
@@ -684,11 +769,30 @@ impl Hub {
         Ok(())
     }
 
+    /// Copies that were made only to share them (in [`SHARED_VOLUME`]) and that nobody can get
+    /// any more: their number for [`Store::drop_shared_copy`], and where they are.
+    pub fn stale_copies(&self) -> Result<Vec<(i64, PathBuf)>> {
+        // Nothing is known about zones that can't be opened.
+        if !self.broken().is_empty() {
+            return Ok(vec![]);
+        }
+        let mine = |o: &Arc<Open>| o.on.files().into_iter().filter(|f| f.device == *o.on.device()).map(|f| f.entry).collect::<Vec<_>>();
+        let listed: HashSet<EntryId> = self.all().iter().flat_map(mine).collect();
+        let copies = stored(self.store.shared_copies())?;
+        let needed = |(entry, state): &(EntryId, String)| state == "pending" || state == "published" && listed.contains(entry);
+        Ok(copies.into_iter().filter(|(.., p)| !p.iter().any(needed)).map(|(id, path, _)| (id, path.into())).collect())
+    }
+
     // ------------------------------------------------------------ transfers
 
     /// Running and failed downloads, and questions; the latest first.
     pub fn transfers(&self) -> Vec<Transfer> {
         lock(&self.transfers).values().rev().map(|(t, _)| t.clone()).collect()
+    }
+
+    /// Files on their way from this device to others; [`Hub::progress`] tells of them, too.
+    pub fn sending(&self) -> Vec<Sending> {
+        self.all().iter().flat_map(|o| o.on.sending().borrow().values().cloned().collect::<Vec<_>>()).collect()
     }
 
     fn step(&self, id: u64, f: impl FnOnce(&mut Transfer)) {
@@ -708,13 +812,13 @@ impl Hub {
         let hub = self.clone();
         async move {
             let (tx, rx) = oneshot::channel();
-            hub.begin(zone, entry, tx)?;
+            hub.begin(zone, entry, false, tx)?;
             drop(hub);
             rx.await.unwrap_or(Err(Error::Transfer("stopped".into())))
         }
     }
 
-    fn begin(self: &Arc<Self>, zone: ZoneId, entry: EntryId, tx: oneshot::Sender<Result<PathBuf>>) -> Result<()> {
+    fn begin(self: &Arc<Self>, zone: ZoneId, entry: EntryId, by_itself: bool, tx: oneshot::Sender<Result<PathBuf>>) -> Result<()> {
         let o = self.open_one(&zone)?;
         let f = o.on.files().into_iter().find(|f| f.entry == entry).ok_or_else(|| Error::Transfer("the file is no longer shared".into()))?;
         let who = self.view(&o).whose(&f.device);
@@ -726,14 +830,17 @@ impl Hub {
             }
             // An earlier try that failed.
             all.retain(|_, (t, _)| t.entry != entry || t.phase == Phase::Question);
-            let t = Transfer { id, zone, entry, name: f.meta.name.clone(), who, phase: Phase::Asking, done: 0, total: f.meta.size };
+            let t = Transfer { id, zone, entry, name: f.meta.name.clone(), who: who.clone(), phase: Phase::Asking, done: 0, total: f.meta.size };
             all.insert(id, (t, Control::None));
         }
         let hub = self.clone();
         let task = tokio::spawn(async move {
             let _ = hub.store.record_pull_attempt(&entry);
             let moved = |done| hub.step(id, |t| (t.phase, t.done) = (Phase::Moving, done));
-            let r = o.on.get(&f.device, &entry, &moved).await;
+            let mut r = o.on.get(&f.device, &entry, &moved).await;
+            if let (Ok(path), Some(keep)) = (&r, &hub.platform.keep) {
+                r = keep(Arrived { zone, entry, path: path.clone(), meta: f.meta, who, by_itself }).await;
+            }
             match &r {
                 Ok(path) => {
                     if let Err(e) = hub.store.record_download(&zone, &entry, &path.to_string_lossy()) {
@@ -989,8 +1096,19 @@ impl Hub {
         }
     }
 
+    /// Download now what the user wants to have by itself; otherwise that happens in the
+    /// background while this device is awake.
+    pub async fn pull(self: &Arc<Self>) {
+        for o in self.all() {
+            self.auto_pull(&o).await;
+        }
+    }
+
     /// Download what the user wants to have by itself, one after the other.
     async fn auto_pull(self: &Arc<Self>, o: &Open) {
+        if !self.awake.load(Relaxed) {
+            return;
+        }
         let (on, zone) = (&o.on, o.on.zone_id());
         let mut files = on.files();
         files.reverse();
@@ -999,12 +1117,16 @@ impl Hub {
             if f.device == *on.device() || !on.here().contains(&f.device) || !self.store.should_pull(&zone, &f.entry, f.at).unwrap_or(false) {
                 continue;
             }
-            let (p, now) = (self.prefs(), (self.situation)().await);
+            let (p, now) = (self.prefs(), (self.platform.situation)().await);
             if (p.wifi_only && now.metered) || (p.pause_on_low_battery && now.low_battery) {
                 return;
             }
-            match self.download(zone, f.entry).await {
-                Ok(_) => tracing::info!("received a file by itself"),
+            let (tx, rx) = oneshot::channel();
+            match self.begin(zone, f.entry, true, tx).map(|()| rx) {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(_)) => tracing::info!("received a file by itself"),
+                    r => tracing::info!("receiving a file by itself: {r:?}"),
+                },
                 Err(e) => tracing::info!("receiving a file by itself: {e}"),
             }
         }

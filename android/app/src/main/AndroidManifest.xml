@@ -49,6 +49,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Links from someone's invitation, tapped or scanned with the camera app. The app
+                 shows what they do and asks before it joins. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="sharezone" />
+            </intent-filter>
         </activity>
 
         <!-- Share-sheet target: publish a file to a zone you pick. -->
@@ -69,7 +77,7 @@
             </intent-filter>
         </activity>
 
-        <!-- UnifiedPush (ntfy) wakes the app when a device requests a file. -->
+        <!-- UnifiedPush (ntfy) wakes the app when someone wants a file. -->
         <service android:name=".SzPushService" android:exported="false">
             <intent-filter>
                 <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />

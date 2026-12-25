@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -53,6 +55,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -84,8 +87,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import uniffi.sharezone_ffi.EntryRecord
+import uniffi.sharezone_ffi.FileRecord
+import uniffi.sharezone_ffi.Phase
 import uniffi.sharezone_ffi.TransferRecord
+import uniffi.sharezone_ffi.ZoneRecord
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
@@ -94,28 +99,28 @@ import kotlin.math.max
 
 /** What can be done with a file; the view model does it. */
 class FileActions(
-    val download: (EntryRecord) -> Unit = {},
+    val download: (FileRecord) -> Unit = {},
     val stop: (TransferRecord) -> Unit = {},
-    val open: (EntryRecord) -> Unit = {},
-    val share: (EntryRecord) -> Unit = {},
+    val open: (FileRecord) -> Unit = {},
+    val share: (FileRecord) -> Unit = {},
+    val unshare: (FileRecord) -> Unit = {},
 )
 
-/** The file on this phone, for showing it here: a content URI, or a path in the app's storage. */
-fun EntryRecord.localFile(): String? = downloaded ?: ownFile
+/** The file on this phone, if other apps can be given access to it; `local` may also be a path in the app's storage. */
+fun FileRecord.sharedUri(): String? = local?.takeIf { it.startsWith("content://") }
 
-/** The file on this phone, if other apps can be given access to it. */
-fun EntryRecord.sharedUri(): String? = localFile()?.takeIf { it.startsWith("content://") }
+/** The latest download of this file, if any. */
+fun List<TransferRecord>.of(e: FileRecord) = firstOrNull { it.fileId == e.id && it.phase != Phase.Question }
 
-/** The latest transfer of this entry to this phone, if any. */
-fun List<TransferRecord>.of(e: EntryRecord) = firstOrNull { it.entryId == e.id && it.direction == "receive" }
+private val TransferRecord.failed get() = phase is Phase.Failed
 
-fun kindText(e: EntryRecord): String = when (e.kind) {
+fun kindText(e: FileRecord): String = when (e.kind) {
     "photo" -> "Photo"
     "video" -> "Video"
     "screenshot" -> "Screenshot"
     "screen_recording" -> "Screen recording"
     else -> {
-        val name = e.name.orEmpty()
+        val name = e.name
         val dot = name.lastIndexOf('.')
         if (dot > 0 && name.length - dot - 1 in 1..5) "${name.substring(dot + 1).uppercase()} file" else "File"
     }
@@ -133,17 +138,25 @@ fun leftText(expiresAt: Long, now: Long = System.currentTimeMillis()): String {
 private fun dateText(ctx: Context, ms: Long) =
     DateUtils.formatDateTime(ctx, ms, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR or DateUtils.FORMAT_ABBREV_ALL)
 
-private fun fromText(e: EntryRecord, names: Map<String, String>) =
-    if (e.mine) "this phone" else names[e.sourceDevice]?.ifBlank { null } ?: "another device"
+fun agoText(at: Long): String = if (System.currentTimeMillis() - at < 60_000) "just now" else DateUtils.getRelativeTimeSpanString(at).toString()
+
+private fun fromText(e: FileRecord) = if (e.mine) "this phone" else e.from + if (e.here) "" else ", not active"
+
+/** The files of a zone, below what there is to say about it. */
+fun LazyListScope.zoneItems(z: ZoneRecord, files: List<FileRecord>, transfers: List<TransferRecord>, actions: FileActions, does: Actions, onView: (String) -> Unit) {
+    item { ZoneHead(z, does) }
+    if (files.isEmpty() && z.isIn) item { Text(emptyText(z), Modifier.padding(vertical = 16.dp)) }
+    items(files, key = { it.id }) { f -> FileRow(f, transfers.of(f), actions) { onView(f.id) } }
+}
 
 @Composable
-private fun rememberThumb(e: EntryRecord) = remember(e.id, e.thumb != null) { e.thumb?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
+private fun rememberThumb(e: FileRecord) = remember(e.id, e.thumb != null) { e.thumb?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
 
 @Composable
-fun FileRow(e: EntryRecord, t: TransferRecord?, names: Map<String, String>, actions: FileActions, onView: () -> Unit) {
+fun FileRow(e: FileRecord, t: TransferRecord?, actions: FileActions, onView: () -> Unit) {
     val ctx = LocalContext.current
     val thumb = rememberThumb(e)
-    val name = e.name ?: "?"
+    val name = e.name
     Card(Modifier.fillMaxWidth()) {
         Row(Modifier.clickable(onClickLabel = "View", onClick = onView).padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Surface(Modifier.size(72.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small) {
@@ -153,15 +166,15 @@ fun FileRow(e: EntryRecord, t: TransferRecord?, names: Map<String, String>, acti
             Column(Modifier.weight(1f)) {
                 Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleSmall)
                 Text("${kindText(e)} · ${Formatter.formatShortFileSize(ctx, e.size.toLong())}", maxLines = 1, style = MaterialTheme.typography.bodySmall)
-                if (t != null && !t.isFinal()) TransferProgress(t)
+                if (t != null && !t.failed) TransferProgress(t)
                 else {
-                    Text("${fromText(e, names)} · ${DateUtils.getRelativeTimeSpanString(e.createdAt)}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                    if (t?.phase == "failed" && e.localFile() == null) Text("Download failed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    else Text(leftText(e.expiresAt), maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                    Text(fromText(e), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    if (t?.failed == true && e.local == null) Text("Download failed", maxLines = 1, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    else Text("${agoText(e.sharedAt)} · ${leftText(e.expiresAt)}", maxLines = 1, style = MaterialTheme.typography.bodySmall)
                 }
             }
             when {
-                t != null && !t.isFinal() -> RowButton(R.drawable.ic_close, "Stop downloading $name") { actions.stop(t) }
+                t != null && !t.failed -> RowButton(R.drawable.ic_close, "Stop downloading $name") { actions.stop(t) }
                 e.sharedUri() != null -> RowButton(R.drawable.ic_open, "Open $name") { actions.open(e) }
                 !e.mine -> RowButton(R.drawable.ic_download, "Download $name") { actions.download(e) }
             }
@@ -176,11 +189,11 @@ private fun RowButton(@DrawableRes icon: Int, what: String, onClick: () -> Unit)
 @Composable
 private fun TransferProgress(t: TransferRecord) {
     val ctx = LocalContext.current
-    if (t.phase == "transferring" && t.total > 0uL) {
+    if (t.phase == Phase.Moving && t.total > 0uL) {
         Text("${Formatter.formatShortFileSize(ctx, t.done.toLong())} of ${Formatter.formatShortFileSize(ctx, t.total.toLong())}", style = MaterialTheme.typography.bodySmall)
         LinearProgressIndicator(progress = { (t.done.toDouble() / t.total.toDouble()).toFloat() }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
     } else {
-        Text(t.detail ?: "Asking the other device…", maxLines = 2, style = MaterialTheme.typography.bodySmall)
+        Text("Asking the other device…", maxLines = 1, style = MaterialTheme.typography.bodySmall)
         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
     }
 }
@@ -219,9 +232,8 @@ private sealed interface Picture {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Gallery(
-    entries: List<EntryRecord>,
+    entries: List<FileRecord>,
     transfers: List<TransferRecord>,
-    names: Map<String, String>,
     current: String,
     actions: FileActions,
     onTurn: (String) -> Unit,
@@ -273,7 +285,7 @@ fun Gallery(
                     Row(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.6f)).statusBarsPadding().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClose) { Icon(painterResource(R.drawable.ic_close), "Close") }
                         Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                            Text(e.name ?: "?", maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleSmall)
+                            Text(e.name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.titleSmall)
                             Text("${pager.currentPage + 1} of ${entries.size}", style = MaterialTheme.typography.bodySmall)
                         }
                         if (e.sharedUri() != null) IconButton({ actions.share(e) }) { Icon(painterResource(R.drawable.ic_share), "Send to another app") }
@@ -286,14 +298,14 @@ fun Gallery(
                 }
             }
             if (info) entries.getOrNull(pager.currentPage)?.let { e ->
-                ModalBottomSheet(onDismissRequest = { info = false }) { Details(e, names) }
+                ModalBottomSheet(onDismissRequest = { info = false }) { Details(e) }
             }
         }
     }
 }
 
 @Composable
-private fun GalleryActions(e: EntryRecord, t: TransferRecord?, actions: FileActions) {
+private fun GalleryActions(e: FileRecord, t: TransferRecord?, actions: FileActions) {
     val ctx = LocalContext.current
     val size = Formatter.formatShortFileSize(ctx, e.size.toLong())
     Row(
@@ -303,34 +315,35 @@ private fun GalleryActions(e: EntryRecord, t: TransferRecord?, actions: FileActi
     ) {
         Box(Modifier.weight(1f)) {
             when {
-                t != null && !t.isFinal() -> Column { TransferProgress(t) }
-                t?.phase == "failed" && e.localFile() == null -> Text("Download failed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                e.localFile() != null -> Text(if (e.mime.orEmpty().startsWith("video/")) "A frame of the video. Open plays it." else "On this phone", style = MaterialTheme.typography.bodySmall)
+                t != null && !t.failed -> Column { TransferProgress(t) }
+                t?.failed == true && e.local == null -> Text((t.phase as Phase.Failed).why, maxLines = 3, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                e.local != null -> Text(if (e.mime.startsWith("video/")) "A frame of the video. Open plays it." else "On this phone", style = MaterialTheme.typography.bodySmall)
                 e.mine -> Text("No longer on this phone", style = MaterialTheme.typography.bodySmall)
                 e.thumb != null -> Text("Small preview. Download it to see it in full.", style = MaterialTheme.typography.bodySmall)
                 else -> Text("No preview", style = MaterialTheme.typography.bodySmall)
             }
         }
+        if (e.mine) TextButton({ actions.unshare(e) }) { Text("Stop sharing") }
         when {
-            t != null && !t.isFinal() -> OutlinedButton({ actions.stop(t) }) { Text("Stop") }
+            t != null && !t.failed -> OutlinedButton({ actions.stop(t) }) { Text("Stop") }
             e.sharedUri() != null -> OutlinedButton({ actions.open(e) }) { Text("Open") }
-            !e.mine && e.localFile() == null -> Button({ actions.download(e) }) { Text(if (t?.phase == "failed") "Try again" else "Download ($size)") }
+            !e.mine && e.local == null -> Button({ actions.download(e) }) { Text(if (t?.failed == true) "Try again" else "Download ($size)") }
         }
     }
 }
 
 @Composable
-private fun Details(e: EntryRecord, names: Map<String, String>) {
+private fun Details(e: FileRecord) {
     val ctx = LocalContext.current
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         listOfNotNull(
-            "Name" to (e.name ?: "?"),
-            "Kind" to "${kindText(e)} · ${e.mime ?: "unknown type"}",
+            "Name" to e.name,
+            "Kind" to "${kindText(e)} · ${e.mime}",
             "Size" to Formatter.formatFileSize(ctx, e.size.toLong()),
             e.takenAt?.let { "Taken" to dateText(ctx, it) },
-            "Shared" to "${dateText(ctx, e.createdAt)} from ${fromText(e, names)}",
+            "Shared" to "${dateText(ctx, e.sharedAt)} from ${if (e.mine) "this phone" else e.from}",
             "Expires" to dateText(ctx, e.expiresAt),
-            if (e.downloaded != null) "On this phone" to Transfers.RECEIVED_DIR else null,
+            if (!e.mine && e.local != null) "On this phone" to Files.RECEIVED_DIR else null,
         ).forEach { (k, v) ->
             Column {
                 Text(k, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -342,11 +355,11 @@ private fun Details(e: EntryRecord, names: Map<String, String>) {
 
 /** One file in the gallery, zoomable. */
 @Composable
-private fun Page(e: EntryRecord, active: Boolean, onTap: () -> Unit, onZoomed: (Boolean) -> Unit) {
+private fun Page(e: FileRecord, active: Boolean, onTap: () -> Unit, onZoomed: (Boolean) -> Unit) {
     val ctx = LocalContext.current
-    val file = e.localFile()
+    val file = e.local
     val picture by produceState(if (file == null) Picture.None else Picture.Loading, e.id, file) {
-        value = if (file == null) Picture.None else withContext(Dispatchers.IO) { loadPicture(ctx, file, e.mime.orEmpty())?.let { Picture.Ready(it) } ?: Picture.None }
+        value = if (file == null) Picture.None else withContext(Dispatchers.IO) { loadPicture(ctx, file, e.mime)?.let { Picture.Ready(it) } ?: Picture.None }
     }
     val thumb = rememberThumb(e)
     var scale by remember { mutableFloatStateOf(1f) }

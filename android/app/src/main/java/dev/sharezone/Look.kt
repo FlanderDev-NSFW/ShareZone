@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 enum class Theme(val label: String) { System("System"), Light("Light"), Dark("Dark") }
 
-/** Light or dark. Kept apart from the account's settings: signing out doesn't change it. */
+/** Light or dark. Kept apart from the zones' data: removing that doesn't change it. */
 object Look {
     private const val PREFS = "look"
     val theme = MutableStateFlow(Theme.System)

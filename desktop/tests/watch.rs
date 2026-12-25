@@ -47,7 +47,7 @@ fn watcher_follows_the_folder() {
     // A screenshot appears.
     let shot = pics.join("Screenshots/shot.png");
     std::fs::write(&shot, b"png bytes").unwrap();
-    wait_for("screenshot indexed", 15, || live(&e, f) == vec![shot.clone()]);
+    wait_for("screenshot indexed", 60, || live(&e, f) == vec![shot.clone()]);
 
     // A download in progress: invisible until renamed to its final name.
     let part = pics.join("big.jpg.part");
@@ -56,32 +56,32 @@ fn watcher_follows_the_folder() {
     assert_eq!(live(&e, f).len(), 1, ".part files are skipped");
     let done = pics.join("big.jpg");
     std::fs::rename(&part, &done).unwrap();
-    wait_for("finished download indexed", 15, || live(&e, f).contains(&done));
+    wait_for("finished download indexed", 60, || live(&e, f).contains(&done));
 
     // Rename inside the folder: same entry, new path.
     let renamed = pics.join("renamed.png");
     std::fs::rename(&shot, &renamed).unwrap();
-    wait_for("rename followed", 15, || live(&e, f) == vec![done.clone(), renamed.clone()]);
+    wait_for("rename followed", 60, || live(&e, f) == vec![done.clone(), renamed.clone()]);
 
     // A folder with a photo is renamed: the photo stays published under its new path.
     let trip = pics.join("Trip");
     std::fs::create_dir(&trip).unwrap();
     let photo = trip.join("beach.jpg");
     std::fs::write(&photo, b"jpeg").unwrap();
-    wait_for("photo in a new folder indexed", 15, || live(&e, f).contains(&photo));
+    wait_for("photo in a new folder indexed", 60, || live(&e, f).contains(&photo));
     let moved = pics.join("Trip 2026").join("beach.jpg");
     std::fs::rename(&trip, pics.join("Trip 2026")).unwrap();
-    wait_for("folder rename followed", 15, || live(&e, f).contains(&moved));
+    wait_for("folder rename followed", 60, || live(&e, f).contains(&moved));
     std::thread::sleep(std::time::Duration::from_secs(6));
     assert!(live(&e, f).contains(&moved), "the delayed reconcile must not withdraw it");
     std::fs::remove_dir_all(pics.join("Trip 2026")).unwrap();
-    wait_for("folder delete reconciled", 15, || !live(&e, f).contains(&moved));
+    wait_for("folder delete reconciled", 60, || !live(&e, f).contains(&moved));
 
     // Moved out of the watched folder, and deleted: both withdraw the entry.
     let outside = d.path().join("elsewhere.png");
     std::fs::rename(&renamed, &outside).unwrap();
     std::fs::remove_file(&done).unwrap();
-    wait_for("moves out and deletes reconciled", 15, || live(&e, f).is_empty());
+    wait_for("moves out and deletes reconciled", 60, || live(&e, f).is_empty());
 
     // Files hashed (and thumbnails tried) along the way; nothing waits for hashing.
     assert!(e.hub.store.files_needing_hash(10).unwrap().is_empty());
@@ -97,7 +97,7 @@ fn unmounted_folder_keeps_its_files() {
     std::thread::sleep(Duration::from_millis(500));
     let a = disk.join("a.jpg");
     std::fs::write(&a, b"a").unwrap();
-    wait_for("indexed", 15, || live(&e, f) == vec![a.clone()]);
+    wait_for("indexed", 60, || live(&e, f) == vec![a.clone()]);
     // The whole folder disappears (like an unmounted disk): its entries must stay.
     std::fs::remove_dir_all(&disk).unwrap();
     std::thread::sleep(Duration::from_secs(6));

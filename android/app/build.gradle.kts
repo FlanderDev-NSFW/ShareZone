@@ -57,6 +57,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     testOptions.unitTests.isIncludeAndroidResources = true
+    // CoreTest runs the app on the real Rust core. It needs the core built for this computer
+    // (-Psz.ffi=<folder of libsharezone_ffi.so>) and a server to start (-Psz.server=<program>).
+    testOptions.unitTests.all { t ->
+        listOf("sz.ffi", "sz.server").forEach { k -> findProperty(k)?.let { t.systemProperty(k, it) } }
+        // The JNA of the app has no native part for computers, but Gradle's own has.
+        val jna = gradle.gradleHomeDir?.resolve("lib/plugins")?.listFiles { f -> f.name.matches(Regex("jna-5[.0-9]*jar")) }.orEmpty()
+        if (hasProperty("sz.ffi")) t.doFirst { t.classpath = files(*jna) + t.classpath }
+    }
     packaging {
         // cargo-ndk output only; nothing else ships native code.
         jniLibs.useLegacyPackaging = false

@@ -1,7 +1,6 @@
-//! Entry metadata: the plaintext inside an entry's encrypted `meta_ct` (DESIGN.md §5.4).
+//! What a zone's list says about a file.
 
 use serde::{Deserialize, Serialize};
-use sharezone_proto::limits::MAX_META_CT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,18 +54,11 @@ pub struct EntryMeta {
 pub const MAX_NAME_CHARS: usize = 255;
 
 impl EntryMeta {
-    /// Serialize, shortening the name if needed so the ciphertext fits the server's limit.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut m = self.clone();
-        m.name = shorten_name(&m.name, MAX_NAME_CHARS);
-        m.mime = m.mime.chars().take(127).collect();
-        let v = serde_json::to_vec(&m).expect("meta serializes");
-        debug_assert!(v.len() + sharezone_crypto::blob::OVERHEAD <= MAX_META_CT);
-        v
-    }
-
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        serde_json::from_slice(b).ok()
+    /// So that it always fits into a list.
+    pub fn shortened(mut self) -> Self {
+        self.name = shorten_name(&self.name, MAX_NAME_CHARS);
+        self.mime = self.mime.chars().take(127).collect();
+        self
     }
 }
 
@@ -89,18 +81,10 @@ mod tests {
 
     #[test]
     fn long_names_fit() {
-        let m = EntryMeta {
-            name: format!("{}.jpg", "ä".repeat(2000)),
-            size: 1,
-            mime: "image/jpeg".into(),
-            kind: EntryKind::Photo,
-            blake3: "00".repeat(32),
-            taken_at: Some(1),
-        };
-        let b = m.to_bytes();
-        assert!(b.len() + sharezone_crypto::blob::OVERHEAD <= MAX_META_CT);
-        let back = EntryMeta::from_bytes(&b).unwrap();
-        assert!(back.name.ends_with(".jpg"));
-        assert_eq!(back.name.chars().count(), MAX_NAME_CHARS);
+        let m = EntryMeta { name: format!("{}.jpg", "ä".repeat(2000)), size: 1, mime: "x".repeat(300), kind: EntryKind::Photo, blake3: "00".repeat(32), taken_at: Some(1) };
+        let m = m.shortened();
+        assert!(m.name.ends_with(".jpg"));
+        assert_eq!((m.name.chars().count(), m.mime.len()), (MAX_NAME_CHARS, 127));
+        assert_eq!(m.clone().shortened(), m);
     }
 }

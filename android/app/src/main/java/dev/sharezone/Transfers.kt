@@ -1,11 +1,11 @@
 package dev.sharezone
 
-import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -13,7 +13,6 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.BatteryManager
-import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
@@ -26,191 +25,30 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
-import org.json.JSONObject
-import org.unifiedpush.android.connector.FailedReason
-import org.unifiedpush.android.connector.PushService
-import org.unifiedpush.android.connector.UnifiedPush
-import org.unifiedpush.android.connector.data.PushEndpoint
-import org.unifiedpush.android.connector.data.PushMessage
-import uniffi.sharezone_ffi.FdOpener
-import uniffi.sharezone_ffi.ShareZone
+import uniffi.sharezone_ffi.ArrivedRecord
+import uniffi.sharezone_ffi.ConditionsRecord
+import uniffi.sharezone_ffi.PairingRecord
+import uniffi.sharezone_ffi.Phase
+import uniffi.sharezone_ffi.Phone
+import uniffi.sharezone_ffi.SendingRecord
+import uniffi.sharezone_ffi.Stage
 import uniffi.sharezone_ffi.SzException
+import uniffi.sharezone_ffi.TransferRecord
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Transfers on Android (DESIGN.md §6.3, §7.2): UnifiedPush wakes the app for a request, a
- * foreground service serves it or runs a download, and received files are moved into
- * `Download/ShareZone/` through MediaStore.
- */
-object Transfers {
-    private const val TAG = "SZ.Transfer"
+/** Where received files go, and showing files in other apps. */
+object Files {
     const val RECEIVED_DIR = "Download/ShareZone"
-    const val CH_ACTIVE = "transfers"
-    const val CH_ASK = "requests"
-    const val CH_DONE = "received"
-    const val PREFS = "sharezone"
 
-    fun channels(ctx: Context) {
-        val nm = ctx.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CH_ACTIVE, "Transfers in progress", NotificationManager.IMPORTANCE_LOW))
-        nm.createNotificationChannel(NotificationChannel(CH_ASK, "File requests", NotificationManager.IMPORTANCE_HIGH))
-        nm.createNotificationChannel(NotificationChannel(CH_DONE, "Received files", NotificationManager.IMPORTANCE_DEFAULT))
-    }
-
-    /** Opens what the index stored: a content URI, or a path for share-sheet copies. */
-    fun opener(ctx: Context): FdOpener = object : FdOpener {
-        override fun openFd(uri: String): Int = try {
-            val pfd = if (uri.startsWith("content://")) {
-                ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r") ?: throw SzException.Other("can't open the file")
-            } else {
-                ParcelFileDescriptor.open(File(uri), ParcelFileDescriptor.MODE_READ_ONLY)
-            }
-            pfd.detachFd()
-        } catch (e: SzException) {
-            throw e
-        } catch (e: Exception) {
-            throw SzException.Other(e.javaClass.simpleName)
-        }
-    }
-
-    /** (metered, low battery) for the request policy. */
-    fun conditions(ctx: Context): Pair<Boolean, Boolean> {
-        val metered = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
-        val bm = ctx.getSystemService(BatteryManager::class.java)
-        val low = !bm.isCharging && bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) in 0..15
-        return metered to low
-    }
-
-    // ------------------------------------------------------------ push
-
-    /** Ask the UnifiedPush distributor (ntfy) for an endpoint; the result arrives in [SzPushService]. */
-    fun registerPush(ctx: Context) {
-        if (UnifiedPush.getDistributors(ctx).isEmpty()) return
-        UnifiedPush.tryUseCurrentOrDefaultDistributor(ctx) { ok -> if (ok) UnifiedPush.register(ctx) }
-    }
-
-    fun unregisterPush(ctx: Context) {
-        runCatching { UnifiedPush.unregister(ctx) }
-        setPushReady(ctx, false)
-    }
-
-    /** What the device settings show about wake-ups. */
-    fun pushStatus(ctx: Context): String = when {
-        UnifiedPush.getDistributors(ctx).isEmpty() -> "No push app installed: requests only reach this phone while ShareZone is open. Install ntfy to fix that."
-        !ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("push_ready", false) -> "Waiting for ${appName(ctx, UnifiedPush.getSavedDistributor(ctx))} to register."
-        else -> "Requests wake this phone through ${appName(ctx, UnifiedPush.getAckDistributor(ctx))}."
-    }
-
-    fun appName(ctx: Context, pkg: String?): String = pkg?.let {
-        runCatching { ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(it, 0)).toString() }.getOrDefault(it)
-    } ?: "the push app"
-
-    fun setPushReady(ctx: Context, ready: Boolean) =
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("push_ready", ready).apply()
-
-    // ------------------------------------------------------------ starting work
-
-    /** Serve a request (push, event stream, or a tap). Falls back to "tap to share" if Android refuses. */
-    fun serve(ctx: Context, request: String) {
-        val i = Intent(ctx, TransferService::class.java).setAction(TransferService.SERVE).putExtra("id", request)
-        try {
-            ctx.startForegroundService(i)
-        } catch (e: Exception) {
-            Log.w(TAG, "background start refused: ${e.javaClass.simpleName}")
-            tapToShare(ctx, request)
-        }
-    }
-
-    fun decide(ctx: Context, request: String, accept: Boolean) {
-        ctx.getSystemService(NotificationManager::class.java).cancel(request.hashCode())
-        ctx.startForegroundService(
-            Intent(ctx, TransferService::class.java).setAction(TransferService.DECIDE).putExtra("id", request).putExtra("accept", accept),
-        )
-    }
-
-    fun download(ctx: Context, zone: String, entry: String, mime: String?) = ctx.startForegroundService(
-        Intent(ctx, TransferService::class.java).setAction(TransferService.DOWNLOAD)
-            .putExtra("zone", zone).putExtra("entry", entry).putExtra("mime", mime),
-    )
-
-    /**
-     * Auto-pull (DESIGN.md §6.4): fetch new entries of zones set to download automatically, if
-     * this phone's Wi-Fi and battery rules allow it now. Android only lets the transfer service
-     * start while the app is in front or stay-connected mode runs; otherwise it waits for the
-     * next chance (the core retries an entry a few times, then gives up on it).
-     */
-    fun autoPull(ctx: Context) {
-        val sz = Core.get() ?: return
-        val p = runCatching { sz.transferPrefs() }.getOrNull() ?: return
-        val (metered, low) = conditions(ctx)
-        if ((p.wifiOnly && metered) || (p.pauseOnLowBattery && low)) return
-        for (c in runCatching { sz.autoPullCandidates() }.getOrDefault(emptyList())) {
-            try {
-                download(ctx, c.zoneId, c.entryId, c.mime)
-            } catch (e: Exception) {
-                Log.i(TAG, "auto-pull deferred: ${e.javaClass.simpleName}")
-                return
-            }
-        }
-    }
-
-    fun cancel(ctx: Context, request: String) = ctx.startForegroundService(
-        Intent(ctx, TransferService::class.java).setAction(TransferService.CANCEL).putExtra("id", request),
-    )
-
-    /** Android wouldn't let the app start in the background: a tap starts the transfer. */
-    fun tapToShare(ctx: Context, request: String) {
-        val tap = PendingIntent.getForegroundService(
-            ctx, request.hashCode(),
-            Intent(ctx, TransferService::class.java).setAction(TransferService.SERVE).putExtra("id", request),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        ctx.getSystemService(NotificationManager::class.java).notify(
-            request.hashCode(),
-            Notification.Builder(ctx, CH_ASK)
-                .setSmallIcon(android.R.drawable.ic_menu_share)
-                .setContentTitle("A device wants a file")
-                .setContentText("Tap to share it")
-                .setContentIntent(tap).setAutoCancel(true)
-                .setTimeoutAfter(3 * 60_000L)
-                .build(),
-        )
-        val sz = Core.get() ?: return
-        CoroutineScope(Dispatchers.IO).launch { runCatching { sz.markNeedsTap(request) } }
-    }
-
-    fun askNotification(ctx: Context, request: String, who: String, name: String) {
-        fun action(accept: Boolean) = PendingIntent.getForegroundService(
-            ctx, request.hashCode() * 2 + if (accept) 1 else 0,
-            Intent(ctx, TransferService::class.java).setAction(TransferService.DECIDE).putExtra("id", request).putExtra("accept", accept),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val open = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        ctx.getSystemService(NotificationManager::class.java).notify(
-            request.hashCode(),
-            Notification.Builder(ctx, CH_ASK)
-                .setSmallIcon(android.R.drawable.ic_menu_share)
-                .setContentTitle("${who.ifBlank { "Someone" }} wants a file")
-                .setContentText(name)
-                .setContentIntent(open)
-                .addAction(Notification.Action.Builder(null, "Send", action(true)).build())
-                .addAction(Notification.Action.Builder(null, "Decline", action(false)).build())
-                .setTimeoutAfter(3 * 60_000L)
-                .setAutoCancel(true)
-                .build(),
-        )
-    }
-
-    // ------------------------------------------------------------ received files
-
-    /** Move a file the core saved privately into `Download/ShareZone/`; returns its content URI. */
-    fun saveToDownloads(ctx: Context, file: File, mime: String?): Uri {
-        val type = mime ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+    /** Move a finished download from the app's storage into `Download/ShareZone/`; returns its content URI. */
+    fun save(ctx: Context, file: File, name: String, mime: String): Uri {
+        val type = mime.takeIf { "/" in it && it != "application/octet-stream" }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, type)
             put(MediaStore.MediaColumns.RELATIVE_PATH, "$RECEIVED_DIR/")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -228,212 +66,269 @@ object Transfers {
         return uri
     }
 
-    fun open(ctx: Context, uri: String, mime: String?) {
-        val i = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime ?: "*/*")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        ctx.startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }
+    private fun view(uri: Uri, mime: String) =
+        Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    fun open(ctx: Context, uri: String, mime: String) =
+        ctx.startActivity(Intent.createChooser(view(Uri.parse(uri), mime), null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
     /** The share sheet, with the file attached. */
-    fun send(ctx: Context, uri: String, mime: String?) {
-        val i = Intent(Intent.ACTION_SEND).setType(mime ?: "*/*").putExtra(Intent.EXTRA_STREAM, Uri.parse(uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        i.clipData = android.content.ClipData.newRawUri(null, Uri.parse(uri)) // the grant follows the clip data
+    fun send(ctx: Context, uri: String, mime: String) {
+        val i = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, Uri.parse(uri)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        i.clipData = ClipData.newRawUri(null, Uri.parse(uri)) // the grant follows the clip data
         ctx.startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
+
+    fun opens(ctx: Context, id: Int, uri: Uri, mime: String): PendingIntent = PendingIntent.getActivity(ctx, id, view(uri, mime), PendingIntent.FLAG_IMMUTABLE)
 }
 
-/** UnifiedPush delivery: the server's payload is `{"t":"req","id":<request id>}` (DESIGN.md §6.3). */
-class SzPushService : PushService() {
-    override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
-        val keys = endpoint.pubKeySet ?: run { Log.w("SZ.Push", "endpoint without Web Push keys"); return }
-        val sz = Core.get() ?: return
-        val ctx = applicationContext
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                sz.setPushEndpoint(endpoint.url, keys.pubKey, keys.auth)
-                Transfers.setPushReady(ctx, true)
-                Log.i("SZ.Push", "endpoint registered")
-            } catch (e: Exception) {
-                Log.w("SZ.Push", "registering the endpoint failed: ${e.javaClass.simpleName}")
+/** What Rust asks of this phone. */
+class Handset(private val ctx: Context) : Phone {
+    override fun openFd(uri: String): Int = try {
+        val pfd = if (uri.startsWith("content://")) {
+            ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r") ?: throw SzException.Other("can't open the file")
+        } else {
+            ParcelFileDescriptor.open(File(uri), ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        pfd.detachFd()
+    } catch (e: SzException) {
+        throw e
+    } catch (e: Exception) {
+        throw SzException.Other(e.javaClass.simpleName)
+    }
+
+    override fun keep(file: ArrivedRecord): String = try {
+        val uri = Files.save(ctx, File(file.path), file.name, file.mime)
+        Notes.received(ctx, file, uri)
+        uri.toString()
+    } catch (e: Exception) {
+        File(file.path).delete()
+        throw SzException.Other(e.javaClass.simpleName)
+    }
+
+    override fun conditions(): ConditionsRecord {
+        val bm = ctx.getSystemService(BatteryManager::class.java)
+        return ConditionsRecord(
+            metered = ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered,
+            lowBattery = !bm.isCharging && bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) in 0..15,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- notifications
+
+object Notes {
+    const val CH_ACTIVE = "transfers"
+    private const val CH_ASK = "requests"
+    private const val CH_DONE = "received"
+    private const val TAP = 9
+
+    /** The app is in front and shows all this itself. */
+    @Volatile var visible = false
+
+    /** Questions and codes that are shown as notifications now. */
+    private var shown = emptySet<String>()
+
+    fun channels(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CH_ACTIVE, "Running in the background", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_ASK, "Questions and codes to compare", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_DONE, "Received files", NotificationManager.IMPORTANCE_DEFAULT))
+        // Of an earlier process: nobody waits for the answer any more.
+        nm.activeNotifications.filter { it.tag != null && it.notification.channelId == CH_ASK }.forEach { nm.cancel(it.tag, it.id) }
+    }
+
+    private fun builder(ctx: Context, channel: String, title: String, text: String) = Notification.Builder(ctx, channel)
+        .setSmallIcon(if (channel == CH_DONE) android.R.drawable.stat_sys_download_done else android.R.drawable.ic_menu_share)
+        .setContentTitle(title).setContentText(text)
+        .setStyle(Notification.BigTextStyle().bigText(text))
+
+    fun app(ctx: Context): PendingIntent =
+        PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+
+    /** Title and text for each question and code that waits for this user, by tag. */
+    fun open(transfers: List<TransferRecord>, pairings: List<PairingRecord>, zoneName: (String) -> String): Map<String, Pair<String, String>> =
+        transfers.filter { it.phase == Phase.Question }.associate { "ask-${it.id}" to ("${it.who} wants a file" to it.name) } +
+            pairings.filter { it.zoneId != null }.mapNotNull { p ->
+                val s = p.stage as? Stage.Compare ?: return@mapNotNull null
+                "code-${p.id}" to ("${s.who} opened your link" to "Open ShareZone to compare the code and let them into “${zoneName(p.zoneId!!)}”.")
             }
+
+    /** Questions and codes, while the app isn't there to show them. */
+    @Synchronized
+    fun show(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        val now = if (visible) emptyMap() else open(Core.transfers.value, Core.pairings.value) { id -> Core.zones.value.firstOrNull { it.id == id }?.name ?: "your zone" }
+        (shown - now.keys).forEach { nm.cancel(it, 1) }
+        for ((tag, what) in now.filterKeys { it !in shown }) {
+            val b = builder(ctx, CH_ASK, what.first, what.second).setContentIntent(app(ctx)).setAutoCancel(true)
+            if (tag.startsWith("ask-")) {
+                val id = tag.removePrefix("ask-").toLong()
+                b.addAction(Notification.Action.Builder(null, "Send", TransferService.answer(ctx, id, true)).build())
+                b.addAction(Notification.Action.Builder(null, "Decline", TransferService.answer(ctx, id, false)).build())
+            }
+            nm.notify(tag, 1, b.build())
         }
+        shown = now.keys
     }
 
-    override fun onMessage(message: PushMessage, instance: String) {
-        val msg = runCatching { JSONObject(String(message.content)) }.getOrNull() ?: return
-        when (msg.optString("t")) {
-            "req" -> msg.optString("id").takeIf { it.isNotEmpty() }?.let { Transfers.serve(this, it) }
-            // A device that lacks news from this phone's list is online now (DESIGN.md §14).
-            "list" -> Work.syncSoon(applicationContext)
-        }
-    }
+    fun received(ctx: Context, f: ArrivedRecord, uri: Uri) = ctx.getSystemService(NotificationManager::class.java).notify(
+        f.fileId.hashCode(),
+        builder(ctx, CH_DONE, "Received ${f.name}", "From ${f.who}, saved in Downloads/ShareZone")
+            .setContentIntent(Files.opens(ctx, f.fileId.hashCode(), uri, f.mime)).setAutoCancel(true).build(),
+    )
 
-    override fun onRegistrationFailed(reason: FailedReason, instance: String) {
-        Log.w("SZ.Push", "registration failed: $reason")
-    }
+    fun removed(ctx: Context, zone: String) = ctx.getSystemService(NotificationManager::class.java).notify(
+        "removed-$zone", 1,
+        builder(ctx, CH_DONE, "You're no longer in a zone", "Someone removed you or this phone from “$zone”.").setContentIntent(app(ctx)).setAutoCancel(true).build(),
+    )
 
-    override fun onUnregistered(instance: String) {
-        Transfers.setPushReady(applicationContext, false)
-        val sz = Core.get() ?: return
-        CoroutineScope(Dispatchers.IO).launch { runCatching { sz.clearPushEndpoint() } }
+    /** Android wouldn't let the app do more in the background: a tap does. */
+    fun tapToGoOnline(ctx: Context) {
+        val tap = PendingIntent.getForegroundService(ctx, 0, TransferService.intent(ctx, TransferService.KNOCK), PendingIntent.FLAG_IMMUTABLE)
+        ctx.getSystemService(NotificationManager::class.java).notify(
+            TAP,
+            builder(ctx, CH_ASK, "Someone in your zones wants a file", "Android stops ShareZone in the background. Tap to go online, then they can try again.")
+                .setContentIntent(tap).setAutoCancel(true).setTimeoutAfter(3 * 60_000L).build(),
+        )
     }
 }
+
+// ---------------------------------------------------------------- the service
 
 /**
- * Runs transfers in the foreground: serving requests (from push, the event stream or a tap)
- * and downloads the user started. Stops itself shortly after the last one ends.
+ * Keeps the app running and connected while files are on their way, a question or an invitation is
+ * open, or someone knocked. Ends shortly after that.
  */
 class TransferService : Service() {
     companion object {
-        const val SERVE = "serve"
-        const val DECIDE = "decide"
-        const val DOWNLOAD = "download"
-        const val CANCEL = "cancel"
+        /** Something is going on already. */
+        const val WATCH = "watch"
+        const val KNOCK = "knock"
+        private const val DECIDE = "decide"
+        private const val CANCEL = "cancel"
         private const val NOTIF = 7
         private const val TAG = "SZ.Transfer"
+        /** Whoever knocks gives up after 25 seconds. */
+        const val KNOCK_MS = 40_000L
+
+        fun intent(ctx: Context, action: String): Intent = Intent(ctx, TransferService::class.java).setAction(action)
+
+        /** `false`: Android doesn't allow it now, because the app is in the background. */
+        fun start(ctx: Context, action: String): Boolean = try {
+            ctx.startForegroundService(intent(ctx, action))
+            true
+        } catch (e: Exception) {
+            Log.i(TAG, "background start refused: ${e.javaClass.simpleName}")
+            false
+        }
+
+        fun answer(ctx: Context, transfer: Long, yes: Boolean): PendingIntent = PendingIntent.getForegroundService(
+            ctx, transfer.toInt() * 2 + if (yes) 1 else 0,
+            intent(ctx, DECIDE).putExtra("run", Core.run).putExtra("id", transfer).putExtra("yes", yes),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        /** Text, percent and whether an invitation can be taken back from the notification. */
+        fun describe(transfers: List<TransferRecord>, sending: List<SendingRecord>, pairings: List<PairingRecord>): Triple<String, Int?, Boolean> {
+            fun percent(done: ULong, total: ULong) = if (total > 0uL) (done.toDouble() * 100 / total.toDouble()).toInt() else null
+            val getting = transfers.filter { it.phase == Phase.Moving || it.phase == Phase.Asking }
+            val n = getting.size + sending.size
+            val more = if (n > 1) " (+${n - 1})" else ""
+            sending.firstOrNull()?.let { return Triple("Sending ${it.name} to ${it.who}$more", percent(it.done, it.total), false) }
+            getting.firstOrNull()?.let { return Triple("Receiving ${it.name} from ${it.who}$more", if (it.phase == Phase.Moving) percent(it.done, it.total) else null, false) }
+            if (transfers.any { it.phase == Phase.Question }) return Triple("Someone wants a file", null, false)
+            if (pairings.any { it.stage is Stage.Compare }) return Triple("Compare the code to go on", null, false)
+            if (pairings.any { it.stage == Stage.Working }) return Triple("Joining…", null, false)
+            if (pairings.any { it.zoneId != null && it.stage == Stage.Waiting }) return Triple("Waiting for someone to open your link", null, true)
+            if (pairings.any { it.stage == Stage.Waiting }) return Triple("Opening a link…", null, false)
+            return Triple("Connected…", null, false)
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val active = AtomicInteger(0)
     private var watcher: Job? = null
     private var stopper: Job? = null
+    @Volatile private var knockedUntil = 0L
     private var wake: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        Transfers.channels(this)
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action
         try {
-            startForeground(NOTIF, progressNotification("Getting ready…", null), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            startForeground(NOTIF, progress(Triple("Connected…", null, false)), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } catch (e: Exception) {
             Log.w(TAG, "startForeground refused: ${e.javaClass.simpleName}")
-            if (action == SERVE && (Build.VERSION.SDK_INT < 31 || e is ForegroundServiceStartNotAllowedException)) {
-                intent.getStringExtra("id")?.let { Transfers.tapToShare(this, it) }
-            }
+            if (intent?.action == KNOCK) Notes.tapToGoOnline(this)
             stopSelf()
             return START_NOT_STICKY
         }
-        val sz = Core.get()
-        if (sz == null || intent == null) {
-            maybeStop()
-            return START_NOT_STICKY
+        Awake.hold("service")
+        when (intent?.action) {
+            KNOCK -> knockedUntil = System.nanoTime() / 1_000_000 + KNOCK_MS
+            DECIDE -> if (intent.getStringExtra("run") == Core.run) Core.now()?.decide(intent.getLongExtra("id", -1).toULong(), intent.getBooleanExtra("yes", false))
+            CANCEL -> Core.now()?.let { sz -> Core.pairings.value.filter { it.stage == Stage.Waiting }.forEach { sz.cancelPairing(it.id) } }
         }
-        when (action) {
-            SERVE -> intent.getStringExtra("id")?.let { id -> job { serve(sz, id, null) } }
-            DECIDE -> intent.getStringExtra("id")?.let { id ->
-                getSystemService(NotificationManager::class.java).cancel(id.hashCode())
-                val accept = intent.getBooleanExtra("accept", false)
-                job { serve(sz, id, accept) }
-            }
-            DOWNLOAD -> {
-                val zone = intent.getStringExtra("zone")
-                val entry = intent.getStringExtra("entry")
-                if (zone != null && entry != null) job { download(sz, zone, entry, intent.getStringExtra("mime")) }
-            }
-            CANCEL -> intent.getStringExtra("id")?.let { id -> job { sz.cancelTransfer(id) } }
-        }
-        if (watcher == null) watcher = scope.launch { watch(sz) }
-        maybeStop()
+        if (watcher == null) watcher = scope.launch { watch() }
+        // The one before may have been about to end.
+        stopSoon()
         return START_NOT_STICKY
     }
 
-    private suspend fun serve(sz: ShareZone, id: String, decision: Boolean?) {
-        val (metered, low) = Transfers.conditions(this)
-        val r = if (decision == null) sz.serve(id, metered, low) else sz.decide(id, decision, metered, low)
-        Log.i(TAG, "request: ${r.substringBefore(':')}")
-        if (r == "needs_decision") {
-            val t = sz.transfers().firstOrNull { it.requestId == id }
-            Transfers.askNotification(this, id, t?.peer ?: "", t?.name ?: "a file")
-        }
-    }
-
-    private suspend fun download(sz: ShareZone, zone: String, entry: String, mime: String?) {
-        val path = sz.download(zone, entry)
-        val uri = Transfers.saveToDownloads(this, File(path), mime)
-        sz.setDownloadLocation(zone, entry, uri.toString())
-        val open = PendingIntent.getActivity(
-            this, entry.hashCode(),
-            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime ?: "*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
-            PendingIntent.FLAG_IMMUTABLE,
-        )
-        getSystemService(NotificationManager::class.java).notify(
-            entry.hashCode(),
-            Notification.Builder(this, Transfers.CH_DONE)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Received ${File(path).name}")
-                .setContentText("Saved in Downloads/ShareZone")
-                .setContentIntent(open).setAutoCancel(true)
-                .build(),
-        )
-    }
-
-    private fun job(block: suspend () -> Unit) {
-        active.incrementAndGet()
-        stopper?.cancel()
-        if (wake == null) {
-            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ShareZone:transfer")
-                .apply { setReferenceCounted(false); acquire(30 * 60_000L) }
-        }
-        scope.launch {
-            try {
-                block()
-            } catch (e: Exception) {
-                Log.w(TAG, "transfer failed: ${e.javaClass.simpleName}")
-            } finally {
-                active.decrementAndGet()
-                maybeStop()
-            }
-        }
-    }
-
-    /** Keep the ongoing notification current. */
-    private suspend fun watch(sz: ShareZone) {
+    /** Keep the ongoing notification current, and end once there's nothing to do. */
+    private suspend fun watch() {
         val nm = getSystemService(NotificationManager::class.java)
-        var shown: Pair<String, Int?>? = null
-        while (scope.isActive) {
-            val live = sz.transfers().filter { it.phase == "transferring" || it.phase == "requesting" || it.phase == "waiting" }
-            val t = live.firstOrNull()
-            if (t != null) {
-                val verb = if (t.direction == "send") "Sending" else "Receiving"
-                val who = if (t.peer.isBlank()) "" else if (t.direction == "send") " to ${t.peer}" else " from ${t.peer}"
-                val more = if (live.size > 1) " (+${live.size - 1})" else ""
-                val pct = if (t.total > 0uL && t.phase == "transferring") (t.done.toDouble() * 100 / t.total.toDouble()).toInt() else null
-                val now = "$verb ${t.name}$who$more" to pct
-                if (now != shown) {
-                    shown = now
-                    nm.notify(NOTIF, progressNotification(now.first, now.second))
-                    // Android drops updates posted faster than a few per second.
-                    delay(500)
-                }
+        var last: Triple<String, Int?, Boolean>? = null
+        combine(Core.transfers, Core.sending, Core.pairings) { t, s, p -> Triple(t, s, p) }.conflate().collect { (t, s, p) ->
+            val now = describe(t, s, p)
+            // Not for an invitation, which may be open for a day.
+            stayAwake(s.isNotEmpty() || t.any { it.phase !is Phase.Failed } || knocked())
+            stopSoon()
+            if (now != last) {
+                last = now
+                nm.notify(NOTIF, progress(now))
+                delay(500) // Android drops updates posted faster than a few per second
             }
-            sz.waitTransfersChanged(2000uL)
         }
     }
 
-    private fun progressNotification(text: String, percent: Int?): Notification =
-        Notification.Builder(this, Transfers.CH_ACTIVE)
-            .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle("ShareZone")
-            .setContentText(text)
-            .setOngoing(true)
-            .apply { if (percent != null) setProgress(100, percent, false) else setProgress(0, 0, true) }
-            .build()
+    private fun knocked() = System.nanoTime() / 1_000_000 < knockedUntil
 
-    /** Stop a little after the last transfer, so a quick follow-up reuses the endpoint. */
-    private fun maybeStop() {
-        if (active.get() > 0) return
+    @Synchronized
+    private fun stayAwake(on: Boolean) {
+        if (on && wake?.isHeld != true) {
+            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ShareZone:transfer")
+                .apply { setReferenceCounted(false); acquire(60 * 60_000L) }
+        } else if (!on) {
+            wake?.takeIf { it.isHeld }?.release()
+        }
+    }
+
+    private fun progress(now: Triple<String, Int?, Boolean>): Notification {
+        val (text, percent, cancel) = now
+        return Notification.Builder(this, Notes.CH_ACTIVE)
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle("ShareZone").setContentText(text)
+            .setContentIntent(Notes.app(this)).setOngoing(true)
+            .apply {
+                if (percent != null) setProgress(100, percent, false)
+                if (cancel) addAction(Notification.Action.Builder(null, "Cancel the link", PendingIntent.getForegroundService(this@TransferService, 1, intent(this@TransferService, CANCEL), PendingIntent.FLAG_IMMUTABLE)).build())
+            }
+            .build()
+    }
+
+    /** A little later, so that the next one doesn't have to connect anew. */
+    @Synchronized
+    private fun stopSoon() {
         stopper?.cancel()
+        if (Core.active.value) return
         stopper = scope.launch {
-            delay(10_000)
-            if (active.get() == 0) {
-                Core.get()?.stopTransfers()
-                wake?.let { if (it.isHeld) it.release() }
-                wake = null
+            if (knocked()) {
+                stayAwake(true)
+                delay((knockedUntil - System.nanoTime() / 1_000_000).coerceAtLeast(0))
+            }
+            delay(5_000)
+            if (!Core.active.value) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -441,7 +336,8 @@ class TransferService : Service() {
     }
 
     override fun onDestroy() {
-        wake?.let { if (it.isHeld) it.release() }
+        stayAwake(false)
+        Awake.release("service")
         scope.cancel()
         super.onDestroy()
     }

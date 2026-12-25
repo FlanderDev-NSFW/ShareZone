@@ -20,7 +20,7 @@
 //! of the zone it is itself. The source checks that against its zone log.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, RwLock, Weak},
@@ -89,6 +89,16 @@ pub struct Config {
     pub rules: Rules,
     /// Where the zone is kept; `None`: in memory, gone when the program ends.
     pub disk: Option<Arc<Disk>>,
+    pub open: Opener,
+}
+
+/// Opens a file to share, by what [`Offer::path`] says. Has to be one that can be read from the
+/// middle, too.
+pub type Opener = Arc<dyn Fn(&Path) -> std::io::Result<std::fs::File> + Send + Sync>;
+
+/// For files that are just that.
+pub fn by_path() -> Opener {
+    Arc::new(|p| std::fs::File::open(p))
 }
 
 /// What to do with a request for a file.
@@ -138,6 +148,16 @@ pub struct Ask {
     pub who: String,
     pub file: String,
     pub answer: oneshot::Sender<bool>,
+}
+
+/// A file on its way to another device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sending {
+    pub name: String,
+    /// The person's name and that of the device.
+    pub who: String,
+    pub done: u64,
+    pub total: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,6 +212,8 @@ struct Known {
     people: Vec<Person>,
     presence: HashMap<DeviceId, Presence>,
     push: HashMap<DeviceId, Push>,
+    /// This device's own, and whether it should get a new one.
+    own_push: Option<(Push, bool)>,
 }
 
 impl Known {
@@ -200,7 +222,7 @@ impl Known {
         let devices = state.devices();
         let presence = devices.iter().filter_map(|d| Some((d.clone(), z.presence(d)?.clone()))).collect();
         let push = devices.iter().filter_map(|d| Some((d.clone(), z.push_of(d)?.clone()))).collect();
-        Arc::new(Known { state, files: z.files(), settings: z.log.settings(), is_in: z.is_in(), people: z.people(), presence, push })
+        Arc::new(Known { state, files: z.files(), settings: z.log.settings(), is_in: z.is_in(), people: z.people(), presence, push, own_push: z.push.as_ref().map(|p| (p.push.clone(), z.push_is_outdated())) })
     }
 
     fn person(&self, device: &str) -> Option<&OpId> {
@@ -226,13 +248,34 @@ pub struct Online {
     disk: Arc<Disk>,
     local: Mutex<HashMap<EntryId, Arc<Local>>>,
     receiving: Mutex<HashSet<EntryId>>,
+    sending: watch::Sender<BTreeMap<u64, Sending>>,
     asks: mpsc::UnboundedSender<Ask>,
 }
 
-struct Unwatched;
+/// On the list as long as it's there.
+struct Sent<'a>(&'a Online, u64);
 
-impl net::Watch for Unwatched {
-    fn moved(&self, _: u64) {}
+impl<'a> Sent<'a> {
+    fn new(on: &'a Online, s: Sending) -> Self {
+        let mut id = 0;
+        on.sending.send_modify(|all| {
+            id = all.last_key_value().map_or(0, |(id, _)| id + 1);
+            all.insert(id, s);
+        });
+        Sent(on, id)
+    }
+}
+
+impl net::Watch for Sent<'_> {
+    fn moved(&self, done: u64) {
+        self.0.sending.send_modify(|all| all.get_mut(&self.1).into_iter().for_each(|s| s.done = done));
+    }
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        self.0.sending.send_modify(|all| drop(all.remove(&self.1)));
+    }
 }
 
 struct Report<'a>(&'a (dyn Fn(u64) + Sync));
@@ -282,6 +325,7 @@ impl Online {
             disk,
             local: Mutex::new(local),
             receiving: Default::default(),
+            sending: Default::default(),
             asks,
         });
         tokio::spawn(accept_loop(Arc::downgrade(&this), ep));
@@ -358,6 +402,11 @@ impl Online {
     /// Hears whenever someone's files, presence or membership changed.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
+    }
+
+    /// What this device is sending right now.
+    pub fn sending(&self) -> watch::Receiver<BTreeMap<u64, Sending>> {
+        self.sending.subscribe()
     }
 
     // For [`crate::live`].
@@ -448,6 +497,33 @@ impl Online {
         self.known().people.clone()
     }
 
+    /// Where this device can be woken, and whether it should get a new address because someone
+    /// who knows this one has left.
+    pub fn push(&self) -> Option<(Push, bool)> {
+        self.known().own_push.clone()
+    }
+
+    /// `None`: this device can't be woken any more. The address it has already changes nothing.
+    pub async fn set_push(&self, push: Option<Push>) -> Result<()> {
+        if let Some(p) = &push {
+            p.check(self.cfg.relay_url.is_none())?;
+        }
+        // Handed out once more. If it's outdated, it still is.
+        if self.push().map(|(p, _)| p) == push {
+            return Ok(());
+        }
+        self.change(|z| {
+            z.set_push(push);
+            Ok(())
+        })
+        .await
+    }
+
+    /// See [`Zone::knocked`].
+    pub fn knocked(&self, message: &[u8]) -> bool {
+        wake::knocked(message, &self.zone_id, &self.known().state, &self.device)
+    }
+
     pub fn settings(&self) -> Settings {
         self.known().settings.clone()
     }
@@ -466,7 +542,7 @@ impl Online {
         let io = |e: std::io::Error| Error::Transfer(format!("reading the file: {}", e.kind()));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(Error::Invalid("file name"))?;
         let path = tokio::fs::canonicalize(path).await.map_err(io)?;
-        let (hash, size) = hashed(path.clone(), false).await.map_err(io)?;
+        let (hash, size) = hashed(self.cfg.open.clone(), path.clone(), false).await.map_err(io)?;
         let meta = EntryMeta { name, size, mime: "application/octet-stream".into(), kind: EntryKind::Other, blake3: hex::encode(hash), taken_at: None };
         let entry = Uuid::from_bytes(rand::random());
         self.offer_all(vec![Offer { entry, path, meta, valid, strip: false, preview }]).await?;
@@ -483,7 +559,7 @@ impl Online {
                 let preview = o.preview.filter(|p| p.len() <= MAX_PREVIEW).map(|p| (hash::blake3(&p), p));
                 let local = Local { path: o.path, size: o.meta.size, hash, strip: o.strip };
                 // As with the server's limits: a name that's too long is shortened.
-                let meta = EntryMeta::from_bytes(&o.meta.to_bytes()).expect("just made");
+                let meta = o.meta.clone().shortened();
                 z.share_as(o.entry, meta, now_ms() + o.valid.as_millis() as i64, preview.as_ref().map(|p| p.0))?;
                 // Before the listing is saved: one without its file would promise too much.
                 self.disk.add_file(&self.zone_id, &o.entry, &local)?;
@@ -769,12 +845,12 @@ impl Online {
             Verdict::Ask => true,
             Verdict::Refuse(why) => return Err(why),
         };
+        let from = &known.state.members[&person];
+        let who = format!("{} ({})", from.name, from.devices[&hello.device]);
         if ask {
             write_msg(send, &Reply::Wait).await?;
-            let from = &known.state.members[&person];
-            let who = format!("{} ({})", from.name, from.devices[&hello.device]);
             let (answer, rx) = oneshot::channel();
-            self.asks.send(Ask { device: hello.device.clone(), entry, who, file: name, answer }).map_err(|_| "nobody is there to answer")?;
+            self.asks.send(Ask { device: hello.device.clone(), entry, who: who.clone(), file: name.clone(), answer }).map_err(|_| "nobody is there to answer")?;
             let yes = tokio::select! {
                 a = tokio::time::timeout(ASK, rx) => matches!(a, Ok(Ok(true))),
                 _ = conn.closed() => return Err("the other device gave up".into()),
@@ -788,13 +864,15 @@ impl Online {
             self.shared(&known, &entry).ok_or("the file is no longer shared")?;
         }
         // Edited since: what's in there now was never shared.
-        let is = hashed(local.path.clone(), local.strip).await.map_err(|_| "the file is gone from the other device")?;
+        let is = hashed(self.cfg.open.clone(), local.path.clone(), local.strip).await.map_err(|_| "the file is gone from the other device")?;
         if is != (local.hash, local.size) {
             return Err("the file changed on the other device since it was shared".into());
         }
-        let f = tokio::fs::File::open(&local.path).await.map_err(|_| "the file is gone from the other device")?;
+        let (open, path) = (self.cfg.open.clone(), local.path.clone());
+        let f = tokio::task::spawn_blocking(move || open(&path)).await.map_err(|e| e.to_string())?.map_err(|_| "the file is gone from the other device")?;
+        let sent = Sent::new(self, Sending { name, who, done: offset, total: local.size });
         write_msg(send, &Reply::Ready { size: local.size }).await?;
-        if let Err(e) = net::send(send, f, offset, local.size, local.strip, &Unwatched).await {
+        if let Err(e) = net::send(send, f.into(), offset, local.size, local.strip, &sent).await {
             // Nothing else may follow: the receiver would take a reason for part of the file.
             let _ = send.reset(1u32.into());
             return Err(e);
@@ -829,9 +907,9 @@ fn refused(reason: &str) -> String {
     format!("refused: {}", reason.chars().take(200).collect::<String>())
 }
 
-async fn hashed(path: PathBuf, strip: bool) -> std::io::Result<(hash::Hash, u64)> {
+async fn hashed(open: Opener, path: PathBuf, strip: bool) -> std::io::Result<(hash::Hash, u64)> {
     let read = move || {
-        let f = std::io::BufReader::new(std::fs::File::open(path)?);
+        let f = std::io::BufReader::new(open(&path)?);
         if strip { gps::hash_stripped(f) } else { hash::blake3_reader(f) }
     };
     tokio::task::spawn_blocking(read).await.map_err(std::io::Error::other)?

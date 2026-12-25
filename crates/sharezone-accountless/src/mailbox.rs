@@ -30,7 +30,7 @@ pub struct Mailbox {
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::api::tls_config()).timeout(Duration::from_secs(20)).build().expect("plain client")
+    reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::tls_config()).timeout(Duration::from_secs(20)).build().expect("plain client")
 }
 
 /// Whether zones can be made on this server.

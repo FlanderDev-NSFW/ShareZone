@@ -1,562 +1,528 @@
 package dev.sharezone
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.os.PersistableBundle
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uniffi.sharezone_ffi.DeviceRecord
-import uniffi.sharezone_ffi.EntryRecord
-import uniffi.sharezone_ffi.EventListener
-import uniffi.sharezone_ffi.NewIdentityRecord
+import uniffi.sharezone_ffi.FileRecord
+import uniffi.sharezone_ffi.MeRecord
+import uniffi.sharezone_ffi.PairingRecord
+import uniffi.sharezone_ffi.Phase
+import uniffi.sharezone_ffi.PrefsRecord
+import uniffi.sharezone_ffi.Purpose
+import uniffi.sharezone_ffi.Role
 import uniffi.sharezone_ffi.ShareZone
+import uniffi.sharezone_ffi.Stage
 import uniffi.sharezone_ffi.SzException
-import uniffi.sharezone_ffi.TransferPrefsRecord
 import uniffi.sharezone_ffi.TransferRecord
-import uniffi.sharezone_ffi.ZoneRecord
+import uniffi.sharezone_ffi.newPhrase
+import uniffi.sharezone_ffi.parseLink
 
 sealed interface Screen {
-    data object Setup : Screen
-    /** Signed in, but the server hasn't said yet whether this phone is approved. */
-    data object Connecting : Screen
-    data object Pending : Screen
+    data object Opening : Screen
+    data class Broken(val why: String) : Screen
+    data object Welcome : Screen
     data object Home : Screen
+    /** Opening a link from someone. */
+    data object Link : Screen
     data class Zone(val id: String) : Screen
-    data object Devices : Screen
+    data class Invite(val zone: String) : Screen
+    data class People(val zone: String) : Screen
+    data class ZoneSettings(val zone: String) : Screen
     data object Settings : Screen
     data object Health : Screen
 
-    /** Somewhere to go back to inside the app. */
-    val hasBack get() = this is Zone || this == Devices || this == Settings || this == Health
+    /** Where "Back" leads, if anywhere inside the app. */
+    val back: Screen?
+        get() = when (this) {
+            is Zone, Link, Settings -> Home
+            is Invite -> Zone(zone)
+            is People -> Zone(zone)
+            is ZoneSettings -> Zone(zone)
+            Health -> Settings
+            else -> null
+        }
+
+    val ofZone: String? get() = when (this) {
+        is Zone -> id
+        is Invite -> zone
+        is People -> zone
+        is ZoneSettings -> zone
+        else -> null
+    }
 }
 
-/** What signing out means right now. */
-enum class SignOut { Checking, Normal, OnlyDevice, Offline }
+enum class Way { New, OtherDevice, LostDevices }
 
-class AppViewModel(app: Application) : AndroidViewModel(app) {
+/** The first start. Never saved anywhere: it may hold a recovery phrase. */
+data class Start(
+    val way: Way = Way.New,
+    val name: String = "",
+    val device: String = Build.MODEL,
+    val words: String = "",
+    val link: String = "",
+    /** Set while the new phrase is shown. */
+    val phrase: String? = null,
+    val written: Boolean = false,
+)
+
+/** The page for opening a link. */
+data class LinkForm(val link: String = "", val words: String = "", val needsWords: Boolean = false)
+
+/** Removing all data: asking, at it, and asking again if the others can't be told. */
+enum class Over { Sure, Working, Unreachable }
+
+/** What the screens can ask for. Does nothing by itself, so that they can be tested alone. */
+interface Actions {
+    fun navigate(to: Screen) {}
+    fun openAgain() {}
+    fun edit(start: Start) {}
+    fun begin() {}
+    fun copyPhrase(words: String) {}
+    fun edit(link: LinkForm) {}
+    fun openLink() {}
+    fun createZone(server: String, name: String) {}
+    fun invite(zone: String, purpose: Purpose, role: Role) {}
+    fun copyLink(p: PairingRecord, zoneName: String) {}
+    fun shareLink(p: PairingRecord, zoneName: String) {}
+    fun confirm(pairing: ULong) {}
+    fun cancel(pairing: ULong) {}
+    fun decide(transfer: ULong, yes: Boolean) {}
+    fun rename(zone: String, name: String) {}
+    fun setDays(zone: String, days: Int) {}
+    fun setZoneStripGps(zone: String, on: Boolean) {}
+    fun setPublish(zone: String, on: Boolean) {}
+    fun setAutoPull(zone: String, on: Boolean) {}
+    fun setRole(zone: String, member: String, role: Role) {}
+    fun removePerson(zone: String, member: String, name: String) {}
+    fun removeDevice(zone: String, device: String) {}
+    fun leave(zone: String) {}
+    fun forget(zone: String) {}
+    fun setPrefs(p: PrefsRecord) {}
+    fun askStartOver(ask: Boolean) {}
+    fun startOver(anyway: Boolean) {}
+    fun setUpPush() {}
+    fun setPresence(on: Boolean) {}
+}
+
+fun shareText(p: PairingRecord, zoneName: String) = when (p.purpose) {
+    Purpose.PERSON -> "Join my zone “$zoneName” in ShareZone: install the app and open this link in it:\n${p.link}"
+    else -> p.link
+}
+
+class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
     private val ctx get() = getApplication<Application>()
+    private val saved get() = ctx.getSharedPreferences(Core.PREFS, Context.MODE_PRIVATE)
 
-    private val _screen = MutableStateFlow<Screen>(if (signedIn()) Screen.Connecting else Screen.Setup)
-    val screen: StateFlow<Screen> = _screen.asStateFlow()
+    private val at = MutableStateFlow<Screen>(Screen.Home)
+    val screen: StateFlow<Screen> = combine(Core.state, Core.me, at, ::place).stateIn(viewModelScope, SharingStarted.Eagerly, place(Core.state.value, Core.me.value, at.value))
     val busy = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
-    val zones = MutableStateFlow<List<ZoneRecord>>(emptyList())
-    val entries = MutableStateFlow<List<EntryRecord>>(emptyList())
-    /** Names of the open zone's devices by id. */
-    val deviceNames = MutableStateFlow<Map<String, String>>(emptyMap())
-    /** The entry open in the gallery. */
+    val start = MutableStateFlow(Start())
+    val link = MutableStateFlow(LinkForm())
+    val files = MutableStateFlow<List<FileRecord>>(emptyList())
+    /** The file open in the gallery. */
     val viewing = MutableStateFlow<String?>(null)
-    val fileActions = FileActions(download = ::download, stop = { cancelTransfer(it.requestId) }, open = ::open, share = ::send)
-    val publish = MutableStateFlow(true)
-    val devices = MutableStateFlow<List<DeviceRecord>>(emptyList())
-    /** The same on all of the user's devices; others compare it after the user started over. */
-    val accountFingerprint = MutableStateFlow<String?>(null)
-    /** Zone members who started over with new devices and aren't confirmed yet. */
-    val identities = MutableStateFlow<List<NewIdentityRecord>>(emptyList())
-    /** Anchors the user put off ("Not now") until the app restarts. */
-    private val identitiesLater = mutableSetOf<String>()
-    val signOutQuestion = MutableStateFlow<SignOut?>(null)
+    val fileActions = FileActions(download = ::download, stop = { Core.now()?.stop(it.id) }, open = ::open, share = ::send, unshare = ::unshare)
     val access = MutableStateFlow(MediaScanner.access(app))
-    val transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
-    val prefs = MutableStateFlow<TransferPrefsRecord?>(null)
+    val prefs = MutableStateFlow<PrefsRecord?>(null)
     val pushStatus = MutableStateFlow("")
     val health = MutableStateFlow<Health.State?>(null)
-    val autoPull = MutableStateFlow(false)
-    val userId: String? get() = Core.get()?.let { runCatching { it.userId() }.getOrNull() }
-    /** On [Screen.Connecting]: the last attempt failed, the next one follows by itself. */
-    val unreachable = MutableStateFlow(false)
-    private var connecting: Job? = null
-    private var pendingPoll: Job? = null
-    private var transferWatch: Job? = null
-    private var syncSoon: Job? = null
+    val over = MutableStateFlow<Over?>(null)
+    /** For the next zone: where the last one is. */
+    val server = MutableStateFlow(saved.getString(SERVER, null) ?: BuildConfig.DEFAULT_SERVER)
+    private val failed = mutableSetOf<ULong>()
 
-    private fun describe(e: Throwable): String = when (e) {
-        is SzException.Server -> e.msg
-        is SzException.Network -> "Can't reach the server (${e.msg})"
-        is SzException.Security -> "Security check failed: ${e.msg}"
-        is SzException.Other -> e.msg
-        else -> e.message ?: e.javaClass.simpleName
+    private fun place(state: Core.State, me: MeRecord?, at: Screen): Screen = when {
+        state is Core.State.Failed -> Screen.Broken(state.why)
+        state !is Core.State.Open -> Screen.Opening
+        me == null -> Screen.Welcome
+        else -> at
     }
 
-    private fun signedIn() = Core.get()?.isSignedIn() == true
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            combine(screen, Core.news) { s, _ -> s.ofZone }.collectLatest { zone ->
+                files.value = zone?.let { z -> Core.now()?.let { runCatching { it.files(z) }.getOrNull() } } ?: emptyList()
+                // One's own data was removed, or the zone was left.
+                if (zone != null && Core.zones.value.none { it.id == zone }) navigate(Screen.Home)
+            }
+        }
+        viewModelScope.launch { Core.pairings.collect(::settle) }
+        viewModelScope.launch {
+            Core.transfers.collect { all ->
+                all.forEach { t -> (t.phase as? Phase.Failed)?.let { if (failed.add(t.id)) message.value = "Couldn't get ${t.name}: ${it.why}" } }
+            }
+        }
+        viewModelScope.launch { combine(Core.zones, Core.state) { _, _ -> }.collect { look() } }
+    }
 
-    /** No answer from ShareZone itself: no connection, or only a proxy in front of it answers. */
-    private fun isUnreachable(e: Throwable) =
-        e is SzException.Network || (e is SzException.Server && e.status >= 500u)
+    /** What depends on settings outside of the app. */
+    private fun look() {
+        access.value = MediaScanner.access(ctx)
+        health.value = Health.check(ctx)
+        pushStatus.value = Push.status(ctx)
+        prefs.value = Core.now()?.prefs()
+    }
 
     /** Run [block] off the main thread with a busy indicator; errors become a message. */
     private fun task(block: suspend (ShareZone) -> Unit) {
-        val sz = Core.get() ?: return
+        val sz = Core.now() ?: return
         viewModelScope.launch {
             busy.value = true
             try {
                 withContext(Dispatchers.IO) { block(sz) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                message.value = describe(e)
+                message.value = e.explain()
             } finally {
                 busy.value = false
             }
         }
     }
 
-    fun start() {
-        val sz = Core.get()
-        if (sz == null || !sz.isSignedIn()) {
-            _screen.value = Screen.Setup
-            return
-        }
-        if (_screen.value == Screen.Setup) _screen.value = Screen.Connecting
-        connecting?.cancel()
-        connecting = viewModelScope.launch {
-            while (isActive) {
-                busy.value = true
-                val state = try {
-                    withContext(Dispatchers.IO) { sz.deviceState() }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (_screen.value != Screen.Connecting) {
-                        message.value = describe(e)
-                        return@launch
-                    }
-                    if (!isUnreachable(e)) {
-                        message.value = describe(e)
-                        _screen.value = Screen.Setup
-                        return@launch
-                    }
-                    null
-                } finally {
-                    busy.value = false
-                }
-                if (state != null) {
-                    unreachable.value = false
-                    arrived(state)
-                    return@launch
-                }
-                unreachable.value = true
-                delay(5000)
-            }
-        }
-    }
-
-    private fun arrived(state: String) {
-        when (state) {
-            "active" -> {
-                if (_screen.value == Screen.Connecting || _screen.value == Screen.Pending) _screen.value = Screen.Home
-                refresh()
-                Transfers.registerPush(ctx)
-                onVisible()
-            }
-            "pending" -> showPending()
-            else -> {
-                message.value = "This device was revoked. Sign in again."
-                signOut(anyway = true)
-            }
-        }
-    }
-
-    fun navigate(s: Screen) {
+    override fun navigate(to: Screen) {
         viewing.value = null
-        _screen.value = s
-        when (s) {
-            is Screen.Zone -> openZone(s.id)
-            Screen.Devices -> loadDevices()
-            Screen.Settings -> loadSettings()
-            Screen.Health -> health.value = Health.check(ctx)
-            Screen.Home -> refresh()
-            else -> {}
-        }
+        at.value = to
+        look()
     }
 
     fun back() {
-        when (_screen.value) {
-            is Screen.Zone, Screen.Devices, Screen.Settings -> navigate(Screen.Home)
-            Screen.Health -> navigate(Screen.Settings)
-            else -> {}
+        screen.value.back?.let(::navigate)
+    }
+
+    override fun openAgain() {
+        Core.scope.launch { Core.open() }
+    }
+
+    // ------------------------------------------------------------ first start
+
+    override fun edit(start: Start) {
+        this.start.value = start
+    }
+
+    /** "Continue", on any of the ways to begin. */
+    override fun begin() {
+        val s = start.value
+        val sz = Core.now() ?: return
+        val (name, device) = s.name.trim() to s.device.trim()
+        if ((s.way != Way.OtherDevice && name.isEmpty()) || device.isEmpty()) {
+            message.value = "Please fill in the names."
+            return
+        }
+        val found = parseLink(s.link)
+        when (s.way) {
+            Way.New -> if (s.phrase == null) start.value = s.copy(phrase = newPhrase(), written = false) else if (s.written) introduce(sz, name, device, s.phrase) {}
+            Way.OtherDevice -> when (found?.purpose) {
+                null -> message.value = "This isn't a complete ShareZone link."
+                Purpose.DEVICE -> task { it.join(found.link, device, null) }
+                else -> message.value = "This link isn't for one of your own devices. On your other device, choose “Invite”, then “A device of mine”."
+            }
+            Way.LostDevices ->
+                if (found?.purpose != Purpose.RECOVER) message.value = "Ask someone in your zone for a link: “Invite”, then “Someone who lost their devices”."
+                else introduce(sz, name, device, s.words) { it.join(found.link, null, null) }
         }
     }
 
-    // ------------------------------------------------------------ setup
-
-    private fun afterLogin(state: String) {
+    private fun introduce(sz: ShareZone, name: String, device: String, words: String, then: suspend (ShareZone) -> Unit) = task {
+        it.introduce(name, device, words)
+        val tapped = start.value.takeIf { s -> s.way == Way.New }?.link.orEmpty()
+        start.value = Start()
+        at.value = Screen.Home
+        if (parseLink(tapped) != null) {
+            link.value = LinkForm(tapped)
+            at.value = Screen.Link
+        }
+        Core.lists(sz)
         Work.armAll(ctx)
-        Transfers.registerPush(ctx)
-        if (state == "pending") showPending() else {
-            _screen.value = Screen.Home
-            refresh()
-            onVisible()
-        }
+        then(it)
     }
 
-    fun signIn(server: String, user: String, password: String) {
-        viewModelScope.launch {
-            busy.value = true
-            try {
-                val state = withContext(Dispatchers.IO) {
-                    Core.open(server).login(user, password, Build.MODEL)
-                }
-                afterLogin(state)
-            } catch (e: Exception) {
-                message.value = describe(e)
-            } finally {
-                busy.value = false
+    override fun copyPhrase(words: String) {
+        copy(words, secret = true)
+        message.value = "Copied. Paste them into your password manager, for example."
+    }
+
+    private fun copy(text: String, secret: Boolean = false) {
+        val clip = ClipData.newPlainText("ShareZone", text)
+        // Then the system doesn't show it when it says that something was copied.
+        if (secret) clip.description.extras = PersistableBundle().apply {
+            putBoolean(if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE else "android.content.extra.IS_SENSITIVE", true)
+        }
+        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+    }
+
+    // ------------------------------------------------------------ links
+
+    /** A link was tapped or scanned with another app: show it, and wait for the user to go on. */
+    fun arrived(text: String) {
+        val found = parseLink(text)
+        if (found == null) {
+            message.value = "This isn't a complete ShareZone link."
+            return
+        }
+        // Whichever of the two is on screen, once it's known.
+        link.value = LinkForm(found.link)
+        val way = when (found.purpose) {
+            Purpose.PERSON -> Way.New
+            Purpose.DEVICE -> Way.OtherDevice
+            Purpose.RECOVER -> Way.LostDevices
+        }
+        if (start.value.phrase == null) start.value = start.value.copy(way = way, link = found.link) else start.value = start.value.copy(link = found.link)
+        navigate(Screen.Link)
+    }
+
+    override fun edit(link: LinkForm) {
+        this.link.value = link
+    }
+
+    override fun openLink() {
+        val l = link.value
+        val sz = Core.now() ?: return
+        val found = parseLink(l.link)
+        when {
+            found == null -> message.value = "This isn't a complete ShareZone link."
+            found.purpose == Purpose.RECOVER && l.words.isBlank() && !sz.knowsPhrase() -> {
+                link.value = l.copy(needsWords = true)
+                message.value = "This link brings back someone who lost their devices. It needs your recovery phrase, too."
+            }
+            else -> task {
+                it.join(found.link, null, l.words.trim().ifEmpty { null })
+                link.value = LinkForm()
+                navigate(Screen.Home)
             }
         }
     }
 
-    /** `invite` may be a bare token or text containing `sharezone:invite:<token>`. */
-    fun redeem(server: String, invite: String, user: String, password: String) {
-        val token = Regex("sharezone:invite:([A-Za-z0-9_-]+)").find(invite)?.groupValues?.get(1) ?: invite.trim()
-        viewModelScope.launch {
-            busy.value = true
-            try {
-                val state = withContext(Dispatchers.IO) {
-                    val sz = Core.open(server)
-                    sz.redeemInvite(token, user, password)
-                    sz.login(user, password, Build.MODEL)
-                }
-                afterLogin(state)
-            } catch (e: Exception) {
-                message.value = describe(e)
-            } finally {
-                busy.value = false
+    override fun invite(zone: String, purpose: Purpose, role: Role) = task {
+        it.invite(zone, purpose, role)
+        navigate(Screen.Zone(zone))
+    }
+
+    override fun copyLink(p: PairingRecord, zoneName: String) {
+        copy(shareText(p, zoneName))
+        message.value = "Copied."
+    }
+
+    override fun shareLink(p: PairingRecord, zoneName: String) {
+        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, shareText(p, zoneName))
+        ctx.startActivity(Intent.createChooser(send, "Send link").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    override fun confirm(pairing: ULong) {
+        Core.now()?.confirmPairing(pairing)
+    }
+
+    override fun cancel(pairing: ULong) {
+        Core.now()?.cancelPairing(pairing)
+    }
+
+    /** Take what's done off the list, and say so. */
+    private fun settle(all: List<PairingRecord>) {
+        val sz = Core.now() ?: return
+        for (p in all) {
+            val zone = (p.stage as? Stage.Done)?.zoneId ?: continue
+            sz.cancelPairing(p.id)
+            Core.lists(sz)
+            val name = Core.zones.value.firstOrNull { it.id == zone }?.name.orEmpty()
+            // One's own zones are there: new ones probably belong on the same server.
+            if (p.zoneId == null && p.purpose != Purpose.PERSON && saved.getString(SERVER, null) == null) parseLink(p.link)?.let { save(it.server) }
+            message.value = when {
+                p.zoneId != null && p.purpose == Purpose.DEVICE -> "Your other device has all your zones now."
+                p.zoneId != null -> "${p.who ?: "The other side"} is in “$name” now."
+                p.purpose == Purpose.DEVICE -> "This phone has all your zones now."
+                else -> "You're in “$name” now."
+            }
+            if (p.zoneId == null) {
+                start.value = Start()
+                Work.armAll(ctx)
+                navigate(if (p.purpose == Purpose.DEVICE) Screen.Home else Screen.Zone(zone))
             }
         }
     }
 
-    private fun showPending() {
-        _screen.value = Screen.Pending
-        pendingPoll?.cancel()
-        pendingPoll = viewModelScope.launch(Dispatchers.IO) {
-            while (isActive && _screen.value == Screen.Pending) {
-                delay(3000)
-                val st = runCatching { Core.get()?.deviceState() }.getOrNull()
-                if (st == "active") {
-                    _screen.value = Screen.Home
-                    refresh()
-                    onVisible()
-                }
-            }
-        }
-    }
-
-    /** Ask before signing out; what it means depends on whether there is another device. */
-    fun askSignOut() {
-        val sz = Core.get() ?: return
-        signOutQuestion.value = SignOut.Checking
-        viewModelScope.launch(Dispatchers.IO) {
-            val meaning = runCatching { sz.isOnlyDevice() }.fold(
-                { only -> if (only) SignOut.OnlyDevice else SignOut.Normal },
-                { e -> if (isUnreachable(e)) SignOut.Offline else SignOut.Normal },
-            )
-            // Unless it was cancelled meanwhile.
-            signOutQuestion.compareAndSet(SignOut.Checking, meaning)
-        }
-    }
-
-    /**
-     * Removes this phone from the user's devices (zones change their keys) and forgets everything.
-     * If the server can't be told, only with [anyway]: it would go on counting this phone, and
-     * without another device the user couldn't sign in again.
-     */
-    fun signOut(anyway: Boolean) {
-        signOutQuestion.value = null
-        viewModelScope.launch(Dispatchers.IO) {
-            busy.value = true
-            val told = runCatching { Core.get()?.signOut() }.isSuccess
-            busy.value = false
-            if (!told && !anyway) {
-                signOutQuestion.value = SignOut.Offline
-                return@launch
-            }
-            withContext(Dispatchers.Main) { onHidden() }
-            Transfers.unregisterPush(ctx)
-            Presence.set(ctx, false)
-            Core.reset()
-            zones.value = emptyList()
-            identities.value = emptyList()
-            viewing.value = null
-            _screen.value = Screen.Setup
-        }
-    }
-
-    /** The person confirmed the fingerprint: trust their new devices, then catch up. */
-    fun confirmIdentity(n: NewIdentityRecord) = task {
-        try {
-            it.confirmIdentity(n.userId, n.anchor)
-        } finally {
-            loadIdentities(it) // refused if they started over once more: show the current one
-        }
-        refresh()
-    }
-
-    fun laterIdentity(n: NewIdentityRecord) {
-        identitiesLater += n.anchor
-        identities.value = identities.value - n
-    }
-
-    private fun loadIdentities(sz: ShareZone) {
-        identities.value = sz.newIdentities().filter { it.anchor !in identitiesLater }
+    private fun save(used: String) {
+        saved.edit().putString(SERVER, used).apply()
+        server.value = used
     }
 
     // ------------------------------------------------------------ zones
 
-    /** Scan, hash and sync everything, then reload what's on screen. */
-    fun refresh() = task { sz ->
-        access.value = MediaScanner.access(ctx)
-        MediaScanner.scan(ctx, sz)
-        MediaScanner.reconcile(ctx, sz)
-        MediaScanner.hashPending(ctx, sz)
-        val results = sz.syncAll()
-        results.firstOrNull { it.error != null }?.let { message.value = "Sync: ${it.error}" }
-        loadIdentities(sz)
-        zones.value = sz.zones()
-        (screen.value as? Screen.Zone)?.let { entries.value = sz.entries(it.id) }
+    /** Look for new photos and share them. The others' news come by themselves. */
+    fun refresh() {
+        if (Core.me.value == null) return
+        look()
+        Core.scope.launch {
+            val sz = Core.get() ?: return@launch
+            runCatching { MediaScanner.share(ctx, sz, gone = true) }.onFailure { message.value = it.explain() }
+        }
     }
 
-    private fun openZone(id: String) {
-        val sz = Core.get() ?: return
-        entries.value = runCatching { sz.entries(id) }.getOrDefault(emptyList())
-        publish.value = runCatching { sz.zonePublish(id) }.getOrDefault(true)
-        autoPull.value = runCatching { sz.autoPull(id) }.getOrDefault(false)
-        deviceNames.value = emptyMap()
-        // Quietly: without an answer the files are from "another device".
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { sz.deviceNames(id) }.onSuccess { if (screen.value == Screen.Zone(id)) deviceNames.value = it }
+    fun syncNow() = task {
+        MediaScanner.share(ctx, it, gone = true)
+        it.sync()
+    }
+
+    override fun createZone(server: String, name: String) {
+        val at = server.trim().ifEmpty { BuildConfig.DEFAULT_SERVER }
+        if (name.isBlank()) {
+            message.value = "Give the zone a name."
+            return
         }
         task {
-            it.syncZone(id)
-            entries.value = it.entries(id)
-            zones.value = it.zones()
-            loadIdentities(it)
+            val id = it.createZone(at, name)
+            save(at)
+            Core.lists(it)
+            navigate(Screen.Zone(id))
         }
     }
 
-    fun createZone(name: String) = task {
-        val id = it.createZone(name)
-        zones.value = it.zones()
-        _screen.value = Screen.Zone(id)
-        entries.value = it.entries(id)
+    override fun rename(zone: String, name: String) = task { it.renameZone(zone, name) }
+
+    override fun setDays(zone: String, days: Int) = task {
+        it.setDays(zone, days.toUInt())
+        message.value = "This counts for files shared from now on."
     }
 
-    fun setPublish(zone: String, on: Boolean) {
-        Core.get()?.setZonePublish(zone, on)
-        publish.value = on
+    override fun setZoneStripGps(zone: String, on: Boolean) = task { it.setZoneStripGps(zone, on) }
+
+    override fun setPublish(zone: String, on: Boolean) = task {
+        it.setZonePublish(zone, on)
+        Core.lists(it)
     }
 
-    fun admit(zone: String, userId: String, role: String) = task {
-        it.addMember(zone, userId, role)
-        zones.value = it.zones()
+    override fun setAutoPull(zone: String, on: Boolean) = task {
+        it.setAutoPull(zone, on)
+        Core.lists(it)
     }
 
-    fun setAutoPull(zone: String, on: Boolean) {
-        Core.get()?.setAutoPull(zone, on)
-        autoPull.value = on
-        if (on) viewModelScope.launch(Dispatchers.IO) { Transfers.autoPull(ctx) }
+    override fun setRole(zone: String, member: String, role: Role) = task { it.setRole(zone, member, role) }
+
+    override fun removePerson(zone: String, member: String, name: String) = task {
+        it.removePerson(zone, member)
+        message.value = "$name is no longer in this zone."
     }
 
-    fun setRole(zone: String, user: String, role: String) = task {
-        it.setMemberRole(zone, user, role)
-        zones.value = it.zones()
+    override fun removeDevice(zone: String, device: String) = task {
+        it.removeDevice(zone, device)
+        message.value = "Removed from this zone. If you lost it, do the same in your other zones."
     }
 
-    fun removeMember(zone: String, user: String) = task {
-        it.removeMember(zone, user)
-        zones.value = it.zones()
+    override fun leave(zone: String) = task {
+        it.leave(zone)
+        navigate(Screen.Home)
     }
 
-    fun renameZone(zone: String, name: String) = task {
-        it.renameZone(zone, name)
-        zones.value = it.zones()
+    override fun forget(zone: String) = task {
+        it.forget(zone)
+        navigate(Screen.Home)
     }
 
-    fun setZoneStripGps(zone: String, on: Boolean) = task {
-        it.setZoneStripGps(zone, on)
-        zones.value = it.zones()
-    }
+    // ------------------------------------------------------------ files
 
-    fun setExpiry(zone: String, days: Int) = task {
-        it.setZoneExpiry(zone, days.toUInt())
-        zones.value = it.zones()
-    }
-
-    /** Creates an invite and hands the text to [onReady] (on the main thread) for sharing. */
-    fun invite(zone: String, role: String, onReady: (String) -> Unit) {
-        val sz = Core.get() ?: return
-        viewModelScope.launch {
+    private fun download(f: FileRecord) {
+        val sz = Core.now() ?: return
+        // Not in this screen's scope: it goes on without it.
+        Core.scope.launch {
             try {
-                val inv = withContext(Dispatchers.IO) { sz.createZoneInvite(zone, role) }
-                onReady("Join my ShareZone: install the app, choose \"I have an invite\" and paste this:\nsharezone:invite:${inv.token}")
-            } catch (e: Exception) {
-                message.value = describe(e)
+                sz.download(f.zoneId, f.id)
+            } catch (e: SzException) {
+                // Once it had begun, the list of transfers says what became of it.
+                if (e.explain() != "stopped" && sz.transfers().none { it.fileId == f.id }) message.value = "Couldn't get ${f.name}: ${e.explain()}"
             }
         }
     }
 
-    // ------------------------------------------------------------ live updates and transfers (M4)
-
-    init {
-        // In stay-connected mode the service owns the event stream.
-        viewModelScope.launch { Presence.events.collect { if (transferWatch != null) show(it) } }
+    override fun decide(transfer: ULong, yes: Boolean) {
+        if (Core.now()?.decide(transfer, yes) == false && yes) message.value = "They have given up meanwhile."
     }
 
-    /** Bring what's on screen up to date after an event. */
-    private fun show(kind: String) {
-        when (kind) {
-            "entry_added", "entry_deleted", "keys_updated", "roster_changed", "zone_updated" -> syncLater()
-            "device_changed" -> {
-                // A member's device too: they may have started over.
-                syncLater()
-                if (_screen.value == Screen.Devices) loadDevices()
-            }
-            Presence.STOPPED -> Core.get()?.let { sz -> if (!Presence.enabled(ctx)) viewModelScope.launch(Dispatchers.IO) { sz.startEvents(listener) } }
-        }
-    }
-
-    private val listener = object : EventListener {
-        override fun onConnected(resync: Boolean) {
-            // Also without a gap in the events: with lists kept on the devices, the others are asked.
-            if (resync) refresh() else syncLater()
-        }
-
-        override fun onEvent(kind: String, zoneId: String?, serve: String?) {
-            serve?.let { Transfers.serve(ctx, it) }
-            show(kind)
-        }
-
-        override fun onDisconnected(reason: String) {}
-    }
-
-    /** The app is in front: live events, open requests, transfer progress. */
-    fun onVisible() {
-        val sz = Core.get() ?: return
-        if (!sz.isSignedIn() || _screen.value in listOf(Screen.Setup, Screen.Connecting, Screen.Pending)) return
-        health.value = Health.check(ctx)
-        viewModelScope.launch(Dispatchers.IO) {
-            // In stay-connected mode the service owns the event stream.
-            if (Presence.enabled(ctx)) Presence.start(ctx) else sz.startEvents(listener)
-            // Requests that arrived while no push could reach this phone.
-            runCatching { sz.incomingRequests() }.getOrDefault(emptyList()).forEach { Transfers.serve(ctx, it) }
-        }
-        transferWatch?.cancel()
-        transferWatch = viewModelScope.launch(Dispatchers.IO) {
-            val failedSeen = mutableSetOf<String>()
-            var doneSeen = 0
-            while (isActive) {
-                val list = sz.transfers()
-                transfers.value = list
-                list.filter { it.phase == "failed" && it.direction == "receive" && failedSeen.add(it.requestId) }
-                    .forEach { message.value = "Couldn't get ${it.name}: ${it.detail}" }
-                val done = list.count { it.phase == "done" }
-                if (done != doneSeen) {
-                    doneSeen = done
-                    (screen.value as? Screen.Zone)?.let { z -> entries.value = runCatching { sz.entries(z.id) }.getOrDefault(entries.value) }
-                }
-                if (sz.waitTransfersChanged(5000uL)) delay(200) // at most ~5 redraws a second
-            }
-        }
-    }
-
-    fun onHidden() {
-        connecting?.cancel() // MainActivity starts it again
-        if (!Presence.enabled(ctx)) Core.get()?.stopEvents()
-        transferWatch?.cancel()
-        transferWatch = null
-    }
-
-    private fun syncLater() {
-        syncSoon?.cancel()
-        syncSoon = viewModelScope.launch {
-            delay(1500)
-            val sz = Core.get() ?: return@launch
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val z = (screen.value as? Screen.Zone)?.id
-                    if (z != null) {
-                        sz.syncZone(z)
-                        entries.value = sz.entries(z)
-                    } else {
-                        sz.syncAll()
-                    }
-                    zones.value = sz.zones()
-                    // Someone in a zone may have started over.
-                    loadIdentities(sz)
-                }
-                Transfers.autoPull(ctx)
-            }
-        }
-    }
-
-    fun download(e: EntryRecord) = Transfers.download(ctx, e.zoneId, e.id, e.mime)
-
-    fun cancelTransfer(id: String) = Transfers.cancel(ctx, id)
-
-    fun decide(id: String, accept: Boolean) = Transfers.decide(ctx, id, accept)
-
-    fun open(e: EntryRecord) {
-        val uri = e.sharedUri() ?: return
-        try {
-            Transfers.open(ctx, uri, e.mime)
-        } catch (ex: Exception) {
-            message.value = "Can't open it (was it deleted?)"
-        }
+    private fun open(f: FileRecord) = with(f.sharedUri()) {
+        if (this != null && runCatching { Files.open(ctx, this, f.mime) }.isFailure) message.value = "Can't open it (was it deleted?)"
     }
 
     /** Hand the file to another app through the share sheet. */
-    private fun send(e: EntryRecord) {
-        val uri = e.sharedUri() ?: return
-        try {
-            Transfers.send(ctx, uri, e.mime)
-        } catch (ex: Exception) {
-            message.value = "Can't send it (was it deleted?)"
+    private fun send(f: FileRecord) = with(f.sharedUri()) {
+        if (this != null && runCatching { Files.send(ctx, this, f.mime) }.isFailure) message.value = "Can't send it (was it deleted?)"
+    }
+
+    private fun unshare(f: FileRecord) = task {
+        it.unshare(f.id)
+        message.value = "No longer shared. The file itself stays where it is."
+    }
+
+    // ------------------------------------------------------------ in front or not
+
+    fun onVisible() {
+        Notes.visible = true
+        Notes.show(ctx)
+        Awake.hold("screen")
+        look()
+        refresh()
+        Presence.start(ctx)
+    }
+
+    fun onHidden() {
+        Notes.visible = false
+        Notes.show(ctx)
+        Awake.release("screen")
+    }
+
+    // ------------------------------------------------------------ settings
+
+    override fun setPrefs(p: PrefsRecord) {
+        prefs.value = p
+        task { it.setPrefs(p) }
+    }
+
+    override fun askStartOver(ask: Boolean) {
+        over.value = if (ask) Over.Sure else null
+    }
+
+    override fun startOver(anyway: Boolean) {
+        over.value = Over.Working
+        viewModelScope.launch {
+            try {
+                Core.scope.async { Core.startOver(anyway) }.await()
+                over.value = null
+                server.value = BuildConfig.DEFAULT_SERVER
+                link.value = LinkForm()
+                at.value = Screen.Home
+            } catch (e: SzException) {
+                over.value = Over.Unreachable
+            }
         }
     }
 
-    fun setPrefs(p: TransferPrefsRecord) {
-        Core.get()?.let { runCatching { it.setTransferPrefs(p) } }
-        prefs.value = p
-    }
-
-    fun setPresence(on: Boolean) {
+    override fun setPresence(on: Boolean) {
         Presence.set(ctx, on)
-        if (!on) Core.get()?.let { sz -> viewModelScope.launch(Dispatchers.IO) { sz.startEvents(listener) } }
-        health.value = Health.check(ctx)
+        look()
     }
 
-    fun setUpPush() {
-        Transfers.registerPush(ctx)
-        pushStatus.value = Transfers.pushStatus(ctx)
+    override fun setUpPush() {
+        Push.again(ctx)
+        look()
     }
 
-    // ------------------------------------------------------------ devices
-
-    fun loadDevices() = task {
-        accountFingerprint.value = it.accountFingerprint()
-        devices.value = it.ownDevices()
-    }
-
-    private fun loadSettings() {
-        prefs.value = Core.get()?.let { runCatching { it.transferPrefs() }.getOrNull() }
-        pushStatus.value = Transfers.pushStatus(ctx)
-    }
-
-    fun approve(deviceOrQr: String, name: String) = task {
-        it.approveDevice(deviceOrQr, name)
-        devices.value = it.ownDevices()
-        message.value = "Device approved"
-    }
-
-    fun revoke(id: String) = task {
-        it.revokeDevice(id)
-        devices.value = it.ownDevices()
+    companion object {
+        private const val SERVER = "zone_server"
     }
 }

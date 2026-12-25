@@ -1,6 +1,7 @@
 package dev.sharezone
 
 import android.Manifest
+import android.content.Intent
 import android.database.ContentObserver
 import android.os.Build
 import android.os.Bundle
@@ -12,8 +13,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.getValue
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
@@ -30,7 +37,7 @@ class MainActivity : ComponentActivity() {
 
     private val askPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         vm.access.value = MediaScanner.access(this)
-        Work.armAll(this)
+        if (Core.me.value != null) Work.armAll(this)
         vm.refresh()
     }
 
@@ -48,12 +55,33 @@ class MainActivity : ComponentActivity() {
         setContent {
             ShareZoneTheme {
                 val screen by vm.screen.collectAsStateWithLifecycle()
-                BackHandler(enabled = screen.hasBack) { vm.back() }
+                BackHandler(enabled = screen.back != null) { vm.back() }
                 AppUi(vm, onRequestAccess = ::requestMediaAccess)
             }
         }
-        vm.start()
+        if (savedInstanceState == null) linkIn(intent)
         UpdateWork.arm(this)
+        lifecycleScope.launch {
+            // Also once the first start is done, or its data is open.
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    Core.me.map { it != null }.distinctUntilChanged().collect { if (it) vm.onVisible() }
+                } finally {
+                    vm.onHidden()
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        linkIn(intent)
+    }
+
+    /** A tapped `sharezone:` link; not again when the app is opened from the recent apps. */
+    private fun linkIn(i: Intent) {
+        if (i.action != Intent.ACTION_VIEW || i.scheme != "sharezone" || i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        i.dataString?.let(vm::arrived)
     }
 
     override fun onResume() {
@@ -64,16 +92,9 @@ class MainActivity : ComponentActivity() {
         // All files access was just granted or withdrawn: watch MediaStore.Files too, or stop.
         if (access.allFiles != vm.access.value.allFiles) Work.armIndex(this, androidx.work.ExistingWorkPolicy.REPLACE)
         vm.access.value = access
-        if (vm.screen.value == Screen.Connecting) {
-            vm.start()
-        } else if (vm.screen.value != Screen.Setup && vm.screen.value != Screen.Pending) {
-            vm.refresh()
-            vm.onVisible()
-        }
     }
 
     override fun onPause() {
-        vm.onHidden()
         contentResolver.unregisterContentObserver(observer)
         handler.removeCallbacks(refreshSoon)
         super.onPause()

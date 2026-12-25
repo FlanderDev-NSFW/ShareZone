@@ -283,7 +283,7 @@ async fn back_with_the_recovery_phrase() {
 #[tokio::test]
 async fn the_server_only_takes_what_is_signed_for() {
     let h = host_at("127.0.0.1:0", Limits { box_bytes: 3 << 10, total_bytes: 5 << 10, ..Default::default() }).await;
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::tls_config()).build().unwrap();
     let (key, other) = (DeviceKey::generate(), DeviceKey::generate());
     let send = async |sign: &DeviceKey, to: &str, time: u64, body: Vec<u8>, signed: &[u8]| {
         let s = sign.sign(&request_bytes("POST", to, 0, time, signed));

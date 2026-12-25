@@ -161,7 +161,7 @@ impl Root {
             for (r, text) in [(ZoneRole::Owner, "Make owner"), (ZoneRole::Member, "Make member"), (ZoneRole::Viewer, "Let only look")] {
                 if r != p.role {
                     let m = id.clone();
-                    line = line.child(button(format!("role-{m}-{}", r.as_str()), text, false).on_click(click(cx, move |this, cx| {
+                    line = line.child(button(format!("role-{m}-{}", r as u8), text, false).on_click(click(cx, move |this, cx| {
                         let m = m.clone();
                         this.ask(cx, |hub| async move { hub.set_role(&zone, &m, r).await }, |_, _, _| {})
                     })));

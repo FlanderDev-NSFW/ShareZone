@@ -67,7 +67,7 @@ impl Bell {
 /// `at`: the server's address, [`PREFIX`] included.
 async fn dial(at: &str) -> Result<Socket, String> {
     let url = format!("{at}/live").replacen("http", "ws", 1);
-    let tls = Connector::Rustls(Arc::new(sharezone_core::api::tls_config()));
+    let tls = Connector::Rustls(Arc::new(sharezone_core::tls_config()));
     let connecting = connect_async_tls_with_config(url, None, false, Some(tls));
     Ok(tokio::time::timeout(STEP, connecting).await.map_err(|_| "connecting takes too long")?.map_err(|e| e.to_string())?.0)
 }

@@ -3,19 +3,12 @@ package dev.sharezone
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.doubleClick
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -24,29 +17,20 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
-import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
-import uniffi.sharezone_ffi.EntryRecord
+import uniffi.sharezone_ffi.FileRecord
+import uniffi.sharezone_ffi.Phase
 import uniffi.sharezone_ffi.TransferRecord
 import java.io.ByteArrayOutputStream
 import java.io.File
 
-/** The file list and the gallery, drawn for real on the JVM. Pictures: build/test-screens. */
-@RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], application = android.app.Application::class, qualifiers = "w380dp-h800dp-xhdpi")
-class FilesTest {
-    @get:Rule val ui = createAndroidComposeRule<androidx.activity.ComponentActivity>()
-
+/** The file list and the gallery. */
+class FilesTest : ScreenTest() {
     private fun picture(w: Int, h: Int, color: Int) = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
         Canvas(it).run {
             drawColor(color)
@@ -56,55 +40,46 @@ class FilesTest {
 
     private fun bytes(b: Bitmap) = ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.PNG, 90, it) }.toByteArray()
 
-    private fun entry(id: String, name: String, kind: String, mime: String, mine: Boolean = false, thumb: ByteArray? = null, downloaded: String? = null, ownFile: String? = null) = EntryRecord(
-        id = id, zoneId = "z", sourceDevice = if (mine) "me" else "tab", mine = mine, name = name, size = 2_345_678uL, mime = mime, kind = kind, blake3 = null,
-        takenAt = 1_700_000_000_000, thumb = thumb, createdAt = System.currentTimeMillis() - 600_000, expiresAt = System.currentTimeMillis() + 5 * 86_400_000L,
-        problem = null, downloaded = downloaded, ownFile = ownFile,
+    private fun file(id: String, name: String, kind: String, mime: String, mine: Boolean = false, thumb: ByteArray? = null, local: String? = null) = FileRecord(
+        id = id, zoneId = "z", mine = mine, from = if (mine) "this device" else "Bob (Bob's phone)", here = mine, name = name, size = 2_345_678uL, mime = mime, kind = kind,
+        takenAt = 1_700_000_000_000, thumb = thumb, sharedAt = System.currentTimeMillis() - 600_000, expiresAt = System.currentTimeMillis() + 5 * 86_400_000L, local = local,
     )
 
-    private lateinit var entries: List<EntryRecord>
-    private val names = mapOf("tab" to "Tablet")
+    private lateinit var entries: List<FileRecord>
 
     @Before fun pictures() {
         val file = File.createTempFile("sz-test", ".png").apply { writeBytes(bytes(picture(1600, 1200, 0xff1565c0.toInt()))); deleteOnExit() }
         entries = listOf(
-            entry("a", "sz-test-harbour-at-dusk-with-a-long-name.jpg", "photo", "image/jpeg", thumb = bytes(picture(256, 192, 0xff2e7d32.toInt()))),
-            entry("b", "sz-test-mine.png", "screenshot", "image/png", mine = true, thumb = bytes(picture(256, 192, 0xff1565c0.toInt())), ownFile = file.path),
-            entry("c", "sz-test-report.pdf", "download", "application/pdf", downloaded = "content://downloads/1"),
+            file("a", "sz-test-harbour-at-dusk-with-a-long-name.jpg", "photo", "image/jpeg", thumb = bytes(picture(256, 192, 0xff2e7d32.toInt()))),
+            file("b", "sz-test-mine.png", "screenshot", "image/png", mine = true, thumb = bytes(picture(256, 192, 0xff1565c0.toInt())), local = file.path),
+            file("c", "sz-test-report.pdf", "download", "application/pdf", local = "content://downloads/1"),
         )
     }
 
-    private fun shot(name: String) {
-        val out = File("build/test-screens").apply { mkdirs() }
-        File(out, "$name.png").outputStream().use { ui.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 90, it) }
-    }
-
-    private fun transfer(phase: String, done: ULong = 0uL) = TransferRecord(
-        requestId = "r", entryId = "a", zoneId = "z", name = "x", direction = "receive", peer = "Tablet", phase = phase, detail = null, path = null, done = done, total = 100uL,
-    )
+    private fun transfer(phase: Phase, done: ULong = 0uL) = TransferRecord(id = 1uL, zoneId = "z", fileId = "a", name = "x", who = "Bob", phase = phase, done = done, total = 100uL)
 
     @Test fun aRowOffersWhatFits() {
         val calls = mutableListOf<String>()
         var viewed: String? = null
         var t by mutableStateOf<TransferRecord?>(null)
-        val actions = FileActions(download = { calls += "get ${it.id}" }, stop = { calls += "stop ${it.requestId}" }, open = { calls += "open ${it.id}" })
-        ui.setContent {
-            ShareZoneTheme { Surface { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { entries.forEach { e -> FileRow(e, t.takeIf { e.id == "a" }, names, actions) { viewed = e.id } } } } }
-        }
-        shot("list")
+        val actions = FileActions(download = { calls += "get ${it.id}" }, stop = { calls += "stop ${it.id}" }, open = { calls += "open ${it.id}" })
+        show { Page(emptyList(), emptyList(), emptyList(), object : Actions {}) { zoneItems(zone(), entries, listOfNotNull(t), actions, object : Actions {}) { viewed = it } } }
+        shots("list")
         ui.onNodeWithContentDescription("Download ${entries[0].name}").performClick()
         ui.onNodeWithContentDescription("Open ${entries[2].name}").performClick()
         ui.onNodeWithText("sz-test-mine.png").performClick()
         assertEquals("b", viewed)
-        t = transfer("transferring", 40uL)
+        t = transfer(Phase.Moving, 40uL)
         ui.onNodeWithContentDescription("Stop downloading ${entries[0].name}").performClick()
         shot("list-receiving")
-        assertEquals(listOf("get a", "open c", "stop r"), calls)
+        t = transfer(Phase.Failed("the other device doesn't wake up"))
+        ui.onNodeWithText("Download failed").assertIsDisplayed()
+        assertEquals(listOf("get a", "open c", "stop 1"), calls)
     }
 
     @Test fun theGallerySwipesZoomsAndCloses() {
         var current: String? = "a"
-        ui.setContent { Gallery(entries, emptyList(), names, "a", FileActions(), onTurn = { current = it }, onClose = { current = null }) }
+        ui.setContent { Gallery(entries, emptyList(), "a", FileActions(), onTurn = { current = it }, onClose = { current = null }) }
         ui.onNodeWithText("1 of 3").assertIsDisplayed()
         ui.onNodeWithText("Download (2.3 MB)").assertIsDisplayed()
         shot("gallery-preview")
@@ -140,7 +115,7 @@ class FilesTest {
 
     @Test fun pullingDownClosesTheGallery() {
         var open = true
-        ui.setContent { Gallery(entries, emptyList(), names, "b", FileActions(), onTurn = {}, onClose = { open = false }) }
+        ui.setContent { Gallery(entries, emptyList(), "b", FileActions(), onTurn = {}, onClose = { open = false }) }
         ui.onRoot().performTouchInput { swipeDown() }
         ui.waitForIdle()
         assertTrue(!open)
@@ -149,7 +124,7 @@ class FilesTest {
     @Test fun anEntryThatDisappearsDoesntBreakTheGallery() {
         var list by mutableStateOf(entries)
         var closed = false
-        ui.setContent { Gallery(list, emptyList(), names, "c", FileActions(), onTurn = {}, onClose = { closed = true }) }
+        ui.setContent { Gallery(list, emptyList(), "c", FileActions(), onTurn = {}, onClose = { closed = true }) }
         ui.onNodeWithText("3 of 3").assertIsDisplayed()
         list = entries.take(2)
         ui.waitForIdle()

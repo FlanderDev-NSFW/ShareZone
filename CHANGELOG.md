@@ -2,22 +2,21 @@
 
 ## Unreleased
 
-- **Desktop: no more accounts.** You start with a name and twelve recovery words instead of an invite and a password. You add people and your own devices with a link or QR code and compare a number; the server learns neither names nor zones nor who is in them. New: people who can only look, "Stop sharing" for a single file, sharing while the server is away (the others hear of it later), an option to hide your IP address from others, and getting back in with the recovery words after losing all devices.
-  - **Existing zones don't carry over.** Set them up again and invite people and devices anew. The old data stays on the disk (`state.db`), but this version doesn't use it.
-  - It can't share with Android yet, which still uses accounts.
-  - The server has to be updated first; older ones don't have what this needs.
+- **No more accounts, in all apps.** You start with a name and twelve recovery words instead of an invite and a password. You add people and your own devices with a link or QR code and compare a number; the server learns neither names nor zones nor who is in them. New: people who can only look, "Stop sharing" for a single file, sharing while the server is away (the others hear of it later), an option to hide your IP address from others, and getting back in with the recovery words after losing all devices.
+  - **Existing zones don't carry over.** Set them up again and invite people and devices anew. The old data stays on the device (`state.db`), but this version doesn't use it.
+  - **All devices and the server have to be updated together:** this version can't share with older ones.
+- **Server:** it only passes sealed messages on and keeps them in memory: no accounts, no database, nothing on disk, nothing to back up. With `SZ_ACCESS_CODE` in `.env` only those with the code can use it; the code is part of the server's address, `https://example.org/<code>`, and links carry it along. Without one, whoever knows the address can.
+  - `SZ_DB`, `SZ_PUSH_REWRITE`, `SZ_ACK_TIMEOUT_MS`, `SZ_SETUP_INVITE_FILE` and the command `reset-devices` are gone; take the new `compose.yaml` and `Caddyfile`. The old volume `server-data` isn't used any more and isn't deleted either.
+- **Android:** tapping a ShareZone link, or scanning its code with the camera app, opens ShareZone. It always asks before joining. Each zone gets its own address from the push app (ntfy), and a new one when someone leaves; wake-ups no longer go through ShareZone's server.
 - **Desktop and Android:** the files of a zone are a list now: preview, name, size, where it is from, how long it stays, and a button to download or open it.
 - **Desktop and Android:** clicking a file opens a gallery: turn with a swipe or the arrow keys, zoom, details, download and open from there. Files that are on the device show in full, others as their small preview.
 - **Desktop and Android:** light and dark colors, following the system unless you choose one in the settings.
 - **Android:** a Settings screen with colors, sending rules and the setup check, which used to be under Devices.
-- **Server that only passes data on:** with `SZ_LISTS=devices` in `.env` the server no longer stores the (encrypted) file lists, requests or device addresses, and erases what it has. The devices keep signed lists and swap them directly, also on behalf of devices that are offline. The default is unchanged. Before switching, update all devices; one of them should always be on. See the README and DESIGN.md §14.
-- **Server setup:** `compose.yaml` changes: it passes `SZ_LISTS` on, and ntfy keeps undelivered wake-ups in memory instead of in a file. `deploy.sh` keeps your other settings in `.env`.
-- **CLI: no more accounts**, as on the desktop. `sharezone-cli join <link>` makes a machine another device of yours; `setup` starts as a new person. Also new: `invite`, `confirm`, `people`, `role`, `remove`, `leave`, `share`, `unshare`, `files`, `get`, `requests`, `settings` and `forget-everything`; the terminal UI can do the same. Commands work while the service runs. `login` and `approve` are gone.
-  - **Existing zones don't carry over.** After the update, the service waits until the machine is set up again. Watched folders, the server and the setting for requests are kept; `sharezone-cli folders take-over <zone>` chooses the new zone for the folders. See `crates/sharezone-cli/README.md`.
+- **CLI:** `sharezone-cli join <link>` makes a machine another device of yours; `setup` starts as a new person. Also new: `invite`, `confirm`, `people`, `role`, `remove`, `leave`, `share`, `unshare`, `files`, `get`, `requests`, `settings` and `forget-everything`; the terminal UI can do the same. Commands work while the service runs. `login` and `approve` are gone.
+  - After the update, the service waits until the machine is set up again. Watched folders, the server and the setting for requests are kept; `sharezone-cli folders take-over <zone>` chooses the new zone for the folders. See `crates/sharezone-cli/README.md`.
   - If nobody watches the machine, `sharezone-cli settings requests always` lets the people in its zones get files without an answer from there. As before, only your own devices can by default.
 - **CLI:** the service syncs as soon as there is news instead of only every 30 seconds, and stops cleanly when systemd ends it.
 - **Android:** closing the app now also closes its connection to the server right away.
-- **Server:** deleting a file now also removes the encrypted copy of its details (name, size) that stayed in the server's event log for up to 30 days. Existing copies are erased from the database at the first start.
 
 ## 0.6.1
 
