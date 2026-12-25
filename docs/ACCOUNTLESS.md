@@ -125,14 +125,14 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
 
-**Design only**
-- *The relay* has to let everyone in, or ask for the server's access code, because it can't know who belongs to the server any more.
+*Design only:* the relay has to let everyone in, or ask for the server's access code, because it can't know who belongs to the server any more.
 
 ## 8. What this doesn't hide
 
 - **From the server:** IP addresses, when a device connects, and which mailboxes it asks for over the same connection. From that, a curious operator can guess that these mailboxes belong together, and that the devices asking for the same mailbox share a zone. Separate connections and random delays blur it; Tor or a VPN hide the address.
 - **From other members:** the IP address, unless the device is set to "relay only", which costs speed. Members also see each other's names, number of devices and all changes since the zone began.
 - **From the relay:** that two addresses exchange data, and how much. Not which devices or people those are, beyond their IP addresses.
+- **From the push service of a sleeping device:** the IP address of whoever wakes it, and when.
 - **From someone who was removed, until the others know:** if the server is down, a device that hasn't heard of a removal still answers. The removal takes effect there once it can reach the server.
 
 ## 9. Open points
@@ -142,6 +142,7 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - **The log only grows.** 300 changes are about 140 KB and take well under a second to check. Summaries for old zones can come later. A key op names every device, and with the size limit for ops there's room for roughly 200.
 - **Rule 3 costs honest work** if an owner is removed while they were adding people offline. The app should show what was dropped.
 - **Names are free to choose.** Two people can use the same. The app should show the short key next to equal names.
+- **A copied zone file** (a restored backup, say) makes two devices with the same keys. Each takes the other's news for its own, and only one of them can be reached. The app should notice and link the copy as a new device.
 - **It breaks compatibility.** Zones, people and devices have to be set up again. So this should happen before a public release or not at all.
 - The protocol is our own combination of known parts and hasn't been reviewed by anyone else.
 
@@ -155,8 +156,11 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - **What the server has** was searched for names, ids, keys, file names and addresses: nothing.
 - **Restarts:** in the random zones, programs also crash at any moment and go on from what they had last written. Files stay shared after a crash.
 - **Files:** real transfers over iroh on one machine, directly and through a real relay with direct connections turned off. Also an interrupted download that continues, damaged parts, a restart of the source, a server that is away, and a changed or withdrawn file. Strangers, a removed member, and a stolen or replayed proof are all refused.
+- **News:** one shared file costs three devices nine requests together, and an idle zone none. After a restart of the server, four devices put everything back with nine items.
+- **Waking:** a phone that was stopped or killed is woken over a stand-in for a push service and hands over the file, within about four seconds. Strangers, removed members, old knocks and knocks for others don't wake it.
+- **Previews** arrive from another member while the source is away; a swapped picture is refused.
 
-Not tested: different networks, phones, large zones, and long absences beyond the 30 days.
+Not tested: a real push service, different networks, phones, large zones, and long absences beyond the 30 days.
 
 ## 11. The way there
 
