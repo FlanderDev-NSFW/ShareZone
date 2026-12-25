@@ -307,12 +307,12 @@ fn told(r: Result<()>) -> Result<()> {
 }
 
 /// Everything through a relay on this very computer makes no sense, and a test server has none.
-/// The relay needs no access code, and whoever runs it doesn't have to see it.
-fn relay_of(server: &str) -> Option<String> {
+/// With the server's access code, if it has one.
+fn relay_of(server: &str) -> Option<(String, Option<String>)> {
     let (scheme, rest) = server.split_once("://").unwrap_or(("https", server));
-    let host = rest.split('/').next().unwrap_or(rest);
+    let (host, code) = rest.split_once('/').unwrap_or((rest, ""));
     let local = ["localhost", "127.", "[::1]"].iter().any(|l| host.starts_with(l));
-    (!local).then(|| format!("{scheme}://{host}"))
+    (!local).then(|| (format!("{scheme}://{host}"), Some(code.trim_matches('/').to_string()).filter(|c| !c.is_empty())))
 }
 
 /// As the user typed it.
@@ -630,8 +630,8 @@ impl Hub {
                 }
             })
         });
-        let relay_url = relay_of(&z.server);
-        let cfg = Config { relay_only: self.prefs().relay_only && relay_url.is_some(), relay_url, download_dir: self.platform.downloads.clone(), rules, disk: Some(self.disk.clone()), open: self.platform.open.clone() };
+        let (relay_url, relay_code) = relay_of(&z.server).unzip();
+        let cfg = Config { relay_only: self.prefs().relay_only && relay_url.is_some(), relay_url, relay_code: relay_code.flatten(), download_dir: self.platform.downloads.clone(), rules, disk: Some(self.disk.clone()), open: self.platform.open.clone() };
         let (on, asks) = Online::start(z, cfg).await?;
         let o = Arc::new(Open { words_missing: AtomicBool::new(false), live: Mutex::new(self.awake.load(Relaxed).then(|| on.live())), on, pull: Notify::new(), tasks: Default::default() });
         {
@@ -1326,8 +1326,9 @@ mod tests {
 
     #[test]
     fn the_relay_is_at_the_servers_name() {
-        assert_eq!(relay_of("https://example.org/some-code-123").as_deref(), Some("https://example.org"));
-        assert_eq!(relay_of("https://example.org:8443").as_deref(), Some("https://example.org:8443"));
+        assert_eq!(relay_of("https://example.org/some-code-123"), Some(("https://example.org".into(), Some("some-code-123".into()))));
+        assert_eq!(relay_of("https://example.org:8443"), Some(("https://example.org:8443".into(), None)));
+        assert_eq!(relay_of("https://example.org/"), Some(("https://example.org".into(), None)));
         assert_eq!((relay_of("http://127.0.0.1:8080/x"), relay_of("http://localhost:1")), (None, None));
     }
 }

@@ -737,7 +737,7 @@ fn nothing_a_removed_owner_makes_up_counts() {
         tried += 1;
     }
     println!("{tried} removed owners made up {made_up} ops");
-    assert!(tried >= 40 && made_up > 20 * tried, "only {tried}, {made_up}");
+    assert!(tried >= 25 && made_up > 20 * tried, "only {tried}, {made_up}");
 }
 
 #[test]

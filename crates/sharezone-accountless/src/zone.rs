@@ -507,7 +507,17 @@ impl Zone {
     }
 
     async fn tell(&mut self) -> Result<()> {
-        if let Some(c) = self.last.as_ref().and_then(|l| self.channels.get_mut(l)) {
+        let here = self.log.state().devices();
+        let held: BTreeSet<String> = self.channels.keys().cloned().collect();
+        let mut tell: BTreeSet<String> = self.last.iter().cloned().collect();
+        if self.current().is_none() {
+            // This device is out, so it can't lead the others on any more. If it made the last
+            // key itself, they may not know that mailbox: say it wherever they may still be.
+            let ends = self.channels.iter().filter(|(id, c)| !c.there.iter().any(|op| self.log.leads_on(op, id, &here).is_some_and(|k| held.contains(k))));
+            tell.extend(ends.map(|(id, _)| id.clone()));
+        }
+        for id in tell {
+            let Some(c) = self.channels.get_mut(&id) else { continue };
             let missing: Vec<(OpId, Op)> = self.log.ops().filter(|(id, _)| !c.there.contains(*id)).map(|(i, o)| (i.clone(), o.clone())).collect();
             let mut rest = missing.as_slice();
             while !rest.is_empty() {
@@ -526,8 +536,6 @@ impl Zone {
         // Only now, so that whoever follows finds everything there. One step is enough, the next
         // mailbox leads on: those who were removed needn't see every later change.
         let Some((next, current)) = self.log.current_key().filter(|(_, k)| self.channels.contains_key(k)) else { return Ok(()) };
-        let here = self.log.state().devices();
-        let held: BTreeSet<String> = self.channels.keys().cloned().collect();
         let mut full = vec![];
         for (id, c) in self.channels.iter_mut().filter(|(id, _)| **id != current) {
             let leads_on = c.there.iter().any(|op| *op == next || self.log.leads_on(op, id, &here).is_some_and(|k| held.contains(k)));

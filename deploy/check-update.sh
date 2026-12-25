@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Tells you whether a newer ShareZone server release exists than the one running here (DESIGN.md
 # §13). Changes nothing. Run it in the folder with the server's .env (~/sharezone on the Pi).
-# The update itself is deliberate: from your computer, SZ_DEPLOY_HOST=<host> deploy/deploy.sh
-# with SZ_VERSION set in .env to the new version.
+# The update itself is deliberate: unpack the new server archive and run its deploy.sh.
 # Usage: ./check-update.sh   (SHAREZONE_UPDATE_API overrides the GitHub API, for tests)
 set -euo pipefail
 API="${SHAREZONE_UPDATE_API:-https://api.github.com}"
@@ -23,4 +22,5 @@ if [[ "$(printf '%s\n%s\n' "$CURRENT" "$LATEST" | sort -V | tail -n1)" == "$CURR
 fi
 echo "server $CURRENT is running; $LATEST is released."
 echo "To update, from your computer:"
-echo "  SZ_DEPLOY_HOST=<this host> deploy/deploy.sh   (with SZ_VERSION=$LATEST, see the changelog first)"
+echo "  unpack sharezone-server-$LATEST.tar.gz from the release and run SZ_DEPLOY_HOST=<this host> ./deploy.sh"
+echo "  (see the changelog first)"

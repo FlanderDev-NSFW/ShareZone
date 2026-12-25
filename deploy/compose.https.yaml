@@ -1,0 +1,16 @@
+# On top of compose.yaml, for a machine that is reached directly from the internet: Caddy takes
+# ports 80 and 443 and gets the certificates by itself. In .env:
+#   COMPOSE_FILE=compose.yaml:compose.https.yaml
+#   SZ_HOST=share.example.org
+services:
+  caddy:
+    environment:
+      SZ_HOST: "${SZ_HOST:?the name of this server, for example share.example.org}"
+      SZ_PUSH_HOST: "${SZ_PUSH_HOST:-push.localhost}"
+    volumes:
+      - "./Caddyfile.https:/etc/caddy/Caddyfile:ro"
+      - "caddy-data:/data"
+    ports: !override ["80:80", "443:443", "443:443/udp"]
+
+volumes:
+  caddy-data:

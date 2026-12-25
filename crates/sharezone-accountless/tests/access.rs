@@ -33,7 +33,7 @@ async fn until(what: &str, mut ok: impl FnMut() -> bool) {
 async fn the_code_travels_with_the_link() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}", l.local_addr().unwrap());
-    let cfg = Config { bind: l.local_addr().unwrap(), access: "code-for-friends".parse().unwrap(), limits: Default::default() };
+    let cfg = Config { bind: l.local_addr().unwrap(), access: "code-for-friends".parse().unwrap(), limits: Default::default(), ip_bytes: 0, client_ip: None };
     tokio::spawn(async move { serve(&cfg, l).await });
     let ((anna, _a), (bob, _b)) = (device("Anna").await, device("Bob").await);
     for wrong in [at.clone(), format!("{at}/code-for-nobody"), format!("{at}/")] {

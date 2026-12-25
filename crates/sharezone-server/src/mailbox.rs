@@ -10,14 +10,14 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 use sharezone_crypto::keys;
 use sharezone_proto::{b64, mailbox::{NEWS, Named, Page, SIZES, WATCHING, Watch, now, request_bytes}};
 use tokio::sync::{Notify, watch};
+
+use crate::limits::Caller;
 
 /// How far apart the clocks may be.
 const CLOCK: u64 = 300;
@@ -150,7 +152,7 @@ fn signed(method: &str, address: &str, since: u64, time: u64, body: &[u8], signa
     Ok(raw)
 }
 
-async fn put(State(s): State<Server>, Path(address): Path<String>, headers: HeaderMap, body: Bytes) -> Result<StatusCode, StatusCode> {
+async fn put(State(s): State<Server>, from: Option<Extension<Caller>>, Path(address): Path<String>, headers: HeaderMap, body: Bytes) -> Result<StatusCode, StatusCode> {
     let address = check("POST", &address, 0, &headers, &body)?;
     if !SIZES.contains(&body.len()) {
         return Err(StatusCode::BAD_REQUEST);
@@ -170,6 +172,9 @@ async fn put(State(s): State<Server>, Path(address): Path<String>, headers: Head
     if all.bytes + body.len() > s.limits.total_bytes {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    if from.is_some_and(|f| !f.leave(body.len())) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     all.bytes += body.len();
     let b = all.boxes.entry(address).or_default();
     // Goes by the time, so that it goes on where it was after a box was empty and forgotten.
@@ -186,13 +191,18 @@ async fn put(State(s): State<Server>, Path(address): Path<String>, headers: Head
     Ok(StatusCode::CREATED)
 }
 
-async fn live(State(s): State<Server>, ws: WebSocketUpgrade) -> Response {
+async fn live(State(s): State<Server>, from: Option<Extension<Caller>>, ws: WebSocketUpgrade) -> Response {
+    let stay = match from.map(|f| f.stay()) {
+        Some(None) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+        s => s,
+    };
     ws.max_message_size(64 << 10).on_upgrade(move |socket| async move {
         let bell = Arc::new(Bell::default());
         let mut mine = HashSet::new();
         // However it ended: the other side is gone or did something wrong.
         let _ = s.stay(socket, &bell, &mut mine).await;
         s.watch(&bell, &mut mine, HashSet::new());
+        drop(stay);
     })
 }
 
@@ -251,6 +261,11 @@ impl Server {
         self.closed.send_replace(true);
     }
 
+    /// Whether [`Server::close`] was called.
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
     /// Mailboxes that someone watches, for the tests.
     pub fn watched(&self) -> usize {
         self.watched.lock().unwrap().len()
@@ -262,7 +277,7 @@ fn named(addresses: HashSet<[u8; 32]>) -> Message {
     Message::Text(serde_json::to_string(&n).expect("plain data").into())
 }
 
-async fn read(State(s): State<Server>, Path(address): Path<String>, Query(q): Query<Since>, headers: HeaderMap) -> Result<Json<Page>, StatusCode> {
+async fn read(State(s): State<Server>, from: Option<Extension<Caller>>, Path(address): Path<String>, Query(q): Query<Since>, headers: HeaderMap) -> Result<Json<Page>, StatusCode> {
     let address = check("GET", &address, q.since, &headers, b"")?;
     let mut all = s.boxes.lock().unwrap();
     all.expire(s.limits.keep);
@@ -276,6 +291,10 @@ async fn read(State(s): State<Server>, Path(address): Path<String>, Query(q): Qu
         size += i.data.len();
         page.items.push(b64::encode(&i.data));
         page.next = i.seq;
+    }
+    drop(all);
+    if let Some(f) = from {
+        f.answered(size);
     }
     Ok(Json(page))
 }

@@ -148,7 +148,7 @@ async fn swapped_and_damaged() {
 }
 
 fn config(dir: &Path, disk: &Arc<Disk>) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk.clone()), open: by_path() }
+    Config { relay_url: None, relay_code: None, relay_only: false, download_dir: dir.join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk.clone()), open: by_path() }
 }
 
 /// The program is killed, not stopped. Afterwards it still has its zone and shares its files.

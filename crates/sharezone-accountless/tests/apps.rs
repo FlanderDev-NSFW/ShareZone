@@ -195,7 +195,7 @@ fn photo() -> Vec<u8> {
 }
 
 fn config(dir: &Path, rules: sharezone_accountless::transfer::Rules) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules, disk: None, open: by_path() }
+    Config { relay_url: None, relay_code: None, relay_only: false, download_dir: dir.join("in"), rules, disk: None, open: by_path() }
 }
 
 #[tokio::test]

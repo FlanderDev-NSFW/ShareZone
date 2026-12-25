@@ -194,3 +194,20 @@ async fn an_outdated_device_keeps_still() {
     let _ = bob.sync().await;
     assert_eq!(h.server.dump().iter().map(|(_, i)| i.len()).sum::<usize>(), n);
 }
+
+/// Someone makes a new key, the server goes away before the others hear of it, and then they leave.
+#[tokio::test]
+async fn leaving_from_a_mailbox_that_nobody_knows() {
+    let h = host().await;
+    let [mut anna, mut bob, mut eve] = three(&h).await;
+    let bobs = me(&bob);
+    bob.renew_key().unwrap();
+    bob.leave().unwrap();
+    bob.sync().await.unwrap();
+    round(&mut [&mut anna, &mut eve]).await;
+    for z in [&anna, &eve] {
+        assert!(!z.log.state().members.contains_key(&bobs));
+    }
+    assert_eq!(anna.current().map(|c| c.0), eve.current().map(|c| c.0));
+    assert_ne!(anna.current().map(|c| c.0), bob.current().map(|c| c.0));
+}

@@ -20,9 +20,10 @@ D="$TMP/$NAME"
 mkdir -p "$D" "$2"
 install -m 644 "$REPO/LICENSE" "$REPO/README.md" "$D/"
 if [[ $1 == server ]]; then
-  install -m 644 "$REPO"/deploy/{Caddyfile,relay.toml,compose.yaml} "$D/"
-  echo "SZ_VERSION=$VERSION" > "$D/.env"
-  install -m 755 "$REPO/deploy/deploy.sh" "$D/"
+  install -m 644 "$REPO"/deploy/{Caddyfile,Caddyfile.https,sharezone.caddy,relay.toml,compose.yaml,compose.https.yaml} "$D/"
+  # Under a name of its own, so that unpacking a newer one doesn't replace anyone's settings.
+  sed "s/^SZ_VERSION=.*/SZ_VERSION=$VERSION/" "$REPO/deploy/.env.example" > "$D/.env.example"
+  install -m 755 "$REPO"/deploy/{deploy.sh,check-update.sh} "$D/"
 else
   install -m 755 "$3" "$D/sharezone"
   install -D -m 755 "$REPO/tools/install-desktop.sh" "$D/tools/install-desktop.sh"

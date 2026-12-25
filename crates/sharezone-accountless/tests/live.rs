@@ -38,7 +38,7 @@ struct Dev {
 async fn live(zone: Zone) -> Dev {
     let dir = tempfile::tempdir().unwrap();
     let id = zone.key.id();
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None, open: by_path() };
+    let cfg = Config { relay_url: None, relay_code: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None, open: by_path() };
     let (on, _asks) = Online::start(zone, cfg).await.unwrap();
     Dev { _live: on.live(), on, dir, id }
 }

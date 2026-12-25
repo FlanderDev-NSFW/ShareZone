@@ -29,12 +29,17 @@ pub trait Watch: Sync {
 }
 
 /// `relay`: `None` = direct connections only, for tests. `direct`: `false` = everything through
-/// the relay, so that the other side doesn't learn this device's IP address.
-pub async fn bind(key: SecretKey, relay: Option<&str>, direct: bool, alpns: &[&[u8]]) -> Result<Endpoint, String> {
+/// the relay, so that the other side doesn't learn this device's IP address. `code`: what the
+/// relay wants to be told, if it's not for everyone.
+pub async fn bind(key: SecretKey, relay: Option<&str>, code: Option<&str>, direct: bool, alpns: &[&[u8]]) -> Result<Endpoint, String> {
     let mode = match relay {
         Some(u) => {
             let url: RelayUrl = u.parse().map_err(|e| format!("relay url: {e}"))?;
-            RelayMode::Custom(RelayMap::from_iter([url]))
+            let map = RelayMap::from_iter([url]);
+            RelayMode::Custom(match code {
+                Some(c) => map.with_auth_token(c),
+                None => map,
+            })
         }
         None => RelayMode::Disabled,
     };

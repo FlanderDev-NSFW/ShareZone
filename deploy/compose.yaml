@@ -1,42 +1,44 @@
-# ShareZone on the Pi. Public entry points (Cloudflare tunnel):
-#   https://sharezone.flander.dev -> 127.0.0.1:62549 (caddy: /api -> server, rest -> iroh relay)
-#   https://push.flander.dev      -> 127.0.0.1:62550 (ntfy, UnifiedPush topics only)
+# A ShareZone server. Its settings are in .env next to this file: start with .env.example.
+# It is reached either through a tunnel or web server that you already have, at 127.0.0.1:62549,
+# or directly, with a certificate of its own (compose.https.yaml).
 name: sharezone
 
 services:
   caddy:
-    image: caddy:2-alpine
-    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    image: caddy:2.11.9-alpine
+    volumes:
+      - "./Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "./sharezone.caddy:/etc/caddy/sharezone.caddy:ro"
     ports: ["127.0.0.1:62549:80"]
     depends_on: [server, relay]
     restart: unless-stopped
 
   server:
-    # The version is in .env next to this file.
     image: ghcr.io/flanderdev-nsfw/sharezone-server:${SZ_VERSION:-latest}
     init: true # stops at once when asked to
     environment:
       SZ_LOG: "info"
-      # Set these in .env next to this file.
-      # Empty: whoever knows the address can use this server for their zones. Otherwise 12 to 64
-      # letters and digits, and zones are made with https://<address>/<code>. Several codes:
-      # separated by commas. Zones made with a code stop working when it is taken away.
       SZ_ACCESS_CODE: "${SZ_ACCESS_CODE:-}"
-      # The most that all waiting messages together may take.
       SZ_MEMORY_MB: "${SZ_MEMORY_MB:-512}"
+      SZ_IP_MB: "${SZ_IP_MB:-}"
+      # Caddy says who a request comes from, see sharezone.caddy.
+      SZ_CLIENT_IP: "x-real-ip"
     restart: unless-stopped
 
   relay:
-    image: n0computer/iroh-relay:latest
+    # The version that the apps are built with.
+    image: n0computer/iroh-relay:v1.7.0
     command: ["--dev", "--config-path", "/relay.toml"]
     volumes: ["./relay.toml:/relay.toml:ro"]
     restart: unless-stopped
 
+  # Wakes phones up. Only with COMPOSE_PROFILES=push, at 127.0.0.1:62550.
   ntfy:
-    image: binwiederhier/ntfy:latest
+    image: binwiederhier/ntfy:v2.39.0
+    profiles: [push]
     command: ["serve"]
     environment:
-      NTFY_BASE_URL: "https://push.flander.dev"
+      NTFY_BASE_URL: "${SZ_PUSH_URL:-}"
       NTFY_LISTEN_HTTP: ":80"
       NTFY_BEHIND_PROXY: "true"
       # No NTFY_CACHE_FILE: undelivered (encrypted) wake-ups are kept in memory only.

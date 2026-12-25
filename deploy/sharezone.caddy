@@ -1,0 +1,35 @@
+# One name for the server and the relay: used by Caddyfile and Caddyfile.https.
+(settings) {
+	admin off
+	# Which mailboxes there are and who uses them doesn't belong into a log.
+	log {
+		exclude http.handlers http.log
+	}
+	servers {
+		# A tunnel or web server in front says who a request is for. Others aren't believed.
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+	}
+}
+
+(sharezone) {
+	# With SZ_ACCESS_CODE the code comes before /api.
+	@server path_regexp ^/([A-Za-z0-9_-]+/)?api/
+	handle @server {
+		reverse_proxy server:8080 {
+			header_up X-Real-IP {client_ip}
+		}
+	}
+	# The relay is for whoever may use the server: that one knows the codes.
+	handle /relay {
+		forward_auth server:8080 {
+			uri /relay-allowed
+			header_up X-Real-IP {client_ip}
+		}
+		reverse_proxy relay:3340
+	}
+	# What devices use to find out how they are connected.
+	handle {
+		reverse_proxy relay:3340
+	}
+}

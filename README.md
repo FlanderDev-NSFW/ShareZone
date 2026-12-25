@@ -22,26 +22,25 @@ Everything is on the [releases page](https://github.com/FlanderDev-NSFW/ShareZon
 | Windows | `ShareZone-Setup-<version>.exe` | Run it. It isn't signed, so Windows warns first. |
 | Server | `sharezone-server-<version>.tar.gz`, or the image `ghcr.io/flanderdev-nsfw/sharezone-server` | See below. |
 
-The apps suggest the author's own server, which only works with an access code. Enter the address of yours instead.
+Someone has to run a server: you, or someone you know. The apps ask for its address when you make a zone; whoever you invite gets it with the link.
 
-## Run your own server
+## Your own server
 
-You need a 64-bit Linux machine with Docker, such as a Raspberry Pi 4 or 5 or any PC, and two public HTTPS names that lead to it, for example through a Cloudflare tunnel:
+You need a 64-bit Linux machine that is always on, such as a Raspberry Pi 4 or 5 or any PC, with Docker (Compose 2.24 or newer), and a name on the internet that leads to it. The server needs little: some hundred MB of memory, and no disk space for data.
 
-| Name (example) | Goes to | For |
-|---|---|---|
-| `sharezone.example.org` | `127.0.0.1:62549` | Server and relay |
-| `push.example.org` | `127.0.0.1:62550` | Waking phones (ntfy) |
+1. Unpack the server archive on that machine and copy `.env.example` to `.env`. All settings are explained in there.
+2. **Who may use it:** set `SZ_ACCESS_CODE`, unless everyone who finds the address may use your server for their own zones.
+3. **How it is reached,** one of these:
+   - **You already have a tunnel** (Cloudflare or similar) **or a web server** with https there: let it pass your name, for example `share.example.org`, on to `127.0.0.1:62549`. WebSockets have to be allowed.
+   - **The machine is reached directly** (ports 80 and 443 lead to it, and nothing else uses them): set `COMPOSE_FILE` and `SZ_HOST` in `.env`. The certificate comes by itself.
+4. `sudo docker compose up -d`
+5. Make a zone in the app with the address `https://share.example.org/<your access code>`, or without the last part if there is no code.
 
-1. Unpack the server archive and replace `push.flander.dev` with your own name in `compose.yaml`.
-2. Without more, whoever knows the address can use the server for their own zones. To keep it to yourself, write `SZ_ACCESS_CODE=<12 to 64 letters and digits>` into `.env`.
-3. Run `sudo docker compose up -d` there, or `SZ_DEPLOY_HOST=<ssh host> ./deploy.sh` from another computer.
-4. Make a zone in the app with your server's address, `https://sharezone.example.org`, or `https://sharezone.example.org/<code>` if it has one. People you invite don't have to type anything: the link has it all.
-5. On phones, set your push name as the default server in the ntfy app.
+**Phones:** Android only lets ShareZone wake up in the background with the help of a push app such as [ntfy](https://ntfy.sh). That works with ntfy's public server, which then sees when a phone is woken, but not why. For a push server of your own, set `COMPOSE_PROFILES` and `SZ_PUSH_URL` in `.env`, let that second name lead to `127.0.0.1:62550`, and choose it as the default server in the ntfy app.
 
 There is nothing to back up: the server knows no people, devices or zones, and keeps only sealed messages in memory for devices that are away. If it starts again, the devices put back what is missing. The zones are on the devices, so what you should keep safe are your twelve recovery words.
 
-To update, change the version in `.env` and run `sudo docker compose up -d` again. The changelog says when `compose.yaml` or `Caddyfile` change too; after that, also run `sudo docker compose restart caddy`.
+To update, unpack the new archive over the old one, set the new `SZ_VERSION` in `.env`, and run `sudo docker compose up -d && sudo docker compose restart caddy relay`. From another computer, `SZ_DEPLOY_HOST=<ssh host> ./deploy.sh` does all that. The changelog says if there is more to do.
 
 ## Build and contribute
 

@@ -1,0 +1,13 @@
+# Directly on the internet, see compose.https.yaml.
+import sharezone.caddy
+{
+	import settings
+}
+
+{$SZ_HOST} {
+	import sharezone
+}
+
+{$SZ_PUSH_HOST} {
+	reverse_proxy ntfy:80
+}

@@ -33,7 +33,18 @@ pub async fn host_at(addr: &str, limits: Limits) -> Host {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = axum::Router::new().nest(sharezone_proto::mailbox::PREFIX, server.router());
+    let old = server.clone();
+    // A server whose program has ended doesn't go on answering on connections that were open.
+    let ended = axum::middleware::from_fn(move |r: axum::extract::Request, next: axum::middleware::Next| {
+        let old = old.clone();
+        async move {
+            if old.is_closed() {
+                return axum::response::IntoResponse::into_response((axum::http::StatusCode::BAD_GATEWAY, [("connection", "close")]));
+            }
+            next.run(r).await
+        }
+    });
+    let app = axum::Router::new().nest(sharezone_proto::mailbox::PREFIX, server.router()).layer(ended);
     Host { url, server, task: tokio::spawn(async move { axum::serve(l, app).await.unwrap() }) }
 }
 

@@ -43,7 +43,7 @@ type Sign<'a> = &'a dyn Fn(&[u8], &[u8]) -> Vec<u8>;
 fn quiet(_: u64) {}
 
 fn config(dir: &Path, policy: RequestPolicy) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.into(), rules: by_policy(policy), disk: None, open: by_path() }
+    Config { relay_url: None, relay_code: None, relay_only: false, download_dir: dir.into(), rules: by_policy(policy), disk: None, open: by_path() }
 }
 
 struct Dev {
@@ -224,7 +224,7 @@ async fn outsiders_and_pretenders() {
     let (to, zone, bobs_key) = bob.on.change(|z| Ok((z.presence(&anna.id).unwrap().clone(), z.log.zone, DeviceKey::from_seed(&z.key.seed())))).await.unwrap();
     let proof = |zone: &uuid::Uuid, from: &[u8], to: &[u8]| [b"sharezone/v2/connect\0".as_slice(), zone.as_bytes(), from, to].concat();
     let ask = async |device: &str, sign: Sign<'_>, v: u32, want: serde_json::Value| -> serde_json::Value {
-        let ep = net::bind(SecretKey::from_bytes(&rand::random()), None, true, &[]).await.unwrap();
+        let ep = net::bind(SecretKey::from_bytes(&rand::random()), None, None, true, &[]).await.unwrap();
         let conn = ep.connect(endpoint_addr(&to.transport, &to.addr).unwrap(), b"sharezone/file/2").await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let proof = b64::encode(&sign(ep.id().as_bytes(), conn.remote_id().as_bytes()));
@@ -443,20 +443,33 @@ async fn zones_have_nothing_in_common() {
     assert!(ids[0].iter().all(|i| !ids[1].contains(i)));
 }
 
+/// Lets in who has the server's access code.
+#[derive(Debug)]
+struct WithCode;
+
+impl iroh_relay::server::AccessControl for WithCode {
+    async fn on_connect(&self, r: &iroh_relay::server::ClientRequest) -> iroh_relay::server::Access {
+        use iroh_relay::server::Access::{Allow, Deny};
+        if r.auth_token().as_deref() == Some("only-for-tests") { Allow } else { Deny { reason: None } }
+    }
+}
+
 /// Everything through a relay: devices that can't reach each other directly, or don't want to
 /// show their address.
 #[tokio::test]
 async fn through_a_relay() {
     use iroh_relay::server::{RelayConfig, Server, ServerConfig};
     let mut cfg = ServerConfig::default();
-    cfg.relay = Some(RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0)));
+    let mut only = RelayConfig::new((std::net::Ipv4Addr::LOCALHOST, 0));
+    only.access = Arc::new(WithCode);
+    cfg.relay = Some(only);
     let relay = Server::spawn(cfg).await.unwrap();
     let url = format!("http://{}", relay.http_addr().unwrap());
     let h = host().await;
     let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let dir = tempfile::tempdir().unwrap();
-    let cfg = |d: &str| Config { relay_url: Some(url.clone()), relay_only: true, download_dir: dir.path().join(d), rules: by_policy(AlwaysAuto), disk: None, open: by_path() };
+    let cfg = |d: &str| Config { relay_url: Some(url.clone()), relay_code: Some("only-for-tests".into()), relay_only: true, download_dir: dir.path().join(d), rules: by_policy(AlwaysAuto), disk: None, open: by_path() };
     let annas = anna.key.id();
     let ((anna, _a), (bob, _b)) = (Online::start(anna, cfg("a")).await.unwrap(), Online::start(bob, cfg("b")).await.unwrap());
     let big = content(5_000_000);
@@ -467,6 +480,12 @@ async fn through_a_relay() {
     assert!(p.addr.direct_addrs.is_empty() && p.addr.relay_url.is_some());
     let got = bob.get(&annas, &e, &quiet).await.unwrap();
     assert!(std::fs::read(got).unwrap() == big);
+    // The relay is for nobody else.
+    for (code, works) in [(None, false), (Some("another-code"), false), (Some("only-for-tests"), true)] {
+        let ep = net::bind(SecretKey::from_bytes(&rand::random()), Some(&url), code, false, &[]).await.unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), ep.online()).await.is_ok(), works, "{code:?}");
+        ep.close().await;
+    }
     // Nor does he show his address to a push service that Anna has chosen.
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";

@@ -2,3 +2,9 @@ enable_relay = true
 http_bind_addr = "[::]:3340"
 enable_quic_addr_discovery = false
 enable_metrics = false
+
+# What one device may send through here, in bytes: 8 MiB per second. Only what can't go directly
+# from device to device does.
+[limits.client.rx]
+bytes_per_second = 8388608
+max_burst_bytes = 8388608

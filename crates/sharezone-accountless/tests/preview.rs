@@ -31,7 +31,7 @@ struct Dev {
 /// They'd have to ask for files, but not for previews.
 async fn online(z: Zone) -> Dev {
     let (dir, disk) = (tempfile::tempdir().unwrap(), Arc::new(Disk::open(None, None).unwrap()));
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAsk), disk: Some(disk.clone()), open: by_path() };
+    let cfg = Config { relay_url: None, relay_code: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAsk), disk: Some(disk.clone()), open: by_path() };
     let on = Online::start(z, cfg).await.unwrap().0;
     on.sync().await.unwrap();
     Dev { on, disk, dir }
@@ -79,7 +79,7 @@ async fn others_hand_them_on() {
     let carla = online(carla).await;
     assert_eq!(carla.on.fetch_previews(&[pa.clone(), pb.clone()]).await.len(), 2);
     // No longer shared: gone everywhere, and nobody gives it to anyone.
-    let anna = Dev { on: Online::start(anna.disk.load(&zone).unwrap(), Config { relay_url: None, relay_only: false, download_dir: anna.dir.path().join("in"), rules: by_policy(AlwaysAsk), disk: Some(anna.disk.clone()), open: by_path() }).await.unwrap().0, ..anna };
+    let anna = Dev { on: Online::start(anna.disk.load(&zone).unwrap(), Config { relay_url: None, relay_code: None, relay_only: false, download_dir: anna.dir.path().join("in"), rules: by_policy(AlwaysAsk), disk: Some(anna.disk.clone()), open: by_path() }).await.unwrap().0, ..anna };
     assert_eq!(anna.on.preview(&pa).unwrap(), b"picture a");
     anna.on.withdraw(&a).await.unwrap();
     for d in [&bob, &carla] {
@@ -122,7 +122,7 @@ async fn a_swapped_picture() {
     let (_, p) = offer(&anna, "a.jpg", b"picture a".to_vec()).await;
     let p = p.unwrap();
     anna.on.stop().await;
-    let ep = net::bind(SecretKey::from_bytes(&rand::random()), None, true, &[b"sharezone/file/2"]).await.unwrap();
+    let ep = net::bind(SecretKey::from_bytes(&rand::random()), None, None, true, &[b"sharezone/file/2"]).await.unwrap();
     bob.set_presence(Some((hex::encode(ep.id().as_bytes()), advertised(&ep, None))));
     bob.sync().await.unwrap();
     let hash = p.clone();

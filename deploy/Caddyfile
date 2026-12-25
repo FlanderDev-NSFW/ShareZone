@@ -1,16 +1,10 @@
-# One public hostname (Cloudflare tunnel -> 127.0.0.1:62549): API under /api, everything else is the iroh relay.
+# Behind a tunnel or web server that takes care of https.
+import sharezone.caddy
 {
 	auto_https off
-	admin off
+	import settings
 }
 
 :80 {
-	# With SZ_ACCESS_CODE the code comes before /api.
-	@server path_regexp ^/([A-Za-z0-9_-]+/)?api/
-	handle @server {
-		reverse_proxy server:8080
-	}
-	handle {
-		reverse_proxy relay:3340
-	}
+	import sharezone
 }

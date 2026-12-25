@@ -25,7 +25,7 @@ impl Server {
 
     fn come(&mut self) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let cfg = Config { bind: self.addr, access: Default::default(), limits: Default::default() };
+        let cfg = Config { bind: self.addr, access: Default::default(), limits: Default::default(), ip_bytes: 0, client_ip: None };
         self.addr = rt.block_on(async {
             let l = loop {
                 match tokio::net::TcpListener::bind(cfg.bind).await {

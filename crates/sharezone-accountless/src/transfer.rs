@@ -88,6 +88,8 @@ const OUTSIDE: &str = "not in this zone";
 pub struct Config {
     /// `None`: direct connections only, for tests.
     pub relay_url: Option<String>,
+    /// The server's access code, which its relay wants to be told as well.
+    pub relay_code: Option<String>,
     /// Everything through the relay: slower, but other members don't learn the IP address.
     pub relay_only: bool,
     pub download_dir: PathBuf,
@@ -319,7 +321,7 @@ impl Online {
         for e in local.extract_if(|e, _| !listed.contains(e)) {
             disk.remove_file(&zone.log.zone, &e.0)?;
         }
-        let ep = net::bind(SecretKey::from_bytes(&rand::random()), cfg.relay_url.as_deref(), !cfg.relay_only, &[ALPN]).await.map_err(Error::Transfer)?;
+        let ep = net::bind(SecretKey::from_bytes(&rand::random()), cfg.relay_url.as_deref(), cfg.relay_code.as_deref(), !cfg.relay_only, &[ALPN]).await.map_err(Error::Transfer)?;
         let (asks, rx) = mpsc::unbounded_channel();
         let this = Arc::new(Online {
             zone_id: zone.log.zone,

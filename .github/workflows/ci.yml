@@ -44,6 +44,8 @@ jobs:
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-proto -p sharezone-crypto -p sharezone-core -p sharezone-server
       - name: Zones, between devices on this computer
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-accountless
+      - name: The server setup in deploy/, with its web server and relay
+        run: tools/test-setup.sh
       - name: Desktop
         run: source ~/.sharezone-env && cargo test --locked -p sharezone-desktop
       - name: Command-line client
