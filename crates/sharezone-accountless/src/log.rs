@@ -36,7 +36,8 @@ const RECOVERY: &[u8] = b"sharezone/v2/recovery\0";
 const CARD_PERSON: &[u8] = b"sharezone/v2/card-person\0";
 pub const MAX_OP: usize = 48 * 1024;
 const MAX_PARENTS: usize = 64;
-const MAX_NAME: usize = 64;
+/// In bytes, for zones, people and devices.
+pub const MAX_NAME: usize = 64;
 /// Ops waiting for ones they build on.
 const MAX_PENDING: usize = 2000;
 
@@ -45,6 +46,10 @@ const MAX_PENDING: usize = 2000;
 pub struct Card {
     pub person: PersonId,
     pub device: DeviceId,
+    /// What the person calls themselves in this zone; on their first device only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub who: String,
+    /// The device's name.
     pub name: String,
     /// On a person's first device: this zone's recovery key, sealed to their recovery phrase. So
     /// devices don't have to keep it, and any member can give it back.
@@ -56,15 +61,15 @@ pub struct Card {
 
 impl Card {
     pub fn new(zone: &ZoneId, person: &str, device: &DeviceKey, name: &str) -> Card {
-        Self::sign(zone, person, device, name, vec![])
+        Self::sign(zone, person, device, "", name, vec![])
     }
 
     /// A new person: makes a recovery key for this zone alone, so that zones can't be linked by
     /// it, seals it to `phrase` (a public key) and forgets it. Returns the card and the vouching.
-    pub fn first(zone: &ZoneId, phrase: &str, device: &DeviceKey, name: &str) -> Result<(Card, Vec<u8>)> {
+    pub fn first(zone: &ZoneId, phrase: &str, device: &DeviceKey, who: &str, name: &str) -> Result<(Card, Vec<u8>)> {
         let recovery = DeviceKey::generate();
         let sealed = sealed::seal(phrase, &[RECOVERY, zone.as_bytes()].concat(), recovery.seed().as_slice())?;
-        let card = Self::sign(zone, &recovery.id(), device, name, sealed);
+        let card = Self::sign(zone, &recovery.id(), device, who, name, sealed);
         let vouched = card.vouch(zone, &recovery);
         Ok((card, vouched))
     }
@@ -74,14 +79,16 @@ impl Card {
         Some(DeviceKey::from_seed(seed.as_slice().try_into().ok()?)).filter(|k| k.id() == self.person)
     }
 
-    fn sign(zone: &ZoneId, person: &str, device: &DeviceKey, name: &str, recovery: Vec<u8>) -> Card {
-        let mut c = Card { person: person.into(), device: device.id(), name: name.into(), recovery, signature: vec![] };
+    fn sign(zone: &ZoneId, person: &str, device: &DeviceKey, who: &str, name: &str, recovery: Vec<u8>) -> Card {
+        let mut c = Card { person: person.into(), device: device.id(), who: who.into(), name: name.into(), recovery, signature: vec![] };
         c.signature = device.sign(&c.bytes(CARD_DEVICE, zone));
         c
     }
 
     fn bytes(&self, ctx: &[u8], zone: &ZoneId) -> Vec<u8> {
-        [ctx, zone.as_bytes(), self.person.as_bytes(), self.device.as_bytes(), &(self.name.len() as u32).to_be_bytes(), self.name.as_bytes(), &self.recovery].concat()
+        let len = |s: &str| (s.len() as u32).to_be_bytes();
+        let names = [&len(&self.who), self.who.as_bytes(), &len(&self.name), self.name.as_bytes()].concat();
+        [ctx, zone.as_bytes(), self.person.as_bytes(), self.device.as_bytes(), &names, &self.recovery].concat()
     }
 
     /// The person's recovery key vouches for their first device.
@@ -91,6 +98,7 @@ impl Card {
 
     pub fn check(&self, zone: &ZoneId) -> bool {
         self.name.len() <= MAX_NAME
+            && self.who.len() <= MAX_NAME
             && self.recovery.len() <= 128
             && keys::parse_device_id(&self.person).is_ok()
             && self.person != self.device
@@ -99,6 +107,25 @@ impl Card {
 
     pub fn check_vouched(&self, zone: &ZoneId, vouched: &[u8]) -> bool {
         self.check(zone) && keys::verify(&self.person, &self.bytes(CARD_PERSON, zone), vouched).is_ok()
+    }
+}
+
+/// What owners decide for the whole zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub name: String,
+    /// How long files stay listed. The devices that share them see to it.
+    pub days: u32,
+    /// Everyone is asked to take location data out of photos before sharing them here.
+    pub strip_gps: bool,
+}
+
+pub const DEFAULT_DAYS: u32 = 7;
+pub const MAX_DAYS: u32 = 365;
+
+impl Settings {
+    fn ok(&self) -> bool {
+        !self.name.trim().is_empty() && self.name.len() <= MAX_NAME && (1..=MAX_DAYS).contains(&self.days)
     }
 }
 
@@ -115,6 +142,8 @@ pub enum Action {
     /// `under` is an ownership, or the claim itself (leaving, stepping down). That is an op of
     /// its own: it can't be overruled by the person, so nothing else may ride on it.
     Revoke { under: OpId, claims: BTreeSet<OpId> },
+    /// The latest one counts; of several at once the one with the lowest hash.
+    Settings { under: OpId, settings: Settings },
     AddDevice { member: OpId, card: Card },
     RemoveDevice { member: OpId, device: DeviceId },
     /// By the recovery key: these device removals (by a stolen device, say) never counted.
@@ -202,6 +231,8 @@ struct Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub person: PersonId,
+    /// What they call themselves. Not checked by anyone, and not unique.
+    pub name: String,
     pub role: ZoneRole,
     pub devices: BTreeMap<DeviceId, String>,
     /// Those that hold; the person is in the zone as long as there is one.
@@ -260,7 +291,7 @@ impl Log {
     pub fn from_genesis(op: Op) -> Result<Log> {
         let body = check_op(&op)?;
         let Action::Genesis { zone, name, card, vouched } = &body.action else { return Err(Error::Invalid("not a genesis op")) };
-        if !body.parents.is_empty() || name.len() > MAX_NAME || op.author != card.device || !card.check_vouched(zone, vouched) {
+        if !body.parents.is_empty() || name.trim().is_empty() || name.len() > MAX_NAME || op.author != card.device || !card.check_vouched(zone, vouched) {
             return Err(Error::Invalid("genesis op"));
         }
         let mut log = Log { zone: *zone, nodes: vec![], index: HashMap::new(), waiting: BTreeMap::new() };
@@ -274,9 +305,53 @@ impl Log {
         &self.nodes[0].id
     }
 
-    pub fn name(&self) -> &str {
-        let Action::Genesis { name, .. } = &self.nodes[0].action else { unreachable!() };
-        name
+    pub fn name(&self) -> String {
+        self.settings().name
+    }
+
+    pub fn settings(&self) -> Settings {
+        let all = self.all();
+        let mut v = self.view(&all);
+        let good: Vec<usize> = (0..self.nodes.len()).filter(|i| matches!(self.nodes[*i].action, Action::Settings { .. }) && v.counts(*i)).collect();
+        let latest = good.iter().filter(|i| !good.iter().any(|j| self.nodes[*j].past.has(**i)));
+        match latest.map(|i| &self.nodes[*i]).min_by(|a, b| a.id.cmp(&b.id)).map(|n| &n.action) {
+            Some(Action::Settings { settings, .. }) => settings.clone(),
+            _ => {
+                let Action::Genesis { name, .. } = &self.nodes[0].action else { unreachable!() };
+                Settings { name: name.clone(), days: DEFAULT_DAYS, strip_gps: false }
+            }
+        }
+    }
+
+    /// Who can remove `member`: any owner, or if they are an owner themselves, only those above
+    /// them. Empty for the creator.
+    pub fn removers(&self, member: &str) -> BTreeSet<OpId> {
+        let st = self.state();
+        let Some(m) = st.members.get(member) else { return BTreeSet::new() };
+        let can = |by: &Member| self.highest_ownership(&by.claims).is_some_and(|o| self.revocable(&o, m).is_some());
+        st.members.iter().filter(|(id, by)| *id != member && can(by)).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// What the holder of an ownership has to revoke to remove `m`, if they can: everything that
+    /// makes them part of the zone now, and as far as possible what did so earlier (see
+    /// [`Log::claims_of`]).
+    pub fn revocable(&self, under: &str, m: &Member) -> Option<BTreeSet<OpId>> {
+        let under = *self.index.get(under)?;
+        let may = |c: &OpId| self.may_revoke(under, self.index[c]);
+        let member = self.holder(*self.index.get(m.claims.first()?)?)?;
+        m.claims.iter().all(may).then(|| self.claims_of(member).into_iter().filter(may).collect())
+    }
+
+    /// This device was shut out by others: they have a new key that isn't sealed to it, made
+    /// after changes that nobody told it of.
+    pub fn shut_out(&self, device: &str) -> bool {
+        let here = self.state().devices();
+        self.waiting().filter(|op| here.contains(&op.author)).filter_map(Op::key_op).any(|(_, sealed)| !sealed.contains_key(device))
+    }
+
+    /// Of these claims, the ownerships.
+    pub fn ownerships(&self, claims: &BTreeSet<OpId>) -> BTreeSet<OpId> {
+        claims.iter().filter(|c| self.index.get(*c).is_some_and(|i| self.owns(*i))).cloned().collect()
     }
 
     pub fn len(&self) -> usize {
@@ -522,6 +597,7 @@ impl Log {
             Action::Admit { under, role, card, vouched } => as_owner(under) && *role != ZoneRole::Owner && card.check_vouched(&self.zone, vouched),
             Action::Promote { under, member } => as_owner(under) && st.members.contains_key(member),
             Action::SetRole { under, member, role } => as_owner(under) && *role != ZoneRole::Owner && st.members.contains_key(member),
+            Action::Settings { under, settings } => as_owner(under) && settings.ok(),
             Action::Revoke { under, claims } => {
                 let Some(u) = holds(under) else { return false };
                 (!claims.contains(under) || claims.len() == 1)
@@ -582,7 +658,7 @@ impl View<'_> {
     /// The ownership an op acts under.
     fn ownership(&self, i: usize) -> Option<usize> {
         match &self.log.nodes[i].action {
-            Action::Admit { under, .. } | Action::Promote { under, .. } | Action::SetRole { under, .. } | Action::Revoke { under, .. } => {
+            Action::Admit { under, .. } | Action::Promote { under, .. } | Action::SetRole { under, .. } | Action::Settings { under, .. } | Action::Revoke { under, .. } => {
                 Some(self.log.index[under]).filter(|u| self.log.owns(*u))
             }
             _ => None,
@@ -702,7 +778,8 @@ impl View<'_> {
                 let last = set.iter().filter(|(i, _)| !set.iter().any(|(j, _)| log.nodes[*j].past.has(*i)));
                 last.map(|(_, r)| *r).min().unwrap_or(first)
             };
-            st.members.insert(m.clone(), Member { person: card.person.clone(), role, devices: BTreeMap::from([(card.device.clone(), card.name.clone())]), claims });
+            let name = if card.who.is_empty() { &card.name } else { &card.who }.clone();
+            st.members.insert(m.clone(), Member { person: card.person.clone(), name, role, devices: BTreeMap::from([(card.device.clone(), card.name.clone())]), claims });
         }
         for i in set.iter() {
             if let Action::AddDevice { member, card } = &log.nodes[i].action

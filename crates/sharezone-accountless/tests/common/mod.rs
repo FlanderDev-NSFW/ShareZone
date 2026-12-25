@@ -6,7 +6,7 @@ use std::time::Duration;
 use sharezone_accountless::{
     join::{Invite, Join, Kind, Link},
     server::{Limits, Server},
-    zone::Zone,
+    zone::{Me, Zone},
 };
 use sharezone_core::{EntryKind, EntryMeta};
 use sharezone_crypto::DeviceKey;
@@ -33,12 +33,17 @@ pub async fn host_at(addr: &str, limits: Limits) -> Host {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = server.router();
+    let app = axum::Router::new().nest(sharezone_accountless::server::PREFIX, server.router());
     Host { url, server, task: tokio::spawn(async move { axum::serve(l, app).await.unwrap() }) }
 }
 
 pub async fn host() -> Host {
     host_at("127.0.0.1:0", Limits::default()).await
+}
+
+/// The same name for the person and their device.
+pub fn user(name: &str, phrase: &str) -> Me {
+    Me { name: name.into(), device: name.into(), phrase: phrase.into() }
 }
 
 pub fn phrase() -> DeviceKey {
@@ -50,14 +55,14 @@ pub async fn join(by: &mut Zone, kind: Kind, name: &str, phrase: &DeviceKey) -> 
     // As text, the way it's shown or sent.
     let link: Link = invite.link.to_string().parse().unwrap();
     let theirs = async {
-        let mut j = Join::start(&link, name, SOON).await.unwrap();
-        let code = j.code(&phrase.id()).await.unwrap();
-        (code, j.finish().await.unwrap())
+        let mut j = Join::start(&link, &user(name, &phrase.id()), None, SOON).await.unwrap();
+        let code = j.code().await.unwrap();
+        (code, j.finish().await.unwrap().zone)
     };
     let ours = async {
         let (who, code) = invite.wait().await.unwrap();
-        assert_eq!(who, name);
-        invite.confirm(by).await.unwrap();
+        assert_eq!(who.name, name);
+        invite.confirm(by, None).await.unwrap();
         code
     };
     let ((theirs, zone), ours) = tokio::join!(theirs, ours);

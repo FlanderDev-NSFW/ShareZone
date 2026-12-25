@@ -15,7 +15,7 @@ use tokio::{net::TcpStream, task::JoinHandle, time::Instant};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message};
 
 use crate::{
-    server::{NEWS, WATCHING},
+    server::{NEWS, PREFIX, WATCHING},
     transfer::Online,
 };
 
@@ -64,7 +64,7 @@ async fn stay(on: Weak<Online>) {
 /// `Ok` only once the zone isn't in use any more.
 async fn connected(on: &Weak<Online>) -> Result<(), String> {
     let Some(this) = on.upgrade() else { return Ok(()) };
-    let url = format!("{}/live", this.server().await).replacen("http", "ws", 1);
+    let url = format!("{}{PREFIX}/live", this.server().await).replacen("http", "ws", 1);
     let mut addr = this.endpoint().watch_addr();
     drop(this);
     let tls = Connector::Rustls(Arc::new(sharezone_core::api::tls_config()));

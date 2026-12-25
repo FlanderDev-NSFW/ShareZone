@@ -15,7 +15,7 @@ use sharezone_accountless::{
     join::Kind,
     mailbox::Mailbox,
     server::Limits,
-    transfer::{Ask, Config, Online},
+    transfer::{by_policy, Ask, Config, Online},
     wake::Push,
     zone::Zone,
 };
@@ -43,7 +43,7 @@ type Sign<'a> = &'a dyn Fn(&[u8], &[u8]) -> Vec<u8>;
 fn quiet(_: u64) {}
 
 fn config(dir: &Path, policy: RequestPolicy) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.into(), policy, disk: None }
+    Config { relay_url: None, relay_only: false, download_dir: dir.into(), rules: by_policy(policy), disk: None }
 }
 
 struct Dev {
@@ -87,7 +87,7 @@ fn content(n: usize) -> Vec<u8> {
 
 /// Anna with Bob in her zone, both online.
 async fn two(h: &Host, policy: RequestPolicy) -> (Dev, Dev) {
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let (anna, bob) = (online(anna, policy).await, online(bob, policy).await);
     anna.on.sync().await.unwrap();
@@ -118,7 +118,7 @@ async fn files_go_both_ways() {
 #[tokio::test]
 async fn lists_reach_devices_that_never_meet() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let hour = now_ms() + 3_600_000;
     let gone = anna.share(file("gone.txt"), hour).unwrap();
@@ -157,7 +157,7 @@ async fn lists_reach_devices_that_never_meet() {
 #[tokio::test]
 async fn the_source_is_asked_for_others_not_for_own_devices() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let tablet = join(&mut anna, Kind::Device, "Anna's tablet", &phrase()).await;
     let bob = person(&mut anna, Member, "Bob").await;
     let mut anna = online(anna, OwnAuto).await;
@@ -172,7 +172,7 @@ async fn the_source_is_asked_for_others_not_for_own_devices() {
     for yes in [false, true] {
         let answer = async {
             let a = asks.recv().await.unwrap();
-            assert_eq!((a.who.as_str(), a.file.as_str(), &a.device), ("Bob", "a.txt", &bob.id));
+            assert_eq!((a.who.as_str(), a.file.as_str(), &a.device), ("Bob (Bob)", "a.txt", &bob.id));
             a.answer.send(yes).unwrap();
         };
         let (got, _) = tokio::join!(bob.get(&anna, &e), answer);
@@ -190,7 +190,7 @@ async fn the_source_is_asked_for_others_not_for_own_devices() {
 #[tokio::test]
 async fn someone_removed_gets_nothing_more() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let carl = person(&mut anna, Member, "Carl").await;
     let (anna, bob, carl) = (online(anna, AlwaysAuto).await, online(bob, AlwaysAuto).await, online(carl, AlwaysAuto).await);
@@ -343,7 +343,7 @@ async fn a_file_that_gets_shorter_on_the_way() {
 #[tokio::test]
 async fn viewers_get_files_but_share_none() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let eve = person(&mut anna, Viewer, "Eve").await;
     let (anna, eve) = (online(anna, AlwaysAuto).await, online(eve, AlwaysAuto).await);
     let e = anna.offer("a.txt", b"hello").await;
@@ -433,7 +433,7 @@ async fn zones_have_nothing_in_common() {
     let words = phrase();
     let mut ids = vec![];
     for name in ["Family", "Work"] {
-        let mut z = Zone::create(&h.url, name, "PC", &words.id()).unwrap();
+        let mut z = Zone::create(&h.url, name, &user("PC", &words.id())).unwrap();
         z.sync().await.unwrap();
         let (person, m) = z.log.member_of(&z.key.id()).unwrap();
         let d = online(z, AlwaysAuto).await;
@@ -453,10 +453,10 @@ async fn through_a_relay() {
     let relay = Server::spawn(cfg).await.unwrap();
     let url = format!("http://{}", relay.http_addr().unwrap());
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let dir = tempfile::tempdir().unwrap();
-    let cfg = |d: &str| Config { relay_url: Some(url.clone()), relay_only: true, download_dir: dir.path().join(d), policy: AlwaysAuto, disk: None };
+    let cfg = |d: &str| Config { relay_url: Some(url.clone()), relay_only: true, download_dir: dir.path().join(d), rules: by_policy(AlwaysAuto), disk: None };
     let annas = anna.key.id();
     let ((anna, _a), (bob, _b)) = (Online::start(anna, cfg("a")).await.unwrap(), Online::start(bob, cfg("b")).await.unwrap());
     let big = content(5_000_000);

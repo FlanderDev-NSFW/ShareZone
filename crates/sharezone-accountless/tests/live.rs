@@ -16,7 +16,7 @@ use sharezone_accountless::{
     live::Live,
     mailbox::Mailbox,
     server::{Limits, NEWS, Server, WATCHING, Watch},
-    transfer::{Config, Online},
+    transfer::{by_policy, Config, Online},
     zone::Zone,
 };
 use sharezone_core::RequestPolicy::AlwaysAuto;
@@ -38,7 +38,7 @@ struct Dev {
 async fn live(zone: Zone) -> Dev {
     let dir = tempfile::tempdir().unwrap();
     let id = zone.key.id();
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), policy: AlwaysAuto, disk: None };
+    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None };
     let (on, _asks) = Online::start(zone, cfg).await.unwrap();
     Dev { _live: on.live(), on, dir, id }
 }
@@ -63,7 +63,7 @@ fn sees(name: &str) -> impl Fn(&Dev) -> bool + '_ {
 }
 
 async fn zone_of(h: &Host, others: &[&str]) -> Vec<Dev> {
-    let mut first = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut first = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut rest = vec![];
     for n in others {
         rest.push(person(&mut first, Member, n).await);
@@ -134,13 +134,12 @@ async fn after_a_restart_of_the_server() {
     assert!(n < 40, "{n} items: they all say everything");
     // Someone new finds it all, Emil's file as well.
     let mut invite = devs[0].on.invite(Kind::Person(Member), SOON).await.unwrap();
-    let mut j = Join::start(&invite.link, "Fritz", SOON).await.unwrap();
-    let words = phrase().id();
-    let (code, _) = tokio::join!(j.code(&words), invite.wait());
+    let mut j = Join::start(&invite.link, &user("Fritz", &phrase().id()), None, SOON).await.unwrap();
+    let (code, _) = tokio::join!(j.code(), invite.wait());
     code.unwrap();
-    let (fritz, ok) = tokio::join!(j.finish(), devs[0].on.confirm(invite));
+    let (fritz, ok) = tokio::join!(j.finish(), devs[0].on.confirm(invite, None));
     ok.unwrap();
-    let names = fritz.unwrap().files().into_iter().map(|f| f.meta.name).collect::<BTreeSet<_>>();
+    let names = fritz.unwrap().zone.files().into_iter().map(|f| f.meta.name).collect::<BTreeSet<_>>();
     assert_eq!(names.into_iter().collect::<Vec<_>>(), ["0.txt", "1.txt", "2.txt", "3.txt", "4.txt", "new.txt"]);
 }
 
@@ -150,7 +149,7 @@ async fn silence() {
     let server = Server::new(Limits::default());
     let count = Arc::new(AtomicUsize::new(0));
     let c = count.clone();
-    let app = server.router().layer(axum::middleware::from_fn(move |r: axum::extract::Request, next: axum::middleware::Next| {
+    let app = axum::Router::new().nest(sharezone_accountless::server::PREFIX, server.router()).layer(axum::middleware::from_fn(move |r: axum::extract::Request, next: axum::middleware::Next| {
         c.fetch_add(1, Ordering::SeqCst);
         next.run(r)
     }));
@@ -191,7 +190,7 @@ async fn silence() {
 #[tokio::test]
 async fn only_with_the_key_to_the_mailbox() {
     let h = host().await;
-    let url = format!("{}/live", h.url).replace("http", "ws");
+    let url = format!("{}/api/v2/live", h.url).replace("http", "ws");
     let (mine, other) = (Mailbox::new(&h.url, b"mine"), Mailbox::new(&h.url, b"other"));
     let ask = async |list: Vec<Watch>| {
         let (mut ws, _) = connect_async(&url).await.unwrap();

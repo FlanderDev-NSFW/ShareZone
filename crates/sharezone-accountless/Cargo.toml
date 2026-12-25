@@ -31,6 +31,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 tracing = "0.1"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 zeroize = "1"
+bip39 = { version = "2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 p256 = "0.13"

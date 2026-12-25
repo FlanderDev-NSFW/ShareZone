@@ -39,7 +39,7 @@ const MIGRATIONS: &[&str] = &["
     CREATE TABLE channels(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, key_id TEXT NOT NULL, state BLOB NOT NULL, PRIMARY KEY(zone, key_id));
     CREATE TABLE notes(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, about TEXT NOT NULL, id TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(zone, about));
     -- Files of this device that it shares.
-    CREATE TABLE files(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, entry TEXT NOT NULL, path BLOB NOT NULL, size INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(zone, entry));
+    CREATE TABLE files(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, entry TEXT NOT NULL, path BLOB NOT NULL, size INTEGER NOT NULL, hash BLOB NOT NULL, strip INTEGER NOT NULL, PRIMARY KEY(zone, entry));
     CREATE TABLE previews(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, hash TEXT NOT NULL, mine INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(zone, hash));
 "];
 
@@ -51,7 +51,10 @@ const MAX_PREVIEWS: i64 = 64 << 20;
 pub struct Local {
     pub path: PathBuf,
     pub size: u64,
+    /// Of what is handed out, see `strip`.
     pub hash: Hash,
+    /// Without the location data in it ([`sharezone_core::gps`]).
+    pub strip: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,18 +257,18 @@ impl Disk {
 
     pub fn files(&self, zone: &ZoneId) -> Result<HashMap<EntryId, Local>> {
         let c = self.c();
-        let mut q = c.prepare("SELECT entry, path, size, hash FROM files WHERE zone = ?1")?;
-        let rows = q.query_map([zone.to_string()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Hash>(3)?)))?;
+        let mut q = c.prepare("SELECT entry, path, size, hash, strip FROM files WHERE zone = ?1")?;
+        let rows = q.query_map([zone.to_string()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Hash>(3)?, r.get::<_, bool>(4)?)))?;
         rows.map(|r| {
-            let (entry, path, size, hash) = r?;
-            Ok((entry.parse().map_err(corrupt)?, Local { path: path_from(path)?, size: size as u64, hash }))
+            let (entry, path, size, hash, strip) = r?;
+            Ok((entry.parse().map_err(corrupt)?, Local { path: path_from(path)?, size: size as u64, hash, strip }))
         })
         .collect()
     }
 
     pub fn add_file(&self, zone: &ZoneId, entry: &EntryId, l: &Local) -> Result<()> {
-        let values = params![zone.to_string(), entry.to_string(), path_bytes(&l.path), l.size as i64, l.hash];
-        self.c().execute("INSERT OR REPLACE INTO files(zone, entry, path, size, hash) VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
+        let values = params![zone.to_string(), entry.to_string(), path_bytes(&l.path), l.size as i64, l.hash, l.strip];
+        self.c().execute("INSERT OR REPLACE INTO files(zone, entry, path, size, hash, strip) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", values)?;
         Ok(())
     }
 

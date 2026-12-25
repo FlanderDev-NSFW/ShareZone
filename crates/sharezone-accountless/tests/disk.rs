@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use sharezone_accountless::{
     disk::{Disk, Local},
     join::Kind,
-    transfer::{Config, Online},
+    transfer::{by_policy, Config, Online},
     zone::Zone,
 };
 use sharezone_core::{KeyWrapper, RequestPolicy::AlwaysAuto, store::now_ms};
@@ -46,7 +46,7 @@ fn secrets(z: &Zone) -> Vec<Vec<u8>> {
 async fn everything_is_still_there() {
     let h = host().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let e = anna.share(file("a.txt"), now_ms() + 3_600_000).unwrap();
     let out = anna.share(file("b.txt"), now_ms() + 3_600_000).unwrap();
@@ -55,9 +55,9 @@ async fn everything_is_still_there() {
     bob.share(file("c.txt"), now_ms() + 3_600_000).unwrap();
     bob.sync().await.unwrap();
     anna.sync().await.unwrap();
-    let other = Zone::create(&h.url, "Work", "Anna", &phrase().id()).unwrap();
+    let other = Zone::create(&h.url, "Work", &user("Anna", &phrase().id())).unwrap();
     let path = dir.path().join("zones.db");
-    let local = Local { path: "/some/where/a.txt".into(), size: 5, hash: [7; 32] };
+    let local = Local { path: "/some/where/a.txt".into(), size: 5, hash: [7; 32], strip: true };
     {
         let d = Disk::open(Some(&path), None).unwrap();
         d.save(&anna).unwrap();
@@ -98,7 +98,7 @@ async fn everything_is_still_there() {
 async fn keys_arent_readable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zones.db");
-    let z = Zone::create("http://127.0.0.1:1", "Home", "Anna", &phrase().id()).unwrap();
+    let z = Zone::create("http://127.0.0.1:1", "Home", &user("Anna", &phrase().id())).unwrap();
     let id = z.log.zone;
     {
         // Before the platform's protection was there.
@@ -131,7 +131,7 @@ async fn keys_arent_readable() {
 async fn swapped_and_damaged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zones.db");
-    let make = |name: &str| Zone::create("http://127.0.0.1:1", name, "Anna", &phrase().id()).unwrap();
+    let make = |name: &str| Zone::create("http://127.0.0.1:1", name, &user("Anna", &phrase().id())).unwrap();
     let (a, b) = (make("A"), make("B"));
     let d = Disk::open(Some(&path), None).unwrap();
     d.save(&a).unwrap();
@@ -148,7 +148,7 @@ async fn swapped_and_damaged() {
 }
 
 fn config(dir: &Path, disk: &Arc<Disk>) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), policy: AlwaysAuto, disk: Some(disk.clone()) }
+    Config { relay_url: None, relay_only: false, download_dir: dir.join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk.clone()) }
 }
 
 /// The program is killed, not stopped. Afterwards it still has its zone and shares its files.
@@ -158,18 +158,17 @@ async fn sharing_goes_on_after_a_crash() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let open = |d: &Path| Arc::new(Disk::open(Some(&d.join("zones.db")), None).unwrap());
     let (disk_a, disk_b) = (open(da.path()), open(db.path()));
-    let anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let id = anna.log.zone;
     let (anna, _asks) = Online::start(anna, config(da.path(), &disk_a)).await.unwrap();
     // Invited while the zone is in use.
     let mut invite = anna.invite(Kind::Person(Member), SOON).await.unwrap();
-    let mut j = sharezone_accountless::join::Join::start(&invite.link, "Bob", SOON).await.unwrap();
-    let words = phrase().id();
-    let (theirs, ours) = tokio::join!(j.code(&words), invite.wait());
+    let mut j = sharezone_accountless::join::Join::start(&invite.link, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
+    let (theirs, ours) = tokio::join!(j.code(), invite.wait());
     assert_eq!(theirs.unwrap(), ours.unwrap().1);
-    let (bob, ok) = tokio::join!(j.finish(), anna.confirm(invite));
+    let (bob, ok) = tokio::join!(j.finish(), anna.confirm(invite, None));
     ok.unwrap();
-    let (bob, _asks_b) = Online::start(bob.unwrap(), config(db.path(), &disk_b)).await.unwrap();
+    let (bob, _asks_b) = Online::start(bob.unwrap().zone, config(db.path(), &disk_b)).await.unwrap();
     // A name that isn't text, as Linux allows.
     #[cfg(unix)]
     let name = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"caf\xe9.txt".to_vec());

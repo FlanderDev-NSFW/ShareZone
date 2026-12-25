@@ -6,6 +6,7 @@ pub mod auth;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod mailbox;
 pub mod presence;
 pub mod push;
 pub mod routes;
@@ -76,6 +77,8 @@ pub struct AppState {
     /// username -> (failures, window start ms) for login throttling.
     pub login_failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
     pub presence: Presence,
+    /// For zones without accounts (docs/ACCOUNTLESS.md).
+    pub mailbox: mailbox::Server,
 }
 
 impl AppState {
@@ -85,16 +88,19 @@ impl AppState {
             .user_agent(concat!("sharezone-server/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10))
             .build()?;
-        Ok(AppState { db, hub: Hub::new(), cfg: Arc::new(cfg), http, login_failures: Default::default(), presence: Presence::default() })
+        Ok(AppState { db, hub: Hub::new(), cfg: Arc::new(cfg), http, login_failures: Default::default(), presence: Presence::default(), mailbox: mailbox::Server::new(Default::default()) })
     }
 }
 
 pub fn app(state: AppState) -> Router {
+    let mailbox = state.mailbox.router();
     Router::new()
         .nest(API_PREFIX, routes::router())
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
+        // Not traced: which mailboxes belong together is nobody's business.
+        .nest(mailbox::PREFIX, mailbox)
 }
 
 /// Create a one-time admin invite if the server has no users yet. Returns the token if created.

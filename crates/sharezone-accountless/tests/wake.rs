@@ -12,7 +12,7 @@ use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use sharezone_accountless::{
     disk::Disk,
     notes::{Note, Signed},
-    transfer::{Config, Online},
+    transfer::{by_policy, Config, Online},
     wake::Push,
     zone::Zone,
 };
@@ -40,7 +40,7 @@ struct Phone {
 impl Phone {
     fn config(&self) -> (Arc<Disk>, Config) {
         let disk = Arc::new(Disk::open(Some(&self.dir.path().join("zones.db")), None).unwrap());
-        (disk.clone(), Config { relay_url: None, relay_only: false, download_dir: self.dir.path().join("in"), policy: AlwaysAuto, disk: Some(disk) })
+        (disk.clone(), Config { relay_url: None, relay_only: false, download_dir: self.dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: Some(disk) })
     }
 
     async fn start(&self) -> Arc<Online> {
@@ -83,7 +83,7 @@ async fn pushed(State(p): State<Arc<Phone>>, body: Bytes) -> StatusCode {
 
 /// Anna's phone with a file, and Bob, who is running.
 async fn anna_and_bob(h: &Host) -> (Arc<Phone>, Push, String, EntryId, Arc<Online>, TempDir) {
-    let mut anna = Zone::create(&h.url, "Home", "Anna's phone", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna's phone", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let id = anna.key.id();
     let secret = SecretKey::random(&mut rand::rngs::OsRng);
@@ -104,7 +104,7 @@ async fn anna_and_bob(h: &Host) -> (Arc<Phone>, Push, String, EntryId, Arc<Onlin
     std::fs::write(&file, b"hello").unwrap();
     let e = on.offer(&file, Duration::from_secs(86400)).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), policy: AlwaysAuto, disk: None };
+    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAuto), disk: None };
     let bob = Online::start(bob, cfg).await.unwrap().0;
     bob.sync().await.unwrap();
     (phone, push, id, e, bob, dir)
@@ -173,9 +173,9 @@ async fn only_someone_in_the_zone_wakes() {
         const KIND: &'static [u8] = b"sharezone/v2/knock\0";
     }
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
-    let other = Zone::create(&h.url, "Other", "Bob", &phrase().id()).unwrap();
+    let other = Zone::create(&h.url, "Other", &user("Bob", &phrase().id())).unwrap();
     let knock = |key: &DeviceKey, zone: &ZoneId, to: &str, ago: i64| serde_json::to_vec(&Signed::new(key, zone, &Fake { at: now_ms() - ago, to: to.into() })).unwrap();
     let (a, zone) = (anna.key.id(), anna.log.zone);
     assert!(anna.knocked(&knock(&bob.key, &zone, &a, 0)));
@@ -201,7 +201,7 @@ async fn a_new_address_after_a_removal() {
         let key = SecretKey::random(&mut rand::rngs::OsRng).public_key().to_encoded_point(false);
         Some(Push { url: format!("https://push.example.org/{n}"), p256dh: b64::encode(key.as_bytes()), auth: b64::encode(&[n; 16]) })
     };
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut phone = join(&mut anna, sharezone_accountless::join::Kind::Device, "Phone", &phrase()).await;
     let bob = person(&mut anna, Member, "Bob").await;
     phone.sync().await.unwrap();

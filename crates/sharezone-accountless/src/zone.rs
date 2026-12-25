@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::{
     Error, Result,
     disk::ChannelState,
-    log::{Action, Card, Log, Op, OpId},
+    log::{Action, Card, Log, Op, OpId, Settings},
     mailbox::{MAX_MESSAGE, Mailbox},
     notes::{Listing, MAX_LISTED_MS, Presence, Signed},
     server::Watch,
@@ -62,6 +62,31 @@ pub struct Shared {
     pub until: i64,
 }
 
+/// What the user of this device is called, the same in every zone unless they want otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Me {
+    pub name: String,
+    pub device: String,
+    /// The public key of their recovery phrase ([`crate::phrase`]).
+    pub phrase: String,
+}
+
+/// Someone in the zone, as this device sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub member: OpId,
+    pub name: String,
+    /// Tells people with the same name apart.
+    pub mark: String,
+    pub role: ZoneRole,
+    pub devices: BTreeMap<DeviceId, String>,
+    pub me: bool,
+    /// Names of those who can remove them, without this device's user; see `can_remove`.
+    pub removers: Vec<String>,
+    /// This device's user can remove them.
+    pub can_remove: bool,
+}
+
 struct Channel {
     /// Counts up; the oldest goes when there are too many.
     nr: u64,
@@ -96,10 +121,9 @@ fn key_context(zone: &ZoneId, id: &str) -> Vec<u8> {
 }
 
 impl Zone {
-    /// `phrase` is the public key of the creator's recovery phrase.
-    pub fn create(server: &str, name: &str, device_name: &str, phrase: &str) -> Result<Zone> {
+    pub fn create(server: &str, name: &str, me: &Me) -> Result<Zone> {
         let (id, key) = (Uuid::from_bytes(rand::random()), DeviceKey::generate());
-        let (card, vouched) = Card::first(&id, phrase, &key, device_name)?;
+        let (card, vouched) = Card::first(&id, &me.phrase, &key, &me.name, &me.device)?;
         let log = Log::start(id, name, &key, card, vouched)?;
         let mut z = Self::new(server, key, log);
         z.renew_key()?;
@@ -151,6 +175,12 @@ impl Zone {
             }
         }
         Ok(z)
+    }
+
+    /// Whether this device is still part of the zone, as far as it was told.
+    pub fn is_in(&self) -> bool {
+        let me = self.key.id();
+        self.log.member_of(&me).is_some() && !self.log.shut_out(&me)
     }
 
     /// The zone key in use, if this device has it.
@@ -376,10 +406,14 @@ impl Zone {
 
     /// `preview`: its BLAKE3 hash.
     pub fn share_with_preview(&mut self, meta: EntryMeta, until: i64, preview: Option<Hash>) -> Result<EntryId> {
+        self.share_as(Uuid::from_bytes(rand::random()), meta, until, preview)
+    }
+
+    /// Under an id of one's own; doing it again replaces the listing.
+    pub fn share_as(&mut self, entry: EntryId, meta: EntryMeta, until: i64, preview: Option<Hash>) -> Result<EntryId> {
         if !self.sharers().contains_key(&self.key.id()) {
             return Err(Error::NotAllowed);
         }
-        let entry = Uuid::from_bytes(rand::random());
         self.list(Listing { entry, seq: self.next_seq(), at: now_ms(), until, file: Some(meta), preview: preview.map(hex::encode) });
         if self.files.contains_key(&(self.key.id(), entry)) { Ok(entry) } else { Err(Error::Invalid("listing")) }
     }
@@ -427,7 +461,77 @@ impl Zone {
 
     pub fn remove(&mut self, member: &str) -> Result<OpId> {
         let under = self.ownership()?;
-        self.log.act(&self.key, Action::Revoke { under, claims: self.log.claims_of(member) })
+        let m = self.log.state().members.remove(member).ok_or(Error::NotAllowed)?;
+        let claims = self.log.revocable(&under, &m).ok_or(Error::NotAllowed)?;
+        self.log.act(&self.key, Action::Revoke { under, claims })
+    }
+
+    /// Owner, or no owner any more; the zone log has several ways for that.
+    pub fn set_role(&mut self, member: &str, role: ZoneRole) -> Result<()> {
+        if role == ZoneRole::Owner {
+            return self.promote(member).map(|_| ());
+        }
+        let claims = self.log.state().members.get(member).ok_or(Error::NotAllowed)?.claims.clone();
+        let owned = self.log.ownerships(&claims);
+        if !owned.is_empty() {
+            // They would be out of the zone altogether.
+            if owned == claims {
+                return Err(Error::NotAllowed);
+            }
+            let under = self.ownership()?;
+            self.log.act(&self.key, Action::Revoke { under, claims: owned })?;
+        }
+        let under = self.ownership()?;
+        self.log.act(&self.key, Action::SetRole { under, member: member.into(), role }).map(|_| ())
+    }
+
+    /// Leave the zone, with all of this person's devices; their files are no longer listed then.
+    /// The others hear of it with the next [`Zone::sync`].
+    pub fn leave(&mut self) -> Result<()> {
+        while let Some((_, me)) = self.log.member_of(&self.key.id()) {
+            let claim = me.claims.first().ok_or(Error::NotAllowed)?.clone();
+            self.log.act(&self.key, Action::Revoke { under: claim.clone(), claims: BTreeSet::from([claim]) })?;
+        }
+        Ok(())
+    }
+
+    /// Take one of this person's own devices out of the zone.
+    pub fn remove_device(&mut self, device: &str) -> Result<OpId> {
+        let (member, _) = self.log.member_of(&self.key.id()).ok_or(Error::NotAllowed)?;
+        self.log.act(&self.key, Action::RemoveDevice { member, device: device.into() })
+    }
+
+    pub fn change_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Result<()> {
+        let mut settings = self.log.settings();
+        f(&mut settings);
+        let under = self.ownership()?;
+        self.log.act(&self.key, Action::Settings { under, settings }).map(|_| ())
+    }
+
+    /// Everyone in the zone: this device's user first, then owners, then by name.
+    pub fn people(&self) -> Vec<Person> {
+        let st = self.log.state();
+        let me = st.members.iter().find(|(_, m)| m.devices.contains_key(&self.key.id())).map(|(id, _)| id);
+        let mut all: Vec<Person> = st
+            .members
+            .iter()
+            .map(|(id, m)| {
+                let removers = self.log.removers(id);
+                let others = removers.iter().filter(|r| Some(*r) != me);
+                Person {
+                    member: id.clone(),
+                    name: m.name.clone(),
+                    mark: m.person[..6].into(),
+                    role: m.role,
+                    devices: m.devices.clone(),
+                    me: Some(id) == me,
+                    can_remove: me.is_some_and(|me| removers.contains(me)),
+                    removers: others.filter_map(|r| Some(st.members.get(r)?.name.clone())).collect(),
+                }
+            })
+            .collect();
+        all.sort_by_key(|p| (!p.me, p.role != ZoneRole::Owner, p.name.to_lowercase(), p.mark.clone()));
+        all
     }
 
     pub fn admit(&mut self, role: ZoneRole, card: Card, vouched: Vec<u8>) -> Result<OpId> {

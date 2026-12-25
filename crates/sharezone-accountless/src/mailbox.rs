@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Error, Result,
-    server::{Page, SIZES, Watch, now, request_bytes},
+    server::{PREFIX, Page, SIZES, Watch, now, request_bytes},
 };
 
 const OVERHEAD: usize = 24 + 16 + 4;
@@ -40,8 +40,8 @@ fn derive(secret: &[u8], what: &str) -> Zeroizing<[u8; 32]> {
 
 impl Mailbox {
     pub fn new(server: &str, secret: &[u8]) -> Mailbox {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("plain client");
-        Mailbox { server: server.trim_end_matches('/').into(), http, sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
+        let http = reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::api::tls_config()).timeout(Duration::from_secs(20)).build().expect("plain client");
+        Mailbox { server: format!("{}{PREFIX}", server.trim_end_matches('/')), http, sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
     }
 
     /// How far it was read, to go on from there with [`Mailbox::resume`].

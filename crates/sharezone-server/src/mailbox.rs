@@ -28,6 +28,8 @@ use tokio::sync::{Notify, watch};
 
 /// Items have one of these sizes, so that their size says little.
 pub const SIZES: [usize; 5] = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 256 << 10];
+/// Next to the API for accounts, so that one server can do both.
+pub const PREFIX: &str = "/api/v2";
 const REQUEST: &[u8] = b"sharezone/v2/box-request\0";
 /// How far apart the clocks may be.
 const CLOCK: u64 = 300;
@@ -139,6 +141,7 @@ impl Server {
         Server { limits, run: hex::encode(rand::random::<[u8; 8]>()), start: Instant::now(), boxes: Default::default(), watched: Default::default(), closed: watch::Sender::new(false) }
     }
 
+    /// To be nested at [`PREFIX`].
     pub fn router(&self) -> Router {
         Router::new()
             .route("/box/{address}", get(read).post(put))

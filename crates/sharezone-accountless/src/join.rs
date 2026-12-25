@@ -8,8 +8,18 @@
 //! 4. joiner → `Card`; the inviter's user confirms, the zone log gets the change and a new key.
 //! 5. inviter → `Welcome`, sealed to the joiner's device: the zone key. The log is in the zone's
 //!    own mailbox.
+//!
+//! For another device of one's own, `Welcome` also brings the links to the person's other zones.
+//! They were sealed to a device whose code was compared, so nobody needs to compare any more.
+//!
+//! Someone who lost all devices and has their recovery phrase needs any member's help: instead
+//! of 4, the inviter's user confirms, and the joiner gets the zone log (sealed), finds the
+//! recovery key in it that the phrase opens, and signs in this device and the old ones out.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,24 +29,60 @@ use uuid::Uuid;
 
 use crate::{
     Error, Result,
-    log::{Card, Log, Op, OpId, PersonId},
-    mailbox::Mailbox,
-    zone::Zone,
+    log::{Action, Card, Log, Op, OpId, PersonId},
+    mailbox::{MAX_MESSAGE, Mailbox},
+    zone::{Me, Zone},
 };
 
 const PREFIX: &str = "sharezone:join:";
 const POLL: Duration = Duration::from_millis(100);
+const MAX_POLL: Duration = Duration::from_millis(1500);
 
-/// `Person` with the role they get, or another device of the inviter.
+/// `Person` with the role they get, another device of the inviter, or someone who is in the zone
+/// but has no device any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Person(ZoneRole),
     Device,
+    Recover,
+}
+
+/// What a link is for, as far as whoever opens it has to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Person,
+    Device,
+    Recover,
+}
+
+impl Kind {
+    fn purpose(self) -> Purpose {
+        match self {
+            Kind::Person(_) => Purpose::Person,
+            Kind::Device => Purpose::Device,
+            Kind::Recover => Purpose::Recover,
+        }
+    }
+}
+
+/// Asks a server less and less often as long as nothing happens.
+struct Pace(Duration);
+
+impl Pace {
+    fn new() -> Pace {
+        Pace(POLL)
+    }
+
+    async fn wait(&mut self) {
+        tokio::time::sleep(self.0).await;
+        self.0 = self.0.mul_f32(1.2).min(MAX_POLL);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Link {
     pub server: String,
+    pub purpose: Purpose,
     zone: ZoneId,
     secret: [u8; 16],
     commit: [u8; 16],
@@ -44,7 +90,7 @@ pub struct Link {
 
 impl std::fmt::Display for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let raw = [&[1u8], self.zone.as_bytes().as_slice(), &self.secret, &self.commit, self.server.as_bytes()].concat();
+        let raw = [&[self.purpose as u8 + 1], self.zone.as_bytes().as_slice(), &self.secret, &self.commit, self.server.as_bytes()].concat();
         write!(f, "{PREFIX}{}", b64::encode(&raw))
     }
 }
@@ -53,22 +99,40 @@ impl std::str::FromStr for Link {
     type Err = Error;
     fn from_str(s: &str) -> Result<Link> {
         let bad = || Error::Invalid("link");
-        let raw = b64::decode(s.trim().strip_prefix(PREFIX).ok_or_else(bad)?).map_err(|_| bad())?;
-        if raw.len() < 50 || raw[0] != 1 {
+        // People copy more than the link.
+        let start = s.find(PREFIX).ok_or_else(bad)? + PREFIX.len();
+        let link = s[start..].split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).next().expect("at least one");
+        let raw = b64::decode(link).map_err(|_| bad())?;
+        if raw.len() < 50 {
             return Err(bad());
         }
+        let purpose = match raw[0] {
+            1 => Purpose::Person,
+            2 => Purpose::Device,
+            3 => Purpose::Recover,
+            _ => return Err(bad()),
+        };
         let part = |i: usize| <[u8; 16]>::try_from(&raw[i..i + 16]).expect("16 bytes");
         let server = String::from_utf8(raw[49..].to_vec()).map_err(|_| bad())?;
         if !server.starts_with("https://") && !server.starts_with("http://") {
             return Err(bad());
         }
-        Ok(Link { server, zone: Uuid::from_bytes(part(1)), secret: part(17), commit: part(33) })
+        Ok(Link { server, purpose, zone: Uuid::from_bytes(part(1)), secret: part(17), commit: part(33) })
+    }
+}
+
+impl Link {
+    pub fn zone(&self) -> ZoneId {
+        self.zone
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub device: String,
+    /// The person's name. Empty if they are in the zone already.
+    pub who: String,
+    /// The device's name.
     pub name: String,
 }
 
@@ -77,6 +141,7 @@ struct Reveal {
     #[serde(with = "b64")]
     nonce: Vec<u8>,
     genesis: OpId,
+    purpose: u8,
     /// Set if this is about another device of theirs.
     person: Option<PersonId>,
 }
@@ -91,6 +156,15 @@ enum Message {
         #[serde(with = "b64")]
         vouched: Vec<u8>,
     },
+    /// Part `nr` of `of` of the zone log.
+    Log {
+        nr: usize,
+        of: usize,
+        #[serde(with = "b64")]
+        sealed: Vec<u8>,
+    },
+    /// What the recovery key did; empty if the phrase isn't anyone's here.
+    Recovered { ops: Vec<Op> },
     Welcome {
         #[serde(with = "b64")]
         sealed: Vec<u8>,
@@ -102,6 +176,17 @@ struct Welcome {
     genesis: Op,
     #[serde(with = "b64")]
     key: Vec<u8>,
+    #[serde(default)]
+    extra: Option<Extra>,
+}
+
+/// For another device of the same person.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Extra {
+    pub name: String,
+    pub phrase: String,
+    /// To their other zones ([`Purpose::Device`]).
+    pub links: Vec<String>,
 }
 
 fn commit(zone: &ZoneId, r: &Reveal) -> [u8; 16] {
@@ -118,6 +203,10 @@ fn rendezvous(link: &Link) -> Mailbox {
     Mailbox::new(&link.server, &[b"join".as_slice(), &link.secret].concat())
 }
 
+fn log_context(zone: &ZoneId) -> Vec<u8> {
+    [b"sharezone/v2/recovery-log\0".as_slice(), zone.as_bytes()].concat()
+}
+
 fn context(zone: &ZoneId) -> Vec<u8> {
     [b"sharezone/v2/welcome\0".as_slice(), zone.as_bytes()].concat()
 }
@@ -131,6 +220,8 @@ pub struct Invite {
     until: Instant,
     hello: Option<Hello>,
     card: Option<(Card, Vec<u8>)>,
+    recovered: Option<Vec<Op>>,
+    log_sent: bool,
 }
 
 impl Invite {
@@ -140,9 +231,10 @@ impl Invite {
             return Err(Error::NotAllowed);
         }
         let person = (kind == Kind::Device).then_some(me.person);
-        let reveal = Reveal { nonce: rand::random::<[u8; 32]>().to_vec(), genesis: zone.log.root().clone(), person };
-        let link = Link { server: zone.server.clone(), zone: zone.log.zone, secret: rand::random(), commit: commit(&zone.log.zone, &reveal) };
-        Ok(Invite { mailbox: rendezvous(&link), link, kind, reveal, until: Instant::now() + valid, hello: None, card: None })
+        let purpose = kind.purpose();
+        let reveal = Reveal { nonce: rand::random::<[u8; 32]>().to_vec(), genesis: zone.log.root().clone(), purpose: purpose as u8, person };
+        let link = Link { server: zone.server.clone(), purpose, zone: zone.log.zone, secret: rand::random(), commit: commit(&zone.log.zone, &reveal) };
+        Ok(Invite { mailbox: rendezvous(&link), link, kind, reveal, until: Instant::now() + valid, hello: None, card: None, recovered: None, log_sent: false })
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -156,61 +248,108 @@ impl Invite {
                     _ => self.hello = Some(h),
                 },
                 Message::Card { card, vouched } if self.card.is_none() => self.card = Some((card, vouched)),
+                Message::Recovered { ops } if self.log_sent && self.recovered.is_none() => self.recovered = Some(ops),
                 _ => {}
             }
         }
         Ok(())
     }
 
-    /// Waits for someone to open the link. Returns their name and the code to compare.
-    pub async fn wait(&mut self) -> Result<(String, String)> {
+    /// Waits for someone to open the link. Returns their name and the code to compare. Can be
+    /// dropped and called again.
+    pub async fn wait(&mut self) -> Result<(Hello, String)> {
+        let mut pace = Pace::new();
         while self.hello.is_none() {
             self.poll().await?;
-            tokio::time::sleep(POLL).await;
+            pace.wait().await;
         }
         // Not before: with this number, one could look for a key that gives a wanted code.
         self.mailbox.put(&Message::Reveal(self.reveal.clone())).await?;
         let hello = self.hello.as_ref().expect("waited");
-        Ok((hello.name.clone(), code(&self.link.zone, hello, &self.reveal)))
+        Ok((hello.clone(), code(&self.link.zone, hello, &self.reveal)))
     }
 
-    /// Waits until the joiner has sent everything, which takes a moment longer than the code.
-    pub async fn ready(&mut self) -> Result<()> {
-        while self.card.is_none() {
+    /// The user says the codes are the same. Waits until the joiner has sent everything, which
+    /// takes a moment longer than the code; for a recovery, they need the zone's log for it.
+    pub async fn ready(&mut self, log: &Log) -> Result<()> {
+        if self.kind == Kind::Recover && !self.log_sent {
+            self.send_log(log).await?;
+            self.log_sent = true;
+        }
+        let mut pace = Pace::new();
+        while self.card.is_none() && self.recovered.is_none() {
             self.poll().await?;
-            tokio::time::sleep(POLL).await;
+            pace.wait().await;
         }
         Ok(())
     }
 
-    /// The user says the codes are the same: let them in.
-    pub async fn confirm(mut self, zone: &mut Zone) -> Result<OpId> {
-        self.ready().await?;
-        self.poll().await?;
-        let (card, vouched) = self.card.take().expect("waited");
-        let hello = self.hello.as_ref().expect("waited");
-        // The code was about this device and name.
-        if card.device != hello.device || card.name != hello.name {
-            return Err(Error::Invalid("card"));
+    async fn send_log(&self, log: &Log) -> Result<()> {
+        let to = &self.hello.as_ref().ok_or(Error::Invalid("nobody has opened the link"))?.device;
+        let ops = serde_json::to_vec(&log.ops().map(|(_, op)| op).collect::<Vec<_>>()).expect("plain data");
+        let parts: Vec<&[u8]> = ops.chunks(MAX_MESSAGE / 2).collect();
+        for (nr, part) in parts.iter().enumerate() {
+            let sealed = sealed::seal(to, &log_context(&self.link.zone), part)?;
+            self.mailbox.put(&Message::Log { nr, of: parts.len(), sealed }).await?;
         }
-        zone.sync().await?;
+        Ok(())
+    }
+
+    /// Let them in. `extra`: for another device of this person.
+    pub async fn confirm(mut self, zone: &mut Zone, extra: Option<Extra>) -> Result<OpId> {
+        self.ready(&zone.log).await?;
+        self.poll().await?;
         let id = match self.kind {
-            Kind::Person(role) => zone.admit(role, card, vouched)?,
-            Kind::Device => zone.add_own_device(card)?,
+            Kind::Recover => self.recover(zone).await?,
+            _ => self.admit(zone).await?,
         };
         zone.sync().await?;
         let (_, key) = zone.current().ok_or(Error::Invalid("no zone key"))?;
         let genesis = zone.log.get(zone.log.root()).expect("always there").clone();
-        let welcome = serde_json::to_vec(&Welcome { genesis, key: key.to_vec() }).expect("plain data");
+        let extra = extra.filter(|_| self.kind == Kind::Device);
+        let welcome = serde_json::to_vec(&Welcome { genesis, key: key.to_vec(), extra }).expect("plain data");
         let hello = self.hello.as_ref().expect("waited");
         self.mailbox.put(&Message::Welcome { sealed: sealed::seal(&hello.device, &context(&self.link.zone), &welcome)? }).await?;
         Ok(id)
+    }
+
+    /// The zone log decides whether what the joiner sent counts.
+    async fn recover(&mut self, zone: &mut Zone) -> Result<OpId> {
+        let ops = self.recovered.take().ok_or(Error::Invalid("nothing to confirm"))?;
+        if ops.is_empty() {
+            return Err(Error::WrongPhrase);
+        }
+        for op in ops {
+            zone.log.add(op)?;
+        }
+        let device = &self.hello.as_ref().expect("waited").device;
+        zone.log.member_of(device).map(|(id, _)| id).ok_or(Error::NotAllowed)
+    }
+
+    async fn admit(&mut self, zone: &mut Zone) -> Result<OpId> {
+        let (card, vouched) = self.card.take().expect("waited");
+        let hello = self.hello.as_ref().expect("waited");
+        // The code was about this device and name.
+        if card.device != hello.device || card.name != hello.name || card.who != hello.who {
+            return Err(Error::Invalid("card"));
+        }
+        zone.sync().await?;
+        match self.kind {
+            Kind::Person(role) => zone.admit(role, card, vouched),
+            Kind::Device => zone.add_own_device(card),
+            Kind::Recover => Err(Error::Invalid("card")),
+        }
     }
 }
 
 /// The joiner's side.
 pub struct Join {
     link: Link,
+    me: Me,
+    phrase: Option<DeviceKey>,
+    log: BTreeMap<usize, Vec<u8>>,
+    parts: usize,
+    recovered: bool,
     key: DeviceKey,
     mailbox: Mailbox,
     hello: Hello,
@@ -220,12 +359,18 @@ pub struct Join {
 }
 
 impl Join {
-    pub async fn start(link: &Link, name: &str, patience: Duration) -> Result<Join> {
+    /// `phrase`: the recovery phrase's key pair, for a link of [`Purpose::Recover`]. For another
+    /// device of one's own, only `me.device` matters; the rest comes with [`Joined`].
+    pub async fn start(link: &Link, me: &Me, phrase: Option<DeviceKey>, patience: Duration) -> Result<Join> {
+        if (link.purpose == Purpose::Recover) != phrase.is_some() {
+            return Err(Error::Invalid("this link is for something else"));
+        }
         let key = DeviceKey::generate();
-        let hello = Hello { device: key.id(), name: name.into() };
+        let who = if link.purpose == Purpose::Person { me.name.clone() } else { String::new() };
+        let hello = Hello { device: key.id(), who, name: me.device.clone() };
         let mailbox = rendezvous(link);
         mailbox.put(&Message::Hello(hello.clone())).await?;
-        Ok(Join { link: link.clone(), key, mailbox, hello, reveal: None, welcome: vec![], until: Instant::now() + patience })
+        Ok(Join { link: link.clone(), me: me.clone(), phrase, log: BTreeMap::new(), parts: 0, recovered: false, key, mailbox, hello, reveal: None, welcome: vec![], until: Instant::now() + patience })
     }
 
     async fn poll(&mut self) -> Result<()> {
@@ -238,32 +383,80 @@ impl Join {
                 // Only what the link had committed to.
                 Message::Reveal(r) if commit(&self.link.zone, &r) == self.link.commit => self.reveal = Some(r),
                 Message::Welcome { sealed } => self.welcome.push(sealed),
+                Message::Log { nr, of, sealed } if of <= 1000 && nr < of => {
+                    if let Ok(part) = sealed::open(&self.key, &log_context(&self.link.zone), &sealed) {
+                        self.parts = of;
+                        self.log.insert(nr, part.to_vec());
+                    }
+                }
                 _ => {}
             }
         }
         Ok(())
     }
 
-    /// The code to compare. `phrase` is the public key of this person's recovery phrase, for the
-    /// case that they are new to the zone.
-    pub async fn code(&mut self, phrase: &str) -> Result<String> {
+    /// The code to compare.
+    pub async fn code(&mut self) -> Result<String> {
+        let mut pace = Pace::new();
         while self.reveal.is_none() {
             self.poll().await?;
-            tokio::time::sleep(POLL).await;
+            pace.wait().await;
         }
         let reveal = self.reveal.as_ref().expect("waited");
-        let (card, vouched) = match &reveal.person {
-            Some(p) => (Card::new(&self.link.zone, p, &self.key, &self.hello.name), vec![]),
-            None => Card::first(&self.link.zone, phrase, &self.key, &self.hello.name)?,
+        let zone = &self.link.zone;
+        if reveal.purpose != self.link.purpose as u8 {
+            return Err(Error::Invalid("link"));
+        }
+        let card = match (self.link.purpose, &reveal.person) {
+            (Purpose::Device, Some(p)) => Some((Card::new(zone, p, &self.key, &self.hello.name), vec![])),
+            (Purpose::Person, None) => Some(Card::first(zone, &self.me.phrase, &self.key, &self.hello.who, &self.hello.name)?),
+            (Purpose::Recover, None) => None,
+            _ => return Err(Error::Invalid("link")),
         };
-        self.mailbox.put(&Message::Card { card, vouched }).await?;
-        Ok(code(&self.link.zone, &self.hello, reveal))
+        if let Some((card, vouched)) = card {
+            self.mailbox.put(&Message::Card { card, vouched }).await?;
+        }
+        Ok(code(zone, &self.hello, reveal))
+    }
+
+    /// The phrase opens the recovery key; that signs in this device and the others out.
+    async fn recover(&mut self) -> Result<()> {
+        let raw: Vec<u8> = self.log.values().flatten().copied().collect();
+        let r = self.recovery_ops(&raw);
+        let ops = r.as_ref().map(Clone::clone).unwrap_or_default();
+        self.mailbox.put(&Message::Recovered { ops }).await?;
+        self.recovered = true;
+        r.map(|_| ())
+    }
+
+    fn recovery_ops(&self, raw: &[u8]) -> Result<Vec<Op>> {
+        let mut ops = serde_json::from_slice::<Vec<Op>>(raw).map_err(|_| Error::Invalid("zone log"))?.into_iter();
+        let mut log = Log::from_genesis(ops.next().ok_or(Error::Invalid("zone log"))?)?;
+        if log.zone != self.link.zone || Some(log.root()) != self.reveal.as_ref().map(|r| &r.genesis) {
+            return Err(Error::Invalid("another zone"));
+        }
+        for op in ops {
+            log.add(op)?;
+        }
+        let (member, key) = log.find_recovery(self.phrase.as_ref().ok_or(Error::WrongPhrase)?).ok_or(Error::WrongPhrase)?;
+        let old = log.state().members.get(&member).ok_or(Error::NotAllowed)?.devices.clone();
+        let card = Card::new(&log.zone, &key.id(), &self.key, &self.hello.name);
+        let mut new = vec![log.act(&key, Action::AddDevice { member: member.clone(), card })?];
+        for device in old.into_keys() {
+            new.push(log.act(&key, Action::RemoveDevice { member: member.clone(), device })?);
+        }
+        Ok(new.iter().map(|id| log.get(id).expect("just made").clone()).collect())
     }
 
     /// Waits for the inviter's yes.
-    pub async fn finish(mut self) -> Result<Zone> {
+    pub async fn finish(mut self) -> Result<Joined> {
+        let mut pace = Pace::new();
         loop {
             self.poll().await?;
+            if self.phrase.is_some() && !self.recovered && self.parts > 0 && self.log.len() == self.parts {
+                self.recover().await?;
+                pace = Pace::new();
+            }
             for sealed in std::mem::take(&mut self.welcome) {
                 if let Ok(plain) = sealed::open(&self.key, &context(&self.link.zone), &sealed)
                     && let Ok(w) = serde_json::from_slice::<Welcome>(&plain)
@@ -271,11 +464,11 @@ impl Join {
                     return self.enter(w).await;
                 }
             }
-            tokio::time::sleep(POLL).await;
+            pace.wait().await;
         }
     }
 
-    async fn enter(self, w: Welcome) -> Result<Zone> {
+    async fn enter(self, w: Welcome) -> Result<Joined> {
         let log = Log::from_genesis(w.genesis)?;
         // The zone the link was for, not just one that someone calls the same.
         if log.zone != self.link.zone || Some(log.root()) != self.reveal.as_ref().map(|r| &r.genesis) {
@@ -288,6 +481,20 @@ impl Join {
         if zone.log.member_of(&me).is_none() || zone.current().is_none() {
             return Err(Error::NotAllowed);
         }
-        Ok(zone)
+        let extra = w.extra.filter(|_| self.link.purpose == Purpose::Device);
+        let links = extra.iter().flat_map(|e| &e.links).filter_map(|l| l.parse().ok()).filter(|l: &Link| l.purpose == Purpose::Device).collect();
+        let me = match extra {
+            Some(e) => Me { name: e.name, phrase: e.phrase, ..self.me },
+            None => self.me,
+        };
+        Ok(Joined { zone, me, links })
     }
+}
+
+/// What came of it. `me` and `links`: when linking another device, what the first one knows.
+pub struct Joined {
+    pub zone: Zone,
+    pub me: Me,
+    /// Links to this person's other zones; no code needs comparing for them.
+    pub links: Vec<Link>,
 }

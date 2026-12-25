@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use iroh::SecretKey;
 use sharezone_accountless::{
     disk::Disk,
-    transfer::{Config, MAX_PREVIEW, Online},
+    transfer::{by_policy, Config, MAX_PREVIEW, Online},
     zone::Zone,
 };
 use sharezone_core::{
@@ -31,7 +31,7 @@ struct Dev {
 /// They'd have to ask for files, but not for previews.
 async fn online(z: Zone) -> Dev {
     let (dir, disk) = (tempfile::tempdir().unwrap(), Arc::new(Disk::open(None, None).unwrap()));
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), policy: AlwaysAsk, disk: Some(disk.clone()) };
+    let cfg = Config { relay_url: None, relay_only: false, download_dir: dir.path().join("in"), rules: by_policy(AlwaysAsk), disk: Some(disk.clone()) };
     let on = Online::start(z, cfg).await.unwrap().0;
     on.sync().await.unwrap();
     Dev { on, disk, dir }
@@ -51,7 +51,7 @@ fn hex(data: &[u8]) -> String {
 #[tokio::test]
 async fn others_hand_them_on() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let carla = person(&mut anna, Member, "Carla").await;
     let zone = anna.log.zone;
@@ -79,7 +79,7 @@ async fn others_hand_them_on() {
     let carla = online(carla).await;
     assert_eq!(carla.on.fetch_previews(&[pa.clone(), pb.clone()]).await.len(), 2);
     // No longer shared: gone everywhere, and nobody gives it to anyone.
-    let anna = Dev { on: Online::start(anna.disk.load(&zone).unwrap(), Config { relay_url: None, relay_only: false, download_dir: anna.dir.path().join("in"), policy: AlwaysAsk, disk: Some(anna.disk.clone()) }).await.unwrap().0, ..anna };
+    let anna = Dev { on: Online::start(anna.disk.load(&zone).unwrap(), Config { relay_url: None, relay_only: false, download_dir: anna.dir.path().join("in"), rules: by_policy(AlwaysAsk), disk: Some(anna.disk.clone()) }).await.unwrap().0, ..anna };
     assert_eq!(anna.on.preview(&pa).unwrap(), b"picture a");
     anna.on.withdraw(&a).await.unwrap();
     for d in [&bob, &carla] {
@@ -94,7 +94,7 @@ async fn others_hand_them_on() {
 #[tokio::test]
 async fn very_many() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let pictures: Vec<Vec<u8>> = (0..250u32).map(|i| [i.to_be_bytes().to_vec(), vec![i as u8; 20_000]].concat()).collect();
     for p in &pictures {
@@ -115,7 +115,7 @@ async fn very_many() {
 #[tokio::test]
 async fn a_swapped_picture() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let carla = person(&mut anna, Member, "Carla").await;
     let anna = online(anna).await;

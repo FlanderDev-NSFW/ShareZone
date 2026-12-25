@@ -38,7 +38,7 @@ async fn settle(zones: &mut [&mut Zone]) {
 #[tokio::test]
 async fn people_and_devices_join() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna's PC", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna's PC", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob's phone").await;
     let bobs_phrase = phrase();
     let mut pc = join(&mut bob, Kind::Device, "Bob's PC", &bobs_phrase).await;
@@ -47,7 +47,7 @@ async fn people_and_devices_join() {
     let st = anna.log.state();
     assert_eq!(st.members.len(), 3);
     assert_eq!(st.members[&me(&bob)].devices.values().collect::<BTreeSet<_>>(), BTreeSet::from([&"Bob's PC".to_string(), &"Bob's phone".to_string()]));
-    assert_eq!((me(&bob), eve.log.name()), (me(&pc), "Home"));
+    assert_eq!((me(&bob), eve.log.name()), (me(&pc), "Home".to_string()));
     // Only owners invite people.
     assert!(matches!(Invite::new(&bob, Kind::Person(Member), SOON), Err(Error::NotAllowed)));
     anna.promote(&me(&bob)).unwrap();
@@ -61,7 +61,7 @@ async fn people_and_devices_join() {
 async fn the_server_learns_nothing() {
     let h = host().await;
     let phrase = phrase();
-    let mut anna = Zone::create(&h.url, "SecretZoneName", "AnnasDeviceName", &phrase.id()).unwrap();
+    let mut anna = Zone::create(&h.url, "SecretZoneName", &user("AnnasDeviceName", &phrase.id())).unwrap();
     let mut bob = person(&mut anna, Member, "BobsDeviceName").await;
     anna.promote(&me(&bob)).unwrap();
     settle(&mut [&mut anna, &mut bob]).await;
@@ -81,7 +81,7 @@ async fn the_server_learns_nothing() {
 #[tokio::test]
 async fn someone_removed_is_left_behind() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let mut away = person(&mut anna, Member, "Away").await;
     settle(&mut [&mut anna, &mut bob, &mut away]).await;
@@ -111,7 +111,7 @@ async fn someone_removed_is_left_behind() {
 #[tokio::test]
 async fn two_owners_change_things_at_once() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let mut carl = person(&mut anna, Member, "Carl").await;
     anna.promote(&me(&bob)).unwrap();
@@ -135,7 +135,7 @@ async fn two_owners_change_things_at_once() {
 #[tokio::test]
 async fn removed_and_promoted_at_once() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let mut carl = person(&mut anna, Member, "Carl").await;
     anna.promote(&me(&bob)).unwrap();
@@ -153,7 +153,7 @@ async fn removed_and_promoted_at_once() {
 async fn a_server_restart_loses_nothing() {
     let mut h = host().await;
     let addr = h.url.trim_start_matches("http://").to_string();
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     let mut away = person(&mut anna, Member, "Away").await;
     settle(&mut [&mut anna, &mut bob, &mut away]).await;
@@ -177,34 +177,34 @@ async fn a_server_restart_loses_nothing() {
 #[tokio::test]
 async fn a_link_that_someone_else_saw() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     anna.sync().await.unwrap();
     // Both use it: noticed on both sides.
     let mut invite = Invite::new(&anna, Kind::Person(Member), SOON).unwrap();
-    let mut thief = Join::start(&invite.link, "Bob", SOON).await.unwrap();
-    let mut bob = Join::start(&invite.link, "Bob", SOON).await.unwrap();
+    let mut thief = Join::start(&invite.link, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
+    let mut bob = Join::start(&invite.link, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
     assert!(matches!(invite.wait().await, Err(Error::LinkUsedTwice)));
-    assert!(matches!(bob.code(&phrase().id()).await, Err(Error::LinkUsedTwice)));
-    assert!(matches!(thief.code(&phrase().id()).await, Err(Error::LinkUsedTwice)));
+    assert!(matches!(bob.code().await, Err(Error::LinkUsedTwice)));
+    assert!(matches!(thief.code().await, Err(Error::LinkUsedTwice)));
     assert_eq!(anna.log.state().members.len(), 1);
 
     // The server helps the thief: Bob is led to another server, where the thief plays Anna.
     let other = host().await;
     let mut invite = Invite::new(&anna, Kind::Person(Member), SOON).unwrap();
-    let mut thief = Join::start(&invite.link, "Bob", SOON).await.unwrap();
+    let mut thief = Join::start(&invite.link, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
     let (_, annas_code) = invite.wait().await.unwrap();
-    thief.code(&phrase().id()).await.unwrap();
+    thief.code().await.unwrap();
     let mut diverted = invite.link.clone();
     diverted.server = other.url.clone();
-    let mut bob = Join::start(&diverted, "Bob", SOON).await.unwrap();
+    let mut bob = Join::start(&diverted, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
     // With a number of their own choosing, the thief could look for one that gives the same code.
     // The link rules that out.
     let mut hasty = invite.link.clone();
     hasty.server = host().await.url;
     let forged = serde_json::json!({ "t": "reveal", "nonce": "AAAA", "genesis": anna.log.root(), "person": null });
-    let mut careful = Join::start(&hasty, "Bob", Duration::from_millis(600)).await.unwrap();
+    let mut careful = Join::start(&hasty, &user("Bob", &phrase().id()), None, Duration::from_millis(600)).await.unwrap();
     Mailbox::new(&hasty.server, &invite_secret(&invite.link)).put(&forged).await.unwrap();
-    assert!(matches!(careful.code(&phrase().id()).await, Err(Error::TimedOut)));
+    assert!(matches!(careful.code().await, Err(Error::TimedOut)));
     // So the thief passes on the inviter's answer.
     let raw = invite_secret(&invite.link);
     let mut here = Mailbox::new(&h.url, &raw);
@@ -214,7 +214,7 @@ async fn a_link_that_someone_else_saw() {
             there.put(&m).await.unwrap();
         }
     }
-    let bobs_code = bob.code(&phrase().id()).await.unwrap();
+    let bobs_code = bob.code().await.unwrap();
     assert_ne!(annas_code, bobs_code, "so Anna says no");
 }
 
@@ -228,30 +228,30 @@ fn invite_secret(link: &Link) -> Vec<u8> {
 #[tokio::test]
 async fn the_link_alone_opens_nothing() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut invite = Invite::new(&anna, Kind::Person(Member), SOON).unwrap();
     let link = invite.link.clone();
     let joiner = async {
-        let mut j = Join::start(&link, "Bob", SOON).await.unwrap();
-        j.code(&phrase().id()).await.unwrap();
+        let mut j = Join::start(&link, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
+        j.code().await.unwrap();
         j.finish().await.unwrap()
     };
     let inviter = async {
         invite.wait().await.unwrap();
-        invite.confirm(&mut anna).await.unwrap()
+        invite.confirm(&mut anna, None).await.unwrap()
     };
     let (bob, _) = tokio::join!(joiner, inviter);
     let mut spy = Mailbox::new(&h.url, &invite_secret(&link));
     let (seen, _) = spy.read::<serde_json::Value>().await.unwrap();
     assert_eq!(seen.len(), 4);
-    let key = b64::encode(bob.current().unwrap().1.as_slice());
+    let key = b64::encode(bob.zone.current().unwrap().1.as_slice());
     let text = serde_json::to_string(&seen).unwrap();
     assert!(!text.contains(&key) && !text.contains("Home") && !text.contains("Anna"));
     // Later it's of no use to anyone.
-    assert!(matches!(Join::start(&link, "Late", SOON).await.unwrap().code(&phrase().id()).await, Err(Error::LinkUsedTwice)));
+    assert!(matches!(Join::start(&link, &user("Late", &phrase().id()), None, SOON).await.unwrap().code().await, Err(Error::LinkUsedTwice)));
     // A link nobody answers, and an invitation nobody uses.
     let gone = Invite::new(&anna, Kind::Person(Member), SOON).unwrap().link;
-    assert!(matches!(Join::start(&gone, "x", Duration::from_millis(500)).await.unwrap().code(&phrase().id()).await, Err(Error::TimedOut)));
+    assert!(matches!(Join::start(&gone, &user("x", &phrase().id()), None, Duration::from_millis(500)).await.unwrap().code().await, Err(Error::TimedOut)));
     assert!(matches!(Invite::new(&anna, Kind::Device, Duration::from_millis(500)).unwrap().wait().await, Err(Error::TimedOut)));
     for bad in ["", "sharezone:join:", "sharezone:join:AAAA", "https://example.com"] {
         assert!(bad.parse::<Link>().is_err());
@@ -262,7 +262,7 @@ async fn the_link_alone_opens_nothing() {
 #[tokio::test]
 async fn back_with_the_recovery_phrase() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let words = phrase();
     let bob = join(&mut anna, Kind::Person(Member), "Bob's phone", &words).await;
     let (bobs, lost) = (me(&bob), bob.key.id());
@@ -286,7 +286,7 @@ async fn the_server_only_takes_what_is_signed_for() {
     let (key, other) = (DeviceKey::generate(), DeviceKey::generate());
     let send = async |sign: &DeviceKey, to: &str, time: u64, body: Vec<u8>, signed: &[u8]| {
         let s = sign.sign(&request_bytes("POST", to, 0, time, signed));
-        let r = http.post(format!("{}/box/{to}", h.url)).header("x-time", time).header("x-signature", b64::encode(&s)).body(body);
+        let r = http.post(format!("{}/api/v2/box/{to}", h.url)).header("x-time", time).header("x-signature", b64::encode(&s)).body(body);
         r.send().await.unwrap().status().as_u16()
     };
     let item = |n: u8| vec![n; 1 << 10];
@@ -305,9 +305,9 @@ async fn the_server_only_takes_what_is_signed_for() {
     assert_eq!(send(&other, &other.id(), t, item(6), &item(6)).await, 507, "all of it");
     // A signature for one thing isn't good for another.
     let s = b64::encode(&key.sign(&request_bytes("POST", &id, 0, t, b"")));
-    let r = http.get(format!("{}/box/{id}", h.url)).header("x-time", t).header("x-signature", s).send().await.unwrap();
+    let r = http.get(format!("{}/api/v2/box/{id}", h.url)).header("x-time", t).header("x-signature", s).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
-    assert_eq!(http.get(format!("{}/box/{id}", h.url)).send().await.unwrap().status().as_u16(), 401);
+    assert_eq!(http.get(format!("{}/api/v2/box/{id}", h.url)).send().await.unwrap().status().as_u16(), 401);
 }
 
 #[tokio::test]
@@ -327,12 +327,12 @@ async fn items_expire() {
 #[tokio::test]
 async fn rubbish_from_a_member() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut bob = person(&mut anna, Member, "Bob").await;
     settle(&mut [&mut anna, &mut bob]).await;
     let bad = Mailbox::new(&h.url, bob.current().unwrap().1.as_slice());
     bad.put(&"?").await.unwrap();
-    bad.put(&Hello { device: "x".into(), name: "y".into() }).await.unwrap();
+    bad.put(&Hello { device: "x".into(), who: "z".into(), name: "y".into() }).await.unwrap();
     // A key op whose contents aren't what it says, for everybody else.
     let id = "ab".repeat(32);
     let context = [b"sharezone/v2/zone-key\0".as_slice(), anna.log.zone.as_bytes(), id.as_bytes()].concat();
@@ -370,7 +370,7 @@ async fn random_run(seed: u64) -> (usize, usize, usize, usize) {
     let mut r = rand::rngs::StdRng::seed_from_u64(seed);
     let mut h = host().await;
     let addr = h.url.trim_start_matches("http://").to_string();
-    let mut zones = vec![Zone::create(&h.url, "Home", "creator", &phrase().id()).unwrap()];
+    let mut zones = vec![Zone::create(&h.url, "Home", &user("creator", &phrase().id())).unwrap()];
     let kept = |z: &Zone| {
         let d = Disk::open(None, None).unwrap();
         d.save(z).unwrap();
@@ -456,14 +456,14 @@ async fn random_run(seed: u64) -> (usize, usize, usize, usize) {
 #[tokio::test]
 async fn another_device_than_the_code_was_for() {
     let h = host().await;
-    let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
+    let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();
     let mut invite = Invite::new(&anna, Kind::Person(Member), SOON).unwrap();
-    let _bob = Join::start(&invite.link, "Bob", SOON).await.unwrap();
+    let _bob = Join::start(&invite.link, &user("Bob", &phrase().id()), None, SOON).await.unwrap();
     invite.wait().await.unwrap();
     let thief = DeviceKey::generate();
-    let (card, vouched) = Card::first(&anna.log.zone, &phrase().id(), &thief, "Bob").unwrap();
+    let (card, vouched) = Card::first(&anna.log.zone, &phrase().id(), &thief, "Bob", "Bob").unwrap();
     let thiefs = Mailbox::new(&h.url, &invite_secret(&invite.link));
     thiefs.put(&serde_json::json!({ "t": "card", "card": card, "vouched": b64::encode(&vouched) })).await.unwrap();
-    assert!(matches!(invite.confirm(&mut anna).await, Err(Error::Invalid("card"))));
+    assert!(matches!(invite.confirm(&mut anna, None).await, Err(Error::Invalid("card"))));
     assert_eq!(anna.log.state().members.len(), 1);
 }
