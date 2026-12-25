@@ -251,6 +251,7 @@ Requester R                    Server                        Source S (phone, as
 > - `TransferService` runs while a file is on its way or a question or an invitation is open. Making a link and then switching to a messenger to send it therefore works.
 > - Workers keep their old class names, since WorkManager still has jobs of the old version after an update.
 > - A tapped or scanned `sharezone:` link opens a page that says what the link does. Joining takes another tap.
+> - `CoreTest` runs the app on the real core, on the JVM: `gradle :app:testDebugUnitTest -Psz.ffi=<folder with libsharezone_ffi.so for this computer> -Psz.server=<sharezone-server>`. Without the two it is skipped.
 > - The recovery phrase can't be captured in screenshots (`FLAG_SECURE`), and is marked as sensitive when it is copied.
 
 ### 7.1 Modules

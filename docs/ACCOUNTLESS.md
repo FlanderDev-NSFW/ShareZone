@@ -170,6 +170,7 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 - **Previews** arrive from another member while the source is away; a swapped picture is refused.
 - **Invitations at leisure:** both sides hear of each other within seconds, even if the link is opened or confirmed much later.
 - **The desktop app** (`desktop/tests/transfer.rs`, and by hand with two copies on Linux): first start, inviting, roles, sharing, questions, stopping to share, removing, a second device with one link, recovery with the phrase, the server being away, leaving everything and starting over.
+- **The Android app**, without a phone: `crates/sharezone-ffi/tests/phones.rs` has two phones share a photo through the interface that Kotlin uses. `CoreTest.kt` runs the app itself on the JVM, with the real core and a real server: an update from the version with accounts, first start, inviting, comparing the number, files in both directions, a question answered from the notification, going to sleep and back, leaving everything, and beginning anew as someone's second device.
 
 Not tested: a real push service, different networks, phones, large zones, and long absences beyond the 30 days.
 

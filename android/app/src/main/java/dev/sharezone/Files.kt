@@ -140,7 +140,7 @@ private fun dateText(ctx: Context, ms: Long) =
 
 fun agoText(at: Long): String = if (System.currentTimeMillis() - at < 60_000) "just now" else DateUtils.getRelativeTimeSpanString(at).toString()
 
-private fun fromText(e: FileRecord) = if (e.mine) "this phone" else e.from + if (e.here) "" else ", not active right now"
+private fun fromText(e: FileRecord) = if (e.mine) "this phone" else e.from + if (e.here) "" else ", not active"
 
 /** The files of a zone, below what there is to say about it. */
 fun LazyListScope.zoneItems(z: ZoneRecord, files: List<FileRecord>, transfers: List<TransferRecord>, actions: FileActions, does: Actions, onView: (String) -> Unit) {
