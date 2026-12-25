@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Error, Result,
-    server::{Page, SIZES, now, request_bytes},
+    server::{Page, SIZES, Watch, now, request_bytes},
 };
 
 const OVERHEAD: usize = 24 + 16 + 4;
@@ -62,6 +62,13 @@ impl Mailbox {
         let signature = self.sign.sign(&request_bytes(method.as_str(), &address, since, time, &body));
         let url = format!("{}/box/{address}?since={since}", self.server);
         self.http.request(method, url).header("x-time", time).header("x-signature", b64::encode(&signature)).body(body)
+    }
+
+    /// To be told when something is put in, see [`crate::live`].
+    pub fn watch(&self) -> Watch {
+        let (address, time) = (self.address(), now());
+        let signature = self.sign.sign(&request_bytes("WATCH", &address, 0, time, b""));
+        Watch { address, time, signature }
     }
 
     pub async fn put(&self, message: &impl Serialize) -> Result<()> {

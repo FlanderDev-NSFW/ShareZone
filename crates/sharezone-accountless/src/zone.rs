@@ -17,6 +17,7 @@ use crate::{
     log::{Action, Card, Log, Op, OpId},
     mailbox::{MAX_MESSAGE, Mailbox},
     notes::{Listing, MAX_LISTED_MS, Presence, Signed},
+    server::Watch,
 };
 
 /// Files a device keeps track of at most, per device that shares them.
@@ -158,6 +159,10 @@ impl Zone {
     /// Addresses of the mailboxes this device looks into.
     pub fn addresses(&self) -> BTreeSet<String> {
         self.channels.values().map(|c| c.mailbox.address()).collect()
+    }
+
+    pub(crate) fn watch(&self) -> Vec<Watch> {
+        self.channels.values().map(|c| c.mailbox.watch()).collect()
     }
 
     pub(crate) fn learn(&mut self, key: [u8; 32]) -> String {

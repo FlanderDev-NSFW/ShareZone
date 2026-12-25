@@ -41,7 +41,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// C crypto library to the APK. Entry contents are end-to-end encrypted regardless; revisit when
 /// moving to PQ TLS (DESIGN.md §11).
 #[allow(deprecated)]
-pub(crate) fn tls_config() -> rustls::ClientConfig {
+pub fn tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))

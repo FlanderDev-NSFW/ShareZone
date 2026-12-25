@@ -33,6 +33,7 @@ A mailbox's address is an Ed25519 public key. The private key and the encryption
 - Items are encrypted with XChaCha20-Poly1305 and padded to 1, 4, 16, 64 or 256 KiB. Other sizes are refused.
 - **In memory only**, 30 days at most. Each start of the server has a random number; if it changed, devices put back what's missing. Nothing is lost as long as one device that has it comes online.
 - A full mailbox refuses new items; it doesn't push out old ones.
+- **News at once:** on the WebSocket `/live`, a device names the mailboxes it wants to watch, each request signed like the others. The server then only says "news", and the device reads as usual. An idle zone causes no requests. There's one connection per zone, so that the server isn't told that two zones belong to the same device (§8 says what it can guess). If the connection breaks, devices come back after a pause that grows and is partly random.
 
 The current key's mailbox holds the whole log. The mailboxes of earlier keys only get a pointer to a later key: the key op, sealed to the devices that are still in. A device that was away follows from one to the next; a pointer has to fit everyone who had the earlier key and is still in, or another one is added. Someone who was removed sees that there was a change and how many devices there are, but no names and nothing further.
 
@@ -118,7 +119,6 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **Design only**
 - *Waking phones.* Members know each other's push address and send the encrypted wake-up straight there. The address is changed after a removal. The push service sees the sender's IP address. Until then, the source has to be running.
-- *Live updates:* a WebSocket for several mailboxes instead of asking again and again.
 - *Previews* are too large for the mailbox (8 MiB per zone key). They would come directly from the source, once it's online.
 - *The relay* has to let everyone in, or ask for the server's access code, because it can't know who belongs to the server any more.
 
@@ -156,7 +156,7 @@ Not tested: different networks, phones, large zones, and long absences beyond th
 
 1. ~~Zone log, mailboxes and joining as a prototype~~
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
-3. ~~Keeping zones on disk~~; live updates; waking phones by push; previews.
+3. ~~Keeping zones on disk; live updates~~; waking phones by push; previews.
 4. The apps: first start with a name only, zones by link or QR code, recovery phrase.
 5. Take out accounts, sessions, admin pages and the server's database.
 

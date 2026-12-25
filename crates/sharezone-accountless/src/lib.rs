@@ -12,6 +12,7 @@
 
 pub mod disk;
 pub mod join;
+pub mod live;
 pub mod log;
 pub mod mailbox;
 pub mod notes;

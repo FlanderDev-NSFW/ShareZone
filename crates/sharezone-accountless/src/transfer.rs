@@ -13,7 +13,7 @@
 //! of the zone it is itself. The source checks that against its zone log.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
@@ -26,13 +26,13 @@ use iroh::{
 use serde::{Deserialize, Serialize};
 use sharezone_core::{
     EntryKind, EntryMeta, RequestPolicy,
-    net::{self, Watch, endpoint_addr, read_msg_max, timed, write_msg},
+    net::{self, endpoint_addr, read_msg_max, timed, write_msg},
     store::now_ms,
 };
 use sharezone_crypto::{DeviceKey, hash, keys};
 use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, b64};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 
@@ -42,6 +42,7 @@ use crate::{
     join::{Invite, Kind},
     log::{OpId, State},
     notes::Presence,
+    server::Watch,
     zone::{Shared, Zone},
 };
 
@@ -111,6 +112,7 @@ fn proof(zone: &ZoneId, from: &[u8; 32], to: &[u8; 32]) -> Vec<u8> {
 }
 
 /// What requests are checked against; a copy, so that a slow server doesn't hold them up.
+#[derive(PartialEq)]
 struct Known {
     state: State,
     files: Vec<Shared>,
@@ -137,6 +139,7 @@ pub struct Online {
     sign: DeviceKey,
     zone: tokio::sync::Mutex<Zone>,
     known: RwLock<Arc<Known>>,
+    changes: watch::Sender<()>,
     looked: Mutex<Option<Instant>>,
     ep: Endpoint,
     local: Mutex<HashMap<EntryId, Arc<Local>>>,
@@ -146,13 +149,13 @@ pub struct Online {
 
 struct Unwatched;
 
-impl Watch for Unwatched {
+impl net::Watch for Unwatched {
     fn moved(&self, _: u64) {}
 }
 
 struct Report<'a>(&'a (dyn Fn(u64) + Sync));
 
-impl Watch for Report<'_> {
+impl net::Watch for Report<'_> {
     fn moved(&self, done: u64) {
         (self.0)(done)
     }
@@ -189,6 +192,7 @@ impl Online {
             device: zone.key.id(),
             sign: DeviceKey::from_seed(&zone.key.seed()),
             known: RwLock::new(Known::of(&zone)),
+            changes: watch::Sender::new(()),
             looked: Mutex::new(None),
             zone: tokio::sync::Mutex::new(zone),
             cfg,
@@ -221,13 +225,42 @@ impl Online {
             z.set_presence(Some((transport, addr)));
         }
         let r = z.sync().await;
-        *self.known.write().unwrap() = Known::of(&z);
+        self.learn(&z);
         // Also if it failed half way: what did arrive won't come again.
         self.save(&z)?;
         if r.is_ok() {
             *self.looked.lock().unwrap() = Some(Instant::now());
         }
         r
+    }
+
+    fn learn(&self, z: &Zone) {
+        let now = Known::of(z);
+        let before = std::mem::replace(&mut *self.known.write().unwrap(), now.clone());
+        if before != now {
+            self.changes.send_replace(());
+        }
+    }
+
+    /// Hears whenever someone's files, presence or membership changed.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    // For [`crate::live`].
+
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.ep
+    }
+
+    pub(crate) async fn server(&self) -> String {
+        self.zone.lock().await.server.trim_end_matches('/').into()
+    }
+
+    /// The mailboxes, and what the server needs to say when something comes in.
+    pub(crate) async fn watch(&self) -> (BTreeSet<String>, Vec<Watch>) {
+        let z = self.zone.lock().await;
+        (z.addresses(), z.watch())
     }
 
     fn save(&self, z: &Zone) -> Result<()> {
@@ -254,7 +287,7 @@ impl Online {
         let r = {
             let mut z = self.zone.lock().await;
             let r = f(&mut z)?;
-            *self.known.write().unwrap() = Known::of(&z);
+            self.learn(&z);
             self.save(&z)?;
             r
         };
@@ -273,7 +306,7 @@ impl Online {
         let r = {
             let mut z = self.zone.lock().await;
             let r = invite.confirm(&mut z).await;
-            *self.known.write().unwrap() = Known::of(&z);
+            self.learn(&z);
             self.save(&z)?;
             r
         };
@@ -378,7 +411,7 @@ impl Online {
         timed(STEP, "connecting", async { self.ep.connect(to, ALPN).await.map_err(|e| format!("the other device can't be reached: {e}")) }).await
     }
 
-    async fn fetch(&self, conn: &Connection, entry: &EntryId, meta: &EntryMeta, watch: &impl Watch) -> std::result::Result<PathBuf, String> {
+    async fn fetch(&self, conn: &Connection, entry: &EntryId, meta: &EntryMeta, watch: &impl net::Watch) -> std::result::Result<PathBuf, String> {
         // By content: the name in the listing is someone else's choice.
         let blake3 = Some(meta.blake3.to_lowercase()).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("bad listing")?;
         let partial = self.cfg.download_dir.join(".sharezone-partial").join(format!("{entry}-{}.part", &blake3[..16]));

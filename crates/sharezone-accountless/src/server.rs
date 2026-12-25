@@ -5,21 +5,26 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{HeaderMap, StatusCode},
+    response::Response,
     routing::get,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sharezone_crypto::keys;
 use sharezone_proto::b64;
+use tokio::sync::{Notify, watch};
 
 /// Items have one of these sizes, so that their size says little.
 pub const SIZES: [usize; 5] = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 256 << 10];
@@ -79,6 +84,10 @@ impl Boxes {
     }
 }
 
+/// Says that something was put into one of the mailboxes a connection watches. Several at once
+/// become one.
+type Bell = Weak<Notify>;
+
 #[derive(Clone)]
 pub struct Server {
     limits: Limits,
@@ -86,6 +95,24 @@ pub struct Server {
     run: String,
     start: Instant,
     boxes: Arc<Mutex<Boxes>>,
+    watched: Arc<Mutex<HashMap<[u8; 32], Vec<Bell>>>>,
+    closed: watch::Sender<bool>,
+}
+
+/// Mailboxes one connection can watch.
+const MAX_WATCHED: usize = 64;
+const PING: Duration = Duration::from_secs(30);
+/// From the server on `/live`: it now watches the mailboxes it was given.
+pub const WATCHING: &str = "watching";
+pub const NEWS: &str = "news";
+
+/// Asks to be told of news in a mailbox.
+#[derive(Serialize, Deserialize)]
+pub struct Watch {
+    pub address: String,
+    pub time: u64,
+    #[serde(with = "b64")]
+    pub signature: Vec<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,12 +136,13 @@ pub fn now() -> u64 {
 
 impl Server {
     pub fn new(limits: Limits) -> Server {
-        Server { limits, run: hex::encode(rand::random::<[u8; 8]>()), start: Instant::now(), boxes: Default::default() }
+        Server { limits, run: hex::encode(rand::random::<[u8; 8]>()), start: Instant::now(), boxes: Default::default(), watched: Default::default(), closed: watch::Sender::new(false) }
     }
 
     pub fn router(&self) -> Router {
         Router::new()
             .route("/box/{address}", get(read).post(put))
+            .route("/live", get(live))
             .layer(DefaultBodyLimit::max(SIZES[SIZES.len() - 1]))
             .with_state(self.clone())
     }
@@ -136,10 +164,14 @@ fn check(method: &str, address: &str, since: u64, headers: &HeaderMap, body: &[u
     let get = |h: &str| headers.get(h).and_then(|v| v.to_str().ok()).ok_or(StatusCode::UNAUTHORIZED);
     let time: u64 = get("x-time")?.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
     let signature = b64::decode(get("x-signature")?).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    signed(method, address, since, time, body, &signature)
+}
+
+fn signed(method: &str, address: &str, since: u64, time: u64, body: &[u8], signature: &[u8]) -> Result<[u8; 32], StatusCode> {
     if now().abs_diff(time) > CLOCK {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    keys::verify(address, &request_bytes(method, address, since, time, body), &signature).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    keys::verify(address, &request_bytes(method, address, since, time, body), signature).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let mut raw = [0; 32];
     hex::decode_to_slice(address, &mut raw).map_err(|_| StatusCode::UNAUTHORIZED)?;
     Ok(raw)
@@ -169,7 +201,71 @@ async fn put(State(s): State<Server>, Path(address): Path<String>, headers: Head
     b.known.insert(hash);
     // Copied: a slice would keep the whole receive buffer alive.
     b.items.push_back(Item { seq: b.next, at: Instant::now(), hash, data: Bytes::copy_from_slice(&body) });
+    drop(all);
+    s.watched.lock().unwrap().get(&address).into_iter().flatten().filter_map(Weak::upgrade).for_each(|b| b.notify_one());
     Ok(StatusCode::CREATED)
+}
+
+async fn live(State(s): State<Server>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(64 << 10).on_upgrade(move |socket| async move {
+        let bell = Arc::new(Notify::new());
+        let mut mine = HashSet::new();
+        // However it ended: the other side is gone or did something wrong.
+        let _ = s.stay(socket, &bell, &mut mine).await;
+        s.watch(&bell, &mut mine, HashSet::new());
+    })
+}
+
+impl Server {
+    async fn stay(&self, mut socket: WebSocket, bell: &Arc<Notify>, mine: &mut HashSet<[u8; 32]>) -> Option<()> {
+        let mut ping = tokio::time::interval(PING);
+        let mut closed = self.closed.subscribe();
+        loop {
+            tokio::select! {
+                m = tokio::time::timeout(PING * 3, socket.recv()) => match m.ok()??.ok()? {
+                    Message::Text(t) => {
+                        let list: Vec<Watch> = serde_json::from_str(&t).ok().filter(|l: &Vec<Watch>| l.len() <= MAX_WATCHED)?;
+                        let list = list.iter().map(|w| signed("WATCH", &w.address, 0, w.time, b"", &w.signature)).collect::<Result<_, _>>().ok()?;
+                        self.watch(bell, mine, list);
+                        socket.send(Message::Text(WATCHING.into())).await.ok()?;
+                    }
+                    Message::Close(_) => return None,
+                    _ => {}
+                },
+                _ = async { closed.wait_for(|c| *c).await.map(|_| ()) } => return None,
+                _ = bell.notified() => socket.send(Message::Text(NEWS.into())).await.ok()?,
+                _ = ping.tick() => socket.send(Message::Ping(Bytes::new())).await.ok()?,
+            }
+        }
+    }
+
+    /// From now on `new` instead of `mine`.
+    fn watch(&self, bell: &Arc<Notify>, mine: &mut HashSet<[u8; 32]>, new: HashSet<[u8; 32]>) {
+        let me = Arc::downgrade(bell);
+        let mut all = self.watched.lock().unwrap();
+        for a in mine.difference(&new) {
+            if let Some(v) = all.get_mut(a) {
+                v.retain(|b| !b.ptr_eq(&me));
+                if v.is_empty() {
+                    all.remove(a);
+                }
+            }
+        }
+        for a in new.difference(mine) {
+            all.entry(*a).or_default().push(me.clone());
+        }
+        *mine = new;
+    }
+
+    /// End all live connections, which outlive the listener.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    /// Mailboxes that someone watches, for the tests.
+    pub fn watched(&self) -> usize {
+        self.watched.lock().unwrap().len()
+    }
 }
 
 async fn read(State(s): State<Server>, Path(address): Path<String>, Query(q): Query<Since>, headers: HeaderMap) -> Result<Json<Page>, StatusCode> {
