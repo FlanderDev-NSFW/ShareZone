@@ -1,26 +1,30 @@
-//! ShareZone on a machine without a screen: a command-line device, a terminal UI, and a
-//! background service it can manage for itself (not the ShareZone server).
+//! ShareZone on a machine without a screen: commands, a terminal UI, and a background service it
+//! can manage for itself (not the ShareZone server).
 //!
 //! Run without arguments for the terminal UI.
 
-mod config;
+mod client;
+mod cmd;
 mod daemon;
-mod device;
+mod node;
+mod paths;
 mod scan;
 mod service;
+mod text;
 mod tui;
 mod update;
+mod wire;
 
-use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
-use config::{Config, DEFAULT_SERVER, Folder, Paths};
+use paths::Paths;
+use wire::InviteAs;
 
 #[derive(Parser)]
-#[command(name = "sharezone-cli", version, about = "ShareZone on a machine without a screen")]
+#[command(name = "sharezone-cli", version, about = "ShareZone on a machine without a screen. Without a command: the terminal UI")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -30,27 +34,119 @@ struct Cli {
 enum Cmd {
     /// The terminal UI (also the default without a command).
     Tui,
-    /// Sign this device in. The password is read from standard input, so it can be piped.
-    Login {
-        #[arg(long, default_value = DEFAULT_SERVER)]
-        server: String,
-        #[arg(long)]
-        user: String,
-        /// The name other devices show for this one.
+    /// Start as a new person, with a recovery phrase. Not needed for another device of yours: `join` is enough there.
+    Setup {
+        /// Your name, as the people in your zones see it.
         #[arg(long)]
         name: String,
+        /// This device's name [default: the host name].
+        #[arg(long)]
+        device: Option<String>,
+        /// You have a recovery phrase already; it's asked for, or read from standard input.
+        #[arg(long)]
+        phrase: bool,
     },
-    /// Show the account, the device and the watched folders.
+    /// Open a link that someone, or another device of yours, made for you.
+    Join {
+        link: String,
+        /// This device's name, if it isn't set up yet [default: the host name].
+        #[arg(long)]
+        device: Option<String>,
+        /// Your name, if this device isn't set up yet and you lost your others.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Who you are here, zones, folders, and whether everything works.
     Status,
-    /// Publish new files from the watched folders and sync the zones, once.
-    Sync,
-    /// Approve a pending device of yours by its code.
-    Approve { code: String },
-    /// Watched folders.
+    /// Your zones.
+    Zones {
+        #[command(subcommand)]
+        cmd: Option<ZoneCmd>,
+    },
+    /// Make a link for a zone, and let in whoever opens it once you have compared a number.
+    Invite {
+        zone: String,
+        #[arg(long = "as", value_enum)]
+        kind: InviteAs,
+        /// Only print the link; the service waits. See `invitations` and `confirm`.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Invitations that are under way.
+    Invitations {
+        /// Take one back, or refuse who opened it, by its number in the list.
+        #[arg(long, value_name = "NR")]
+        cancel: Option<u64>,
+    },
+    /// Let in who opened a link from here: with the six digits that THEY see.
+    Confirm { number: String },
+    /// Who is in your zones (or one), with which devices.
+    People { zone: Option<String> },
+    /// Make someone an owner or a member, or let them only look.
+    Role {
+        zone: String,
+        person: String,
+        #[arg(value_enum)]
+        role: Role,
+    },
+    /// Remove someone from a zone, or a device of yours.
+    Remove {
+        zone: String,
+        #[arg(required_unless_present = "device")]
+        person: Option<String>,
+        /// A device of yours instead.
+        #[arg(long, conflicts_with = "person")]
+        device: Option<String>,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Leave a zone, or take one off the list that you're no longer in.
+    Leave {
+        zone: String,
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// What is shared in your zones (or one).
+    Files { zone: Option<String> },
+    /// Get a file, by its name or the code before it in `files`. Prints where it is then.
+    Get {
+        file: String,
+        #[arg(long)]
+        zone: Option<String>,
+    },
+    /// Share files with a zone. They stay where they are.
+    Share {
+        zone: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Stop sharing a file of this device.
+    Unshare {
+        file: String,
+        #[arg(long)]
+        zone: Option<String>,
+    },
+    /// Who wants files from here and waits for an answer.
+    Requests {
+        #[command(subcommand)]
+        cmd: Option<RequestCmd>,
+    },
+    /// Folders whose new files are shared.
     Folders {
         #[command(subcommand)]
-        cmd: FolderCmd,
+        cmd: Option<FolderCmd>,
     },
+    /// Show the settings of this device, or change one.
+    Settings {
+        #[arg(value_enum, requires = "value")]
+        key: Option<Setting>,
+        /// requests: own, ask or always; server: an address; the others: on or off.
+        value: Option<String>,
+    },
+    /// Look into the folders and for news now.
+    Sync,
     /// Run in the foreground (what the service runs).
     Daemon,
     /// Update this program from the GitHub release (checksum checked; the service restarts).
@@ -67,14 +163,70 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
+    /// Leave all zones with this device and delete everything about them here.
+    ForgetEverything {
+        /// Don't ask.
+        #[arg(long)]
+        yes: bool,
+        /// Even if the others can't be told.
+        #[arg(long)]
+        anyway: bool,
+    },
+    /// Until 0.6 there were accounts.
+    #[command(hide = true, alias = "approve")]
+    Login {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _rest: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ZoneCmd {
+    List,
+    /// Start a zone. You're its first owner.
+    Create {
+        name: String,
+        /// The server that passes messages on; it can't read them [default: the last one used].
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Change a zone. All but --auto-get count for everyone, and only owners can change them.
+    Set {
+        zone: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// How many days files stay listed, for files shared from now on.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=365))]
+        days: Option<u32>,
+        /// Take location data out of photos before they are shared here.
+        #[arg(long, value_enum)]
+        strip_location: Option<Switch>,
+        /// Get new files by itself, on this device.
+        #[arg(long, value_enum)]
+        auto_get: Option<Switch>,
+    },
 }
 
 #[derive(Subcommand)]
 enum FolderCmd {
     List,
-    /// Share new files from a folder to a zone (zone id). Files already there are not shared.
-    Add { path: PathBuf, zone: String },
-    Remove { path: PathBuf },
+    /// Share new files from a folder with a zone. Files already there are not shared.
+    Add { path: String, zone: String },
+    Remove {
+        path: String,
+        /// Only for this zone.
+        zone: Option<String>,
+    },
+    /// Share new files from the folders that have no zone (any more) with this one.
+    TakeOver { zone: String },
+}
+
+#[derive(Subcommand)]
+enum RequestCmd {
+    List,
+    /// Send the file.
+    Allow { nr: u64 },
+    Deny { nr: u64 },
 }
 
 #[derive(Subcommand)]
@@ -91,92 +243,50 @@ enum ServiceCmd {
     Logs,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Role {
+    Owner,
+    Member,
+    Viewer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Setting {
+    /// Who gets files without asking.
+    Requests,
+    /// Take location data out of photos shared from now on.
+    StripLocation,
+    /// Everything through the relay, so that others don't learn this machine's IP address.
+    RelayOnly,
+    /// The server for new zones.
+    Server,
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() {
+    let r = run(Cli::parse().cmd.unwrap_or(Cmd::Tui)).await;
+    if let Err(e) = &r {
+        format!("{e:#}").lines().for_each(|l| eprintln!("{}", text::clean(l)));
+    }
+    // Not waiting for a thread that still reads from the keyboard.
+    std::process::exit(r.is_err() as i32);
+}
+
+async fn run(c: Cmd) -> Result<()> {
     let paths = Paths::resolve()?;
-    let mut cfg = Config::load(&paths)?;
-    match cli.cmd.unwrap_or(Cmd::Tui) {
-        Cmd::Tui => tui::run(paths, cfg).await?,
-        Cmd::Login { server, user, name } => {
-            if std::io::stdin().is_terminal() {
-                bail!("pipe the password in, for example: printf '%s' \"$PASSWORD\" | sharezone-cli login ...");
-            }
-            let mut password = String::new();
-            std::io::stdin().read_to_string(&mut password)?;
-            let password = password.trim_end_matches(['\r', '\n']);
-            let state = device::login(&paths, &mut cfg, &server, &user, password, &name).await?;
-            println!("signed in; this device is {}", state.as_str());
-            if state.as_str() == "pending" {
-                println!("approve it from another of your devices (sharezone-cli approve <code>, or the apps)");
-            }
-        }
-        Cmd::Status => status(&paths, &cfg).await?,
-        Cmd::Sync => {
-            let core = device::open(&paths, &cfg)?;
-            let (published, synced) = device::sync_once(&paths, &cfg, &core).await?;
-            println!("published {published} new file(s); {synced} zone(s) synced");
-        }
-        Cmd::Approve { code } => {
-            let core = device::open(&paths, &cfg)?;
-            println!("approved {}", device::approve_by_code(&core, &code).await?);
-        }
-        Cmd::Folders { cmd } => match cmd {
-            FolderCmd::List => {
-                for f in &cfg.folders {
-                    println!("{}  →  zone {}", f.path.display(), f.zone);
-                }
-                if cfg.folders.is_empty() {
-                    println!("no folders watched");
-                }
-            }
-            FolderCmd::Add { path, zone } => {
-                let folder = Folder { path: std::fs::canonicalize(&path)?, zone: zone.clone() };
-                if cfg.folders.contains(&folder) {
-                    bail!("that folder is already watched for this zone");
-                }
-                let core = device::open(&paths, &cfg)?;
-                let mut seen = config::load_seen(&paths);
-                scan::scan_folder(&core, &folder, &mut seen, true)?;
-                config::save_seen(&paths, &seen)?;
-                cfg.folders.push(folder);
-                cfg.save(&paths)?;
-                println!("watching it; files added from now on are shared");
-            }
-            FolderCmd::Remove { path } => {
-                let path = std::fs::canonicalize(&path).unwrap_or(path);
-                let before = cfg.folders.len();
-                cfg.folders.retain(|f| f.path != path);
-                if cfg.folders.len() == before {
-                    bail!("that folder isn't watched");
-                }
-                cfg.save(&paths)?;
-                println!("no longer watched");
-            }
-        },
-        Cmd::Daemon => daemon::run(&paths).await?,
-        Cmd::Update { check, rollback } => {
-            if rollback {
-                if update::rollback(&paths)? {
-                    println!("back to the previous program");
-                } else {
-                    println!("nothing to roll back to");
-                }
-            } else if check {
-                match update::check().await? {
-                    Some(tag) => println!("{tag} is available; run sharezone-cli update"),
-                    None => println!("up to date ({})", sharezone_update::CURRENT),
-                }
-            } else {
-                match update::install(&paths).await? {
-                    Some(v) => println!("updated to {v}"),
-                    None => println!("up to date ({})", sharezone_update::CURRENT),
-                }
-            }
-        }
+    match c {
+        Cmd::Tui => tui::run(paths).await,
+        Cmd::Daemon => daemon::run(&paths).await,
+        Cmd::Update { check, rollback } => update(&paths, check, rollback).await,
         Cmd::Service { cmd } => {
             let lines = match cmd {
-                ServiceCmd::Install => service::install(&paths, &cfg)?,
+                ServiceCmd::Install => service::install(&paths)?,
                 ServiceCmd::Uninstall => service::uninstall(&paths)?,
                 ServiceCmd::Start => service::control(&paths, "start")?,
                 ServiceCmd::Stop => service::control(&paths, "stop")?,
@@ -187,24 +297,21 @@ async fn main() -> Result<()> {
                 }
                 ServiceCmd::Logs => service::logs(&paths)?,
             };
-            for l in lines {
-                println!("{l}");
-            }
+            lines.iter().for_each(|l| println!("{l}"));
+            Ok(())
         }
+        Cmd::Login { .. } => bail!("There are no accounts any more, so nobody signs in or gets approved.\n{}", text::moved_on(0)[1]),
+        c => cmd::run(&paths, c).await,
     }
-    Ok(())
 }
 
-async fn status(paths: &Paths, cfg: &Config) -> Result<()> {
-    println!("server: {}", cfg.server);
-    println!("signed in as: {}", cfg.username.as_deref().unwrap_or("nobody"));
-    if cfg.username.is_some() {
-        let core = device::open(paths, cfg)?;
-        println!("device: {}", core.device_state().await?.as_str());
-        println!("zones: {}", core.zones().await?.len());
-    }
-    println!("watched folders: {}", cfg.folders.len());
-    let (enabled, active) = service::state(paths);
-    println!("service: starts at login {enabled}, running {active}");
+async fn update(paths: &Paths, check: bool, rollback: bool) -> Result<()> {
+    let current = || format!("up to date ({})", sharezone_update::CURRENT);
+    println!("{}", match (check, rollback) {
+        (_, true) if update::rollback(paths)? => "back to the previous program".into(),
+        (_, true) => "nothing to roll back to".into(),
+        (true, _) => update::check().await?.map_or_else(current, |tag| format!("{tag} is available; run sharezone-cli update")),
+        _ => update::install(paths).await?.map_or_else(current, |v| format!("updated to {v}")),
+    });
     Ok(())
 }

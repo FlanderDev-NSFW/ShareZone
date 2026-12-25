@@ -4,7 +4,7 @@
 use anyhow::{Result, bail};
 use sharezone_update as up;
 
-use crate::config::Paths;
+use crate::paths::Paths;
 use crate::service;
 
 /// Where the update service is. `SHAREZONE_UPDATE_API` points tests at a local server.

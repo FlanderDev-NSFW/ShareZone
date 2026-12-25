@@ -50,7 +50,7 @@ enum Kept {
 }
 
 /// A file that someone in the zone shares.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shared {
     pub device: DeviceId,
     pub member: OpId,
@@ -71,7 +71,7 @@ pub struct Me {
 }
 
 /// Someone in the zone, as this device sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
     pub member: OpId,
     pub name: String,

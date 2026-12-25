@@ -83,7 +83,7 @@ pub enum Event {
     Removed { zone: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     /// Looking for the other device, or waiting for its user.
     Asking,
@@ -94,7 +94,7 @@ pub enum Phase {
 }
 
 /// A download that is running or failed, or a question.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     pub id: u64,
     pub zone: ZoneId,
@@ -112,7 +112,7 @@ enum Control {
     Answer(oneshot::Sender<bool>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     /// For the other side.
     Waiting,
@@ -124,7 +124,7 @@ pub enum Stage {
 }
 
 /// An invitation from here, or a link that was opened here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pairing {
     pub id: u64,
     /// Set for an invitation from here.
@@ -141,7 +141,7 @@ pub struct Pairing {
 type Running = (Pairing, Option<oneshot::Sender<bool>>, Option<AbortHandle>);
 
 /// What an app shows of a zone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoneView {
     pub id: ZoneId,
     pub settings: Settings,
@@ -207,6 +207,8 @@ pub struct Hub {
     progress: watch::Sender<()>,
     events: mpsc::UnboundedSender<Event>,
     publishing: tokio::sync::Mutex<()>,
+    /// Other zones that a new device of one's own is still being let into.
+    linking: watch::Sender<usize>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -289,6 +291,7 @@ impl Hub {
             progress: watch::Sender::new(()),
             events,
             publishing: Default::default(),
+            linking: watch::Sender::new(0),
         });
         stored(hub.store.prune())?;
         hub.open_zones().await?;
@@ -861,7 +864,9 @@ impl Hub {
             hub.stage(id, Stage::Working);
             let (extra, others) = if kind == Kind::Device { hub.other_zones(&zone).await } else { (None, vec![]) };
             o.on.confirm(invite, extra).await?;
+            hub.linking.send_modify(|n| *n += others.len());
             for (o, mut i) in others {
+                let hub = Arc::downgrade(&hub);
                 // Sealed to the device whose code was just compared.
                 tokio::spawn(async move {
                     let r = async {
@@ -871,11 +876,20 @@ impl Hub {
                     if let Err(e) = r.await {
                         tracing::info!("linking a device to another zone: {e}");
                     }
+                    if let Some(hub) = hub.upgrade() {
+                        hub.linking.send_modify(|n| *n -= 1);
+                    }
                 });
             }
             Ok(zone)
         });
         Ok(id)
+    }
+
+    /// For a program that ends after an invitation: a new device of one's own gets the other zones
+    /// a moment after the first one.
+    pub async fn linked(&self, patience: Duration) {
+        let _ = tokio::time::timeout(patience, self.linking.subscribe().wait_for(|n| *n == 0)).await;
     }
 
     async fn other_zones(&self, but: &ZoneId) -> (Option<Extra>, Vec<(Arc<Open>, Invite)>) {

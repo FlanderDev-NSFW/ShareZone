@@ -1,6 +1,6 @@
 # ShareZone without accounts
 
-**Status (2026-12-25): the desktop app works this way; Android, the command-line version and the admin pages still use accounts** as in [DESIGN.md](DESIGN.md). The two can't share zones with each other. The code is `crates/sharezone-accountless`; the server has both sides next to each other. Parts marked *design only* have no code yet.
+**Status (2026-12-25): the desktop app and `sharezone-cli` work this way; Android and the admin pages still use accounts** as in [DESIGN.md](DESIGN.md). The two can't share zones with each other. The code is `crates/sharezone-accountless`; the server has both sides next to each other. Parts marked *design only* have no code yet.
 
 ## 1. Goal
 
@@ -170,6 +170,7 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 - **Previews** arrive from another member while the source is away; a swapped picture is refused.
 - **Invitations at leisure:** both sides hear of each other within seconds, even if the link is opened or confirmed much later.
 - **The desktop app** (`desktop/tests/transfer.rs`, and by hand with two copies on Linux): first start, inviting, roles, sharing, questions, stopping to share, removing, a second device with one link, recovery with the phrase, the server being away, leaving everything and starting over.
+- **The command-line version** (`crates/sharezone-cli/tests/processes.rs`, real processes on a real server; the terminal UI by hand in a terminal, and its screens in tests): setting up, inviting and comparing numbers with and without the service, another device with one link, recovery, roles, watched folders, questions, a server that is away, the change from the version with accounts, and a service of another version.
 
 Not tested: a real push service, different networks, phones, large zones, and long absences beyond the 30 days.
 
@@ -178,7 +179,7 @@ Not tested: a real push service, different networks, phones, large zones, and lo
 1. ~~Zone log, mailboxes and joining as a prototype~~
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
 3. ~~Keeping zones on disk; live updates; waking phones by push; previews~~
-4. The apps: first start with a name only, zones by link or QR code, recovery phrase. ~~Desktop~~ (the old zones stay in `state.db`, which the new version neither reads nor deletes), Android, command line.
+4. The apps: first start with a name only, zones by link or QR code, recovery phrase. ~~Desktop~~, ~~command line~~ (the old zones stay in `state.db`, which the new versions neither read nor delete), Android.
 5. ~~Take out accounts, sessions, admin pages and the server's database~~
 
 **Related work:** [Keyhive](https://inkandswitch.com/keyhive/notebook/02) (group keys without a server), [local-first/auth](https://github.com/local-first-web/auth), [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0), and [SimpleX](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/SIMPLEX.md) (messaging without user ids).

@@ -51,7 +51,7 @@ pub enum Kind {
 }
 
 /// What a link is for, as far as whoever opens it has to know.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Purpose {
     Person,
     Device,

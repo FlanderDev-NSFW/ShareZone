@@ -12,15 +12,24 @@ name = "sharezone-cli"
 path = "src/main.rs"
 
 [dependencies]
+sharezone-accountless = { path = "../sharezone-accountless" }
+# The index of this device's files, and photos without location data.
 sharezone-core = { path = "../sharezone-core" }
+sharezone-crypto = { path = "../sharezone-crypto" }
 sharezone-proto = { path = "../sharezone-proto" }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal"] }
+sharezone-update = { path = "../sharezone-update" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal", "net", "io-util"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-uuid = "1.29"
-blake3 = "1.8.9"
-sharezone-crypto = { version = "0.6.1", path = "../sharezone-crypto" }
-serde_json = "1.0.157"
-ratatui = "0.30"
-serde = { version = "1.0.230", features = ["derive"] }
-sharezone-update = { version = "0.6.1", path = "../sharezone-update" }
+qrcode = { version = "0.15", default-features = false }
+# How many lines a text takes, for windows that fit it.
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.29", features = ["v4"] }
+
+[dev-dependencies]
+sharezone-server = { path = "../sharezone-server" }
+tempfile = "3"
