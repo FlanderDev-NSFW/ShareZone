@@ -36,4 +36,3 @@ zeroize = "1"
 p256 = "0.13"
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "tls-ring"] }
 tempfile = "3"
-qrcode = { version = "0.15", default-features = false }

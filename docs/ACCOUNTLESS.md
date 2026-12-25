@@ -148,7 +148,7 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 ## 10. What the prototype showed
 
-`cargo test -p sharezone-accountless`; to try it by hand, see `examples/demo.rs`.
+`cargo test -p sharezone-accountless`.
 
 - **Agreement:** random zones, with everyone acting on what they happen to know, come out the same for any order of the ops.
 - **Removed owners:** random attacks by removed owners, on their own old state and on the full one, change nothing for the others. These runs found holes that the design on paper had: rules 5 and 6 come from them. So did three in the prototype: made-up changes that kept putting the current key out of use, viewers who couldn't add a second device, and someone who was removed and promoted at the same time, and then waited for a key in the wrong mailbox.
