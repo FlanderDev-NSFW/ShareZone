@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import uniffi.sharezone_ffi.ArrivedRecord
 import uniffi.sharezone_ffi.ConditionsRecord
+import uniffi.sharezone_ffi.Happened
 import uniffi.sharezone_ffi.PairingRecord
 import uniffi.sharezone_ffi.Phase
 import uniffi.sharezone_ffi.Phone
@@ -178,10 +179,15 @@ object Notes {
             .setContentIntent(Files.opens(ctx, f.fileId.hashCode(), uri, f.mime)).setAutoCancel(true).build(),
     )
 
-    fun removed(ctx: Context, zone: String) = ctx.getSystemService(NotificationManager::class.java).notify(
-        "removed-$zone", 1,
-        builder(ctx, CH_DONE, "You're no longer in a zone", "Someone removed you or this phone from “$zone”.").setContentIntent(app(ctx)).setAutoCancel(true).build(),
-    )
+    fun happened(ctx: Context, what: Happened) {
+        val (tag, title, text) = when (what) {
+            is Happened.Removed -> Triple("removed-${what.zone}", "You're no longer in a zone", "Someone removed you or this phone from “${what.zone}”.")
+            is Happened.NewPhrase -> Triple("phrase", "New recovery phrase", "It was made on your device “${what.madeOn}”. Open ShareZone to say whether that was you.")
+            is Happened.Copied -> Triple("copied-${what.zone}", "Copied to another device", "ShareZone's data from here is also in use on another device. In “${what.zone}”, this one is a device of its own now, marked as a copy.")
+        }
+        val b = builder(ctx, if (what is Happened.NewPhrase) CH_ASK else CH_DONE, title, text)
+        ctx.getSystemService(NotificationManager::class.java).notify(tag, 1, b.setContentIntent(app(ctx)).setAutoCancel(true).build())
+    }
 
     /** Android wouldn't let the app do more in the background: a tap does. */
     fun tapToGoOnline(ctx: Context) {

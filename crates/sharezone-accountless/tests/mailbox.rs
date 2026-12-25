@@ -303,7 +303,7 @@ async fn the_server_only_takes_what_is_signed_for() {
     assert_eq!(send(&key, &id, t, item(4), &item(4)).await, 507, "full");
     assert_eq!(send(&other, &other.id(), t, item(4), &item(4)).await, 201);
     assert_eq!(send(&other, &other.id(), t, item(5), &item(5)).await, 201);
-    assert_eq!(send(&other, &other.id(), t, item(6), &item(6)).await, 507, "all of it");
+    assert_eq!(send(&other, &other.id(), t, item(6), &item(6)).await, 503, "all of it");
     // A signature for one thing isn't good for another.
     let s = b64::encode(&key.sign(&request_bytes("POST", &id, 0, t, b"")));
     let r = http.get(format!("{}/api/v2/box/{id}", h.url)).header("x-time", t).header("x-signature", s).send().await.unwrap();

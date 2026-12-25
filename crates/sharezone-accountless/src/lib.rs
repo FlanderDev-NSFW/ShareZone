@@ -33,6 +33,9 @@ pub enum Error {
     LinkUsedTwice,
     #[error("the phrase doesn't belong to anyone in this zone")]
     WrongPhrase,
+    /// See [`log::VERSION`].
+    #[error("This zone needs a newer version of ShareZone. Please update this app.")]
+    Outdated,
     #[error("the other side said no")]
     Declined,
     #[error("the other side didn't answer in time")]
@@ -43,6 +46,9 @@ pub enum Error {
     Disk(String),
     #[error("server: {0}")]
     Server(String),
+    /// There's no more room in a mailbox.
+    #[error("This zone's mailbox on the server is full. Someone in the zone may have filled it. What's new may arrive late until there's room again.")]
+    Full,
     /// It answers, but can't be used.
     #[error("{0}")]
     WrongServer(&'static str),
@@ -63,3 +69,8 @@ impl From<rusqlite::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+extern crate self as sharezone_accountless;
+#[cfg(test)]
+mod tests;

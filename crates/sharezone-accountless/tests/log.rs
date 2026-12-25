@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
-use sharezone_accountless::log::{Action, Added, Body, Card, Log, Op, OpId, State};
+use sharezone_accountless::{
+    Error,
+    log::{Action, Added, Body, Card, Log, Op, OpId, State, VERSION, Words},
+};
 use sharezone_crypto::DeviceKey;
 use sharezone_proto::ZoneRole::{self, Member, Owner, Viewer};
 use uuid::Uuid;
@@ -61,6 +64,35 @@ impl Dev {
     fn new_key(&mut self, rng: &mut StdRng) -> Option<OpId> {
         let sealed = self.log.state().devices().into_iter().map(|d| (d, String::new())).collect();
         self.log.act(&self.key, Action::Key { key: hex::encode(rng.r#gen::<[u8; 32]>()), sealed }).ok()
+    }
+
+    /// New recovery words; returns their key.
+    fn new_words(&mut self, phrase: &DeviceKey) -> Result<String, Error> {
+        let words = Words::new(&self.log.zone, &self.me, &phrase.id())?;
+        let key = words.key.clone();
+        self.log.act(&self.key, Action::Words { member: self.me.clone(), words, told: BTreeMap::new() })?;
+        Ok(key)
+    }
+
+    fn agree(&mut self, key: &str) -> Result<OpId, Error> {
+        let words = self.log.words(&self.me).get(key).ok_or(Error::NotAllowed)?.words.clone();
+        self.log.act(&self.key, Action::Words { member: self.me.clone(), words, told: BTreeMap::new() })
+    }
+
+    fn refuse(&mut self, key: &str) -> Result<OpId, Error> {
+        self.log.act(&self.key, Action::Refuse { member: self.me.clone(), key: key.into() })
+    }
+
+    fn words(&self) -> Vec<String> {
+        self.log.words(&self.me).into_keys().collect()
+    }
+
+    fn remove_device(&mut self, device: &DeviceKey) -> Result<OpId, Error> {
+        self.log.act(&self.key, Action::RemoveDevice { member: self.me.clone(), device: device.id() })
+    }
+
+    fn copy(&self) -> Dev {
+        Dev { key: key_of(&self.key), recovery: key_of(&self.recovery), log: self.log.clone(), me: self.me.clone() }
     }
 
     fn sees(&self, who: &Dev) -> Option<ZoneRole> {
@@ -335,7 +367,7 @@ fn random_action(d: &mut Dev, r: &mut StdRng, born: &mut Vec<Dev>) {
     let members: Vec<OpId> = st.members.keys().cloned().collect();
     let who = members.choose(r).unwrap().clone();
     let own = d.own();
-    match (r.gen_range(0..9), own) {
+    match (r.gen_range(0..11), own) {
         (0 | 1, Some(_)) if born.len() < 14 => {
             let role = if r.gen_bool(0.3) { Viewer } else { Member };
             let new = d.admit(r, role);
@@ -359,8 +391,235 @@ fn random_action(d: &mut Dev, r: &mut StdRng, born: &mut Vec<Dev>) {
             let device = st.members[&d.me].devices.keys().collect::<Vec<_>>().choose(r).unwrap().to_string();
             let _ = d.log.act(&d.key, Action::RemoveDevice { member: d.me.clone(), device });
         }
+        (9, _) => {
+            let words = d.words();
+            match words.choose(r) {
+                Some(w) if r.gen_bool(0.7) => drop(if r.gen_bool(0.5) { d.agree(w) } else { d.refuse(w) }),
+                _ => drop(d.new_words(&key(r))),
+            }
+        }
         _ => drop(d.new_key(r)),
     }
+}
+
+/// Someone who has lost all devices: the words let a new one in and all others out.
+fn recover(zone: &Log, phrase: &DeviceKey, r: &mut StdRng) -> Option<Dev> {
+    let (me, by) = zone.find_recovery(phrase)?;
+    let mut log = zone.clone();
+    let ops = sharezone_accountless::join::come_back(&mut log, phrase, &key(r), "new").ok()?;
+    let new = ops.device;
+    Some(Dev { key: new, recovery: by, log, me })
+}
+
+/// A phone lost its owner's trust; what it may and may not do about the words.
+#[test]
+fn new_recovery_words() {
+    let r = &mut StdRng::seed_from_u64(20);
+    let mut anna = Dev::creator(r);
+    let mut pc = anna.admit(r, Member);
+    let (first, second, third) = (key(r), key(r), key(r));
+    let mut phone = pc.add_device(r);
+    sync(&mut [&mut anna, &mut pc, &mut phone]);
+    let w = pc.new_words(&first).unwrap();
+    assert!(pc.log.find_recovery(&first).is_some() && pc.log.find_recovery(&second).is_none());
+    sync(&mut [&mut anna, &mut pc, &mut phone]);
+    assert_eq!(anna.log.words(&pc.me).keys().collect::<Vec<_>>(), [&w]);
+    assert!(anna.refuse(&w).is_err() && anna.agree(&w).is_err(), "someone else's");
+    // The phone was there before. It could refuse them, but its user agrees.
+    assert!(!phone.log.relies(&phone.key.id(), &w));
+    let mut angry = phone.copy();
+    angry.refuse(&w).unwrap();
+    assert!(angry.words().is_empty() && angry.log.find_recovery(&first).is_none());
+    phone.agree(&w).unwrap();
+    let mut later = phone.add_device(r);
+    sync(&mut [&mut anna, &mut pc, &mut phone, &mut later]);
+    // From now on, neither the phone nor what it let in can take them away.
+    for d in [&mut phone, &mut later] {
+        let mut d = d.copy();
+        let _ = d.refuse(&w);
+        d.remove_device(&pc.key).unwrap();
+        assert_eq!(d.words(), [w.clone()]);
+    }
+    // Words made on the stolen phone: the PC says no to them and to the phone.
+    let bad = phone.new_words(&second).unwrap();
+    let theirs = recover(&phone.log, &second, r).unwrap();
+    give(&phone.log, &mut pc.log);
+    pc.refuse(&bad).unwrap();
+    pc.remove_device(&phone.key).unwrap();
+    give(&theirs.log, &mut pc.log);
+    assert_eq!(pc.words(), [w.clone()]);
+    assert!(pc.log.find_recovery(&second).is_none());
+    assert!(!pc.log.state().devices().contains(&theirs.key.id()), "let in by words that don't count");
+    // All gone: the words bring the person back.
+    let mut back = recover(&pc.log, &first, r).unwrap();
+    assert_eq!(back.log.state().members[&pc.me].devices.keys().cloned().collect::<Vec<_>>(), [back.key.id()]);
+    assert_eq!(back.words(), [w.clone()]);
+    // The original key is above all that.
+    back.new_words(&third).unwrap();
+    let mut log = back.log.clone();
+    log.act(&pc.recovery, Action::Refuse { member: pc.me.clone(), key: w.clone() }).unwrap();
+    assert!(!log.words(&pc.me).contains_key(&w));
+}
+
+/// Nobody can pass off the words of someone else, or a copy that says something different.
+#[test]
+fn words_of_others() {
+    let r = &mut StdRng::seed_from_u64(21);
+    let mut anna = Dev::creator(r);
+    let mut bob = anna.admit(r, Member);
+    let phrase = key(r);
+    let words = Words::new(&anna.log.zone, &anna.me, &phrase.id()).unwrap();
+    assert!(words.are(&anna.log.zone, &phrase.id()) && !words.are(&anna.log.zone, &key(r).id()));
+    let claim = Action::Words { member: bob.me.clone(), words: words.clone(), told: BTreeMap::new() };
+    assert!(bob.log.act(&bob.key, claim).is_err());
+    let mut changed = serde_json::to_value(&words).unwrap();
+    changed["tag"] = "ab".repeat(32).into();
+    let changed: Words = serde_json::from_value(changed).unwrap();
+    assert!(anna.log.act(&anna.key, Action::Words { member: anna.me.clone(), words: changed, told: BTreeMap::new() }).is_err());
+    anna.log.act(&anna.key, Action::Words { member: anna.me.clone(), words, told: BTreeMap::new() }).unwrap();
+}
+
+/// A thief has one of two devices, whose user had agreed to the words made on the other. With it,
+/// they make up what they like, as if they had seen as little as they like. The words still bring
+/// the owner back, and then the thief is out for good.
+#[test]
+fn a_thief_cant_take_the_words_away() {
+    let mut made_up = 0;
+    for seed in seeds(120) {
+        let r = &mut StdRng::seed_from_u64(9000 + seed);
+        let mut anna = Dev::creator(r);
+        let mut one = anna.admit(r, Member);
+        let mut two = one.add_device(r);
+        // The stolen one let the other in.
+        let mut elder = r.gen_bool(0.5);
+        if elder {
+            std::mem::swap(&mut one, &mut two);
+        }
+        sync(&mut [&mut anna, &mut one, &mut two]);
+        let mut then = vec![two.log.clone()];
+        let phrase = key(r);
+        let w = one.new_words(&phrase).unwrap();
+        sync(&mut [&mut anna, &mut one, &mut two]);
+        then.push(two.log.clone());
+        if r.gen_bool(0.5) {
+            two.agree(&w).unwrap();
+        } else {
+            // Or it's one that came later.
+            two = one.add_device(r);
+            then = vec![two.log.clone()];
+            elder = false;
+        }
+        sync(&mut [&mut anna, &mut one, &mut two]);
+        then.push(two.log.clone());
+        let attack = |r: &mut StdRng, then: &[Log], thieves: &mut Vec<DeviceKey>, words: &mut Vec<DeviceKey>| -> Vec<Op> {
+            let mut ops = vec![];
+            for _ in 0..3 {
+                let log = then.choose(r).unwrap().clone();
+                let mut evil = Dev { key: key_of(thieves.choose(r).unwrap()), recovery: key(r), log, me: one.me.clone() };
+                for _ in 0..8 {
+                    match r.gen_range(0..8) {
+                        0 | 1 => {
+                            let p = key(r);
+                            if evil.new_words(&p).is_ok() {
+                                words.push(p);
+                            }
+                        }
+                        2 => drop(evil.refuse(&w)),
+                        3 => {
+                            let all = evil.words();
+                            let k = all.choose(r).cloned().unwrap_or_default();
+                            let _ = if r.gen_bool(0.7) { evil.agree(&k) } else { evil.refuse(&k) };
+                        }
+                        4 => {
+                            let d = evil.log.state().members.get(&evil.me).and_then(|m| m.devices.keys().collect::<Vec<_>>().choose(r).map(|d| d.to_string()));
+                            let _ = d.map(|device| evil.log.act(&evil.key, Action::RemoveDevice { member: evil.me.clone(), device }));
+                        }
+                        5 => {
+                            let k = key(r);
+                            let card = Card::new(&evil.log.zone, &one.recovery.id(), &k, "thief");
+                            if evil.log.act(&evil.key, Action::AddDevice { member: evil.me.clone(), card }).is_ok() {
+                                evil.key = key_of(&k);
+                                thieves.push(k);
+                            }
+                        }
+                        6 => {
+                            if let Some(back) = words.choose(r).map(key_of).and_then(|p| recover(&evil.log, &p, r)) {
+                                thieves.push(key_of(&back.key));
+                                evil = Dev { recovery: key(r), ..back };
+                            }
+                        }
+                        // One of their own that knows something else.
+                        _ => evil.key = key_of(thieves.choose(r).unwrap()),
+                    }
+                }
+                ops.extend(evil.log.ops().map(|(_, o)| o.clone()));
+            }
+            ops
+        };
+        let (mut thieves, mut theirs) = (vec![key_of(&two.key)], vec![]);
+        let hear = |log: &mut Log, ops: Vec<Op>| ops.into_iter().for_each(|o| drop(log.add(o).unwrap()));
+        let mut zone = anna.log.clone();
+        let before = zone.len();
+        let ops = attack(r, &then, &mut thieves, &mut theirs);
+        hear(&mut zone, ops);
+        made_up += zone.len() - before;
+        assert!(zone.state().members[&one.me].words.contains(&w), "seed {seed}: the words are gone");
+        let back = recover(&zone, &phrase, r).unwrap_or_else(|| panic!("seed {seed}: the words don't help"));
+        let good = |log: &Log| {
+            let m = &log.state().members[&one.me];
+            if elder {
+                // It can claim to have had its own words before that, and then these can't be
+                // refused: the thief may come back, but so may the owner.
+                assert!(m.words.contains(&w), "seed {seed}");
+                return;
+            }
+            assert_eq!(m.devices.keys().cloned().collect::<Vec<_>>(), [back.key.id()], "seed {seed}");
+            assert_eq!(m.words, BTreeSet::from([w.clone()]), "seed {seed}");
+        };
+        good(&back.log);
+        // They go on, knowing of it or not.
+        then.push(back.log.clone());
+        then.push(zone);
+        let mut zone = back.log.clone();
+        let ops = attack(r, &then, &mut thieves, &mut theirs);
+        hear(&mut zone, ops);
+        good(&zone);
+    }
+    println!("{made_up} ops made up");
+}
+
+/// What a later version of ShareZone may add.
+#[test]
+fn ops_from_a_later_version() {
+    let r = &mut StdRng::seed_from_u64(22);
+    let mut anna = Dev::creator(r);
+    let mut bob = anna.admit(r, Member);
+    // By hand, since this version doesn't know how to make one.
+    let mut later = Op::sign(&anna.key, &Body { parents: BTreeSet::new(), action: Action::RemoveDevice { member: anna.me.clone(), device: "x".into() } });
+    let body = serde_json::json!({ "parents": [bob.log.ops().last().unwrap().0], "t": "paint", "color": "green" });
+    later.body = serde_json::to_vec(&body).unwrap();
+    assert!(anna.log.clone().add(later.clone()).is_err(), "signed for something else");
+    let bytes = [b"sharezone/v2/op\0".as_slice(), anna.key.id().as_bytes(), &later.body].concat();
+    later.signature = anna.key.sign(&bytes);
+    let state = bob.log.state();
+    // It changes nothing here, but what comes after it still finds its place, and it's passed on.
+    let key = Body { parents: BTreeSet::from([later.id()]), action: Action::Promote { under: anna.log.root().clone(), member: bob.me.clone() } };
+    let next = Op::sign(&anna.key, &key);
+    assert_eq!(bob.log.add(next).unwrap(), Added::Waiting);
+    assert_eq!(bob.log.add(later.clone()).unwrap(), Added::New);
+    assert!(bob.log.ops().any(|(_, o)| *o == later));
+    assert_ne!(bob.log.state(), state);
+    assert_eq!(bob.sees(&bob), Some(Owner));
+    // One that matters needs a zone that an owner has raised. Then this version keeps still.
+    assert_eq!(bob.log.version(), 1);
+    let mut carl = anna.admit(r, Member);
+    assert!(carl.log.act(&carl.key, Action::Version { under: carl.me.clone(), version: VERSION + 1 }).is_err(), "only owners");
+    let under = anna.own().unwrap();
+    anna.log.act(&anna.key, Action::Version { under, version: VERSION + 1 }).unwrap();
+    give(&anna.log, &mut carl.log);
+    assert_eq!(carl.log.version(), VERSION + 1);
+    let leave = Action::Revoke { under: carl.me.clone(), claims: BTreeSet::from([carl.me.clone()]) };
+    assert!(matches!(carl.log.act(&carl.key, leave), Err(Error::Outdated)));
 }
 
 /// `SEEDS=<from>..<to>` tries others than the usual ones.
@@ -442,7 +701,7 @@ fn key_of(k: &DeviceKey) -> DeviceKey {
 #[test]
 fn nothing_a_removed_owner_makes_up_counts() {
     let (mut tried, mut made_up) = (0, 0);
-    for seed in seeds(150) {
+    for seed in seeds(200) {
         let (devs, mut r) = random_zone(5000 + seed, 50);
         let ops = everything(&devs);
         let genesis = devs[0].log.ops().next().unwrap().1.clone();

@@ -36,6 +36,19 @@ impl DeviceKey {
         self.0.sign(msg).to_bytes().to_vec()
     }
 
+    /// A secret that only this device and `other` can work out, the same on both sides.
+    pub fn shared(&self, other: &str, context: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        let dh = self.x25519_secret().diffie_hellman(&x25519_public(other)?);
+        if !dh.was_contributory() {
+            return Err(CryptoError::BadDeviceId);
+        }
+        let (me, other) = (self.public(), device_id_bytes(other)?);
+        let mut out = Zeroizing::new([0u8; 32]);
+        let info = [b"sharezone/v2/shared\0".as_slice(), &me.min(other), &me.max(other), context].concat();
+        hkdf::Hkdf::<sha2::Sha256>::new(None, dh.as_bytes()).expand(&info, out.as_mut()).expect("32 bytes is a valid HKDF length");
+        Ok(out)
+    }
+
     pub(crate) fn x25519_secret(&self) -> x25519_dalek::StaticSecret {
         x25519_dalek::StaticSecret::from(*Zeroizing::new(self.0.to_scalar_bytes()))
     }
@@ -103,5 +116,9 @@ mod tests {
         let ab = a.x25519_secret().diffie_hellman(&x25519_public(&b.id()).unwrap());
         let ba = b.x25519_secret().diffie_hellman(&x25519_public(&a.id()).unwrap());
         assert_eq!(ab.as_bytes(), ba.as_bytes());
+        let s = a.shared(&b.id(), b"x").unwrap();
+        assert_eq!(s, b.shared(&a.id(), b"x").unwrap());
+        assert_ne!(s, a.shared(&b.id(), b"y").unwrap());
+        assert_ne!(s, DeviceKey::generate().shared(&b.id(), b"x").unwrap());
     }
 }

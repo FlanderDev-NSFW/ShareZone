@@ -46,6 +46,11 @@ enum Cmd {
         #[arg(long)]
         phrase: bool,
     },
+    /// Your recovery phrase: make a new one, or say whether one made on another device was you.
+    Phrase {
+        #[command(subcommand)]
+        cmd: Option<PhraseCmd>,
+    },
     /// Open a link that someone, or another device of yours, made for you.
     Join {
         link: String,
@@ -181,12 +186,22 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum PhraseCmd {
+    /// For when you lost the old one. That goes on working for whoever has it.
+    New,
+    /// It was you who made one on another device.
+    Accept,
+    /// It wasn't. The device that made it is removed from your zones.
+    Refuse,
+}
+
+#[derive(Subcommand)]
 enum ZoneCmd {
     List,
     /// Start a zone. You're its first owner.
     Create {
         name: String,
-        /// The server that passes messages on; it can't read them [default: the last one used].
+        /// The server that passes messages on; it can't read them. You or someone you know runs it [default: the last one used].
         #[arg(long)]
         server: Option<String>,
     },

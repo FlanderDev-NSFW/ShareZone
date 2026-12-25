@@ -286,6 +286,12 @@ impl Store {
         tx.commit()
     }
 
+    /// This is a copy of the data of another device: what's shared there so far is that one's.
+    /// Not forgotten, or the copies made for it would seem to be of no use; they may be the same.
+    pub fn disown_publications(&self, zone: &ZoneId) -> StoreResult<()> {
+        self.c().execute("UPDATE publications SET state = 'theirs' WHERE zone_id = ?1 AND state != 'pending'", [zone.to_string()]).map(|_| ())
+    }
+
     // ------------------------------------------------------------ local index
 
     pub fn scan_cursor(&self, volume: &str) -> StoreResult<Option<(String, i64)>> {

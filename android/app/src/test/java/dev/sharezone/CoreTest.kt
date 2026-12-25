@@ -12,6 +12,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -159,7 +160,7 @@ class CoreTest {
         runBlocking { bob.wake() }
         vm.invite(zone, Purpose.PERSON, Role.MEMBER)
         val p = until("the link") { Core.pairings.value.singleOrNull() }
-        assertTrue("keeps running for it", Core.active.value)
+        until("being kept running for it") { Core.active.value }
         val j = runBlocking { bob.join(parseLink(shareText(p, "Family"))!!.link, null, null) }
         val s = until("the code") { Core.pairings.value.singleOrNull()?.stage as? Stage.Compare }
         assertEquals("Bob" to "Bob's phone", s.who to s.device)
@@ -204,6 +205,17 @@ class CoreTest {
         until("the goodbye") { !there() }
         vm.onVisible()
         until("being back") { there() }
+
+        // Another recovery phrase.
+        vm.navigate(Screen.NewPhrase)
+        val other = vm.renewal.value!!.phrase!!
+        assertNotEquals(phrase, other)
+        vm.renewPhrase()
+        assertEquals("not before it is written down", Screen.NewPhrase, vm.screen.value)
+        vm.setWritten(true)
+        vm.renewPhrase()
+        until("it being used") { vm.screen.value == Screen.Settings && vm.message.value?.startsWith("Your new recovery phrase works") == true }
+        assertNull("not kept", vm.renewal.value)
 
         // Leaving it all.
         vm.navigate(Screen.Settings)

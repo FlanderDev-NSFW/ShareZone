@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.sharezone_ffi.MeRecord
 import uniffi.sharezone_ffi.PairingRecord
+import uniffi.sharezone_ffi.PhraseQuestion
 import uniffi.sharezone_ffi.Phase
 import uniffi.sharezone_ffi.SendingRecord
 import uniffi.sharezone_ffi.ShareZone
@@ -73,6 +74,7 @@ object Core {
     val me = MutableStateFlow<MeRecord?>(null)
     val zones = MutableStateFlow<List<ZoneRecord>>(emptyList())
     val broken = MutableStateFlow<List<String>>(emptyList())
+    val phrases = MutableStateFlow<List<PhraseQuestion>>(emptyList())
     /** Counts up when files, zones or people changed. */
     val news = MutableStateFlow(0L)
     val transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
@@ -131,6 +133,7 @@ object Core {
         me.value = sz.me()
         zones.value = sz.zones()
         broken.value = sz.broken()
+        phrases.value = sz.phraseQuestions()
         news.update { it + 1 }
     }
 
@@ -162,7 +165,7 @@ object Core {
                     delay(200)
                 }
             }
-            launch { while (true) Notes.removed(app, sz.waitRemoved() ?: break) }
+            launch { while (true) Notes.happened(app, sz.waitEvent() ?: break) }
             launch { Awake.follow(sz) }
             launch {
                 active.collect { if (it) TransferService.start(app, TransferService.WATCH) }

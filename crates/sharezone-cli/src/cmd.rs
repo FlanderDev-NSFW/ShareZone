@@ -20,7 +20,9 @@ use crate::client::Client;
 use crate::paths::{Paths, expand, host_name};
 use crate::text::{self, clean};
 use crate::wire::{File, Given, InviteAs, Request, State, ZoneChange};
-use crate::{Cmd, FolderCmd, RequestCmd, Role, Setting, Switch, ZoneCmd, daemon, node, service};
+use crate::{Cmd, FolderCmd, PhraseCmd, RequestCmd, Role, Setting, Switch, ZoneCmd, daemon, node, service};
+
+pub const SERVER_HELP: &str = "https://github.com/FlanderDev-NSFW/ShareZone#your-own-server";
 
 /// What has to be ended when the user stops the command.
 #[derive(Clone, Copy)]
@@ -188,6 +190,7 @@ impl Ctx {
     async fn run(&self, cmd: Cmd) -> Result<()> {
         match cmd {
             Cmd::Setup { name, device, phrase } => self.setup(name, device, phrase).await,
+            Cmd::Phrase { cmd } => self.phrase(cmd).await,
             Cmd::Join { link, device, name } => self.join(&link, device, name).await,
             Cmd::Status => self.status().await,
             Cmd::Zones { cmd } => self.zones(cmd.unwrap_or(ZoneCmd::List)).await,
@@ -300,18 +303,59 @@ impl Ctx {
             bail!("This device is set up already: {n}, on “{d}”.");
         }
         let device = device.unwrap_or_else(host_name);
-        let w = if again { words().await? } else { phrase::new().to_string() };
-        if !again {
-            eprintln!("Your recovery phrase. If you ever lose all your devices, it brings you back into your zones.\nWrite it down and keep it safe: it's shown only now, and whoever has it can take your place.\n");
-            w.split(' ').collect::<Vec<_>>().chunks(4).for_each(|l| println!("  {}", l.join(" ")));
-            eprintln!();
-            if keyboard() && std::io::stderr().is_terminal() && !yes("Have you written it down?").await {
-                bail!("Nothing was set up. The next time, it will be another phrase.");
-            }
-        }
+        let w = if again { words().await? } else { self.show_new().await? };
         self.c.ask(Request::Setup { name: name.clone(), device: device.clone(), words: w }).await?;
         eprintln!("You are {}, and this device is “{}”. Next: sharezone-cli zones create <name>, or sharezone-cli join <link>", clean(&name), clean(&device));
         Ok(())
+    }
+
+    async fn show_new(&self) -> Result<String> {
+        let w = phrase::new().to_string();
+        eprintln!("Your recovery phrase. If you ever lose all your devices, it brings you back into your zones.\nWrite it down and keep it safe: it's shown only now, and whoever has it can take your place.\n");
+        w.split(' ').collect::<Vec<_>>().chunks(4).for_each(|l| println!("  {}", l.join(" ")));
+        eprintln!();
+        if keyboard() && std::io::stderr().is_terminal() && !yes("Have you written it down?").await {
+            bail!("Nothing was changed. The next time, it will be another phrase.");
+        }
+        Ok(w)
+    }
+
+    async fn phrase(&self, cmd: Option<PhraseCmd>) -> Result<()> {
+        let st = self.fresh().await?;
+        if st.me.is_none() {
+            bail!("This device isn't set up yet. Run: sharezone-cli join <link>, or sharezone-cli setup --name <your name>");
+        }
+        match cmd {
+            None => {
+                st.words.iter().for_each(|q| println!("{}\n  sharezone-cli phrase accept, or sharezone-cli phrase refuse", text::words_question(q)));
+                for z in st.zones.iter().filter(|z| z.words_missing) {
+                    println!("Your recovery phrase doesn't bring you back into “{}”.", clean(&z.settings.name));
+                }
+                println!("Your recovery phrase isn't kept anywhere. If you lost it: sharezone-cli phrase new");
+                Ok(())
+            }
+            Some(PhraseCmd::New) => {
+                let words = self.show_new().await?;
+                let failed: Vec<String> = self.c.call(Request::NewWords(words)).await?;
+                if !failed.is_empty() {
+                    bail!("It works in your other zones, but not in: {}. Try again.", list(failed.iter().map(|z| clean(z))));
+                }
+                eprintln!("It works in all your zones now. Your other devices ask whether it was you: say yes there. The old phrase goes on working for whoever has it.");
+                Ok(())
+            }
+            Some(answer) => {
+                let yes = matches!(answer, PhraseCmd::Accept);
+                if st.words.is_empty() {
+                    bail!("There is no new recovery phrase from another device.");
+                }
+                for q in st.words {
+                    println!("{}", text::words_question(&q));
+                    self.c.ask(Request::AnswerWords { id: q.id, yes }).await?;
+                }
+                println!("{}", if yes { "Accepted. It's used from now on." } else { "Refused. It doesn't work, and the device that made it is no longer in these zones." });
+                Ok(())
+            }
+        }
     }
 
     async fn status(&self) -> Result<()> {
@@ -332,7 +376,9 @@ impl Ctx {
         });
         for z in &st.zones {
             println!("Zone “{}”: {}{}", clean(&z.settings.name), text::standing(z), if z.is_in { format!(" · {}", text::server_state(z)) } else { String::new() });
+            text::warnings(z).iter().for_each(|w| println!("  {w}"));
         }
+        st.words.iter().for_each(|q| println!("{} Answer with: sharezone-cli phrase accept, or sharezone-cli phrase refuse", text::words_question(q)));
         for (id, why) in &st.broken {
             println!("Zone {} can't be opened: {why}", text::zone_id(id));
         }
@@ -363,7 +409,7 @@ impl Ctx {
             }, text::policy(p.policy));
             println!("strip-location: {} (location data is taken out of photos shared from now on)", word(p.strip_gps));
             println!("relay-only: {} (others don't learn this machine's IP address; slower)", word(p.relay_only));
-            println!("server: {} (for new zones)", st.server);
+            println!("server: {} (for new zones)", if st.server.is_empty() { "none yet" } else { &st.server });
             return Ok(());
         };
         let switch = || match value.as_str() {
@@ -410,6 +456,9 @@ impl Ctx {
                     bail!("This device isn't set up yet. Run first: sharezone-cli setup --name <your name>");
                 }
                 let server = server.unwrap_or(st.server);
+                if server.trim().is_empty() {
+                    bail!("Which server? Add --server <address>. It passes messages on, and you or someone you know runs it. How to set one up: {SERVER_HELP}");
+                }
                 let id: ZoneId = self.c.call(Request::Create { name, server: server.clone() }).await?;
                 println!("{}", text::zone_id(&id));
                 self.c.look_for_news().await;

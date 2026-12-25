@@ -61,7 +61,7 @@ fun WelcomeScreen(s: Start, busy: Boolean, pairings: List<PairingRecord>, zones:
     ) {
         // A link was opened: that goes first.
         if (pairings.isNotEmpty()) PairingCards(pairings, zones, does)
-        else if (s.phrase != null) PhrasePage(s, s.phrase, busy, does)
+        else if (s.phrase != null) PhrasePage(s.phrase, s.written, busy, false, { does.edit(s.copy(written = it)) }, does::begin, { does.edit(s.copy(phrase = null, written = false)) }, does)
         else Ways(s, busy, does)
     }
 }
@@ -86,7 +86,7 @@ private fun Ways(s: Start, busy: Boolean, does: Actions) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PhrasePage(s: Start, phrase: String, busy: Boolean, does: Actions) {
+fun PhrasePage(phrase: String, written: Boolean, busy: Boolean, again: Boolean, onWritten: (Boolean) -> Unit, onGo: () -> Unit, onBack: () -> Unit, does: Actions) {
     Secret()
     Text("Your recovery phrase", style = MaterialTheme.typography.headlineSmall)
     Text("Write these twelve words down and keep them somewhere safe. If you ever lose all your devices, they bring you back into your zones.")
@@ -101,15 +101,16 @@ private fun PhrasePage(s: Start, phrase: String, busy: Boolean, does: Actions) {
         }
     }
     Text("They are shown only now, and nobody can look them up for you. Whoever has them can take your place, so don't send them to anyone.", style = MaterialTheme.typography.bodyMedium)
-    Row(Modifier.fillMaxWidth().toggleable(s.written, role = Role.Checkbox) { does.edit(s.copy(written = it)) }.padding(vertical = 10.dp),
+    if (again) Text("The old ones go on working for whoever has them.", style = MaterialTheme.typography.bodyMedium)
+    Row(Modifier.fillMaxWidth().toggleable(written, role = Role.Checkbox, onValueChange = onWritten).padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Checkbox(s.written, null)
+        Checkbox(written, null)
         Text("I've written them down")
     }
-    Button(does::begin, Modifier.fillMaxWidth(), enabled = s.written && !busy) { Text("Continue") }
+    Button(onGo, Modifier.fillMaxWidth(), enabled = written && !busy) { Text("Continue") }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton({ does.copyPhrase(phrase) }) { Text("Copy") }
-        TextButton({ does.edit(s.copy(phrase = null, written = false)) }) { Text("Back") }
+        TextButton(onBack) { Text(if (again) "Cancel" else "Back") }
     }
 }
 

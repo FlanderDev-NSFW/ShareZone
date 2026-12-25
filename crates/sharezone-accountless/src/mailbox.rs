@@ -29,7 +29,7 @@ pub struct Mailbox {
     since: u64,
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::tls_config()).timeout(Duration::from_secs(20)).build().expect("plain client")
 }
 
@@ -53,7 +53,12 @@ fn derive(secret: &[u8], what: &str) -> Zeroizing<[u8; 32]> {
 
 impl Mailbox {
     pub fn new(server: &str, secret: &[u8]) -> Mailbox {
-        Mailbox { server: format!("{}{PREFIX}", server.trim_end_matches('/')), http: client(), sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
+        Self::with(client(), server, secret)
+    }
+
+    /// Several with the same client share their connections.
+    pub(crate) fn with(http: reqwest::Client, server: &str, secret: &[u8]) -> Mailbox {
+        Mailbox { server: format!("{}{PREFIX}", server.trim_end_matches('/')), http, sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
     }
 
     /// How far it was read, to go on from there with [`Mailbox::resume`].
@@ -90,7 +95,11 @@ impl Mailbox {
     pub async fn put(&self, message: &impl Serialize) -> Result<()> {
         let sealed = self.seal(message)?;
         let r = self.request(reqwest::Method::POST, 0, sealed).send().await?;
-        if r.status().is_success() { Ok(()) } else { Err(Error::Server(r.status().to_string())) }
+        match r.status() {
+            s if s.is_success() => Ok(()),
+            reqwest::StatusCode::INSUFFICIENT_STORAGE => Err(Error::Full),
+            s => Err(Error::Server(s.to_string())),
+        }
     }
 
     pub fn seal(&self, message: &impl Serialize) -> Result<Vec<u8>> {

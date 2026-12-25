@@ -76,6 +76,9 @@ pub(crate) struct ChannelState {
     pub there: BTreeSet<String>,
     pub reads: u32,
     pub mine: bool,
+    /// Since when this device has the key.
+    #[serde(default)]
+    pub at: i64,
 }
 
 pub struct Disk {
@@ -83,6 +86,9 @@ pub struct Disk {
     key: Zeroizing<[u8; 32]>,
     /// What was written last, to leave out what's still the same.
     written: Mutex<HashMap<(ZoneId, String), [u8; 32]>>,
+    /// Another version of the program had the file last. What that didn't understand in the
+    /// mailboxes it skipped, so they are read from the start once more.
+    updated: bool,
 }
 
 fn corrupt(_: impl std::fmt::Debug) -> Error {
@@ -136,7 +142,9 @@ impl Disk {
             }
         };
         let key = Zeroizing::new(<[u8; 32]>::try_from(key).map_err(corrupt)?);
-        Ok(Disk { c: Mutex::new(c), key, written: Default::default() })
+        let this = env!("CARGO_PKG_VERSION").as_bytes();
+        let updated = get("program")?.as_deref() != Some(this);
+        Ok(Disk { c: Mutex::new(c), key, written: Default::default(), updated })
     }
 
     fn c(&self) -> MutexGuard<'_, Connection> {
@@ -238,12 +246,21 @@ impl Disk {
         let mut q = c.prepare("SELECT key_id, state FROM channels WHERE zone = ?1")?;
         for row in q.query_map([&zone], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
             let (key, state) = row?;
-            let state = self.open_sealed(id, &key, &state)?;
+            let mut state: ChannelState = self.open_sealed(id, &key, &state)?;
+            if self.updated {
+                (state.run, state.since) = (String::new(), 0);
+            }
             channels.insert(key, state);
         }
         let mut z = Zone::restore(&server, DeviceKey::from_seed(&seed), log, secret.last, channels, texts("SELECT note FROM notes WHERE zone = ?1")?)?;
         z.push = secret.push;
         Ok(z)
+    }
+
+    /// All zones were loaded and saved again.
+    pub(crate) fn up_to_date(&self) -> Result<()> {
+        self.c().execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('program', ?1)", [env!("CARGO_PKG_VERSION").as_bytes()])?;
+        Ok(())
     }
 
     /// Forget a zone, keys included.

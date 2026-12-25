@@ -19,7 +19,7 @@ use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPast
 use ratatui::crossterm::execute;
 use serde_json::Value;
 use sharezone_accountless::{
-    hub::{Pairing, Phase, Prefs, Stage, Transfer, ZoneView, explain},
+    hub::{Pairing, Phase, Prefs, Stage, Transfer, WordsQuestion, ZoneView, explain},
     join::{Link, Purpose},
     phrase,
     zone::Person,
@@ -87,6 +87,7 @@ enum Then {
     Got,
     Shared,
     Took,
+    Words,
     Forgotten,
 }
 
@@ -105,8 +106,10 @@ enum Mode {
     Form(Form),
     Pick { title: String, items: Vec<(String, Act)>, sel: usize },
     Sure { text: String, act: Request, said: String },
-    /// The new recovery phrase, before anything is set up.
-    Phrase { words: String, name: String, device: String },
+    /// The new recovery phrase. With names: before anything is set up.
+    Phrase { words: String, names: Option<(String, String)> },
+    /// Whether that was the user; see [`State::words`].
+    Words(WordsQuestion),
     Pairing(u64),
     Question(u64),
 }
@@ -304,7 +307,7 @@ fn typed(k: &Kind) -> Form {
         Kind::New => ("I'm new here", "Only the people in your zones see these names.", &["Your name", "This device's name"]),
         Kind::Device => ("Another device of mine", "On your other device, open any zone and choose “Invite”, then “A device of mine”. All your zones come along.", &["Link", "This device's name"]),
         Kind::Lost => ("I lost my devices", "You need your recovery phrase, and a link from anyone in your zone: “Invite”, then “Someone who lost their devices”.", &["Your name", "This device's name", "Recovery phrase", "Link"]),
-        Kind::Zone => ("New zone", "The server passes messages on. It can't read them.", &["Name", "Server"]),
+        Kind::Zone => ("New zone", "The server passes messages on, and can't read them. You or someone you know runs it. How to set one up: github.com/FlanderDev-NSFW/ShareZone", &["Name", "Server"]),
         Kind::Link => ("Open a link", "From someone's invitation, or from another device of yours.", &["Link"]),
         Kind::Words(_) => ("Your recovery phrase", "This link brings back someone who lost their devices. It needs the twelve words, too.", &["Recovery phrase"]),
         Kind::Folder(_) => ("Watch a folder", "Files added from now on are shared, once they haven't changed for two minutes. Files that are there already are not.", &["Folder"]),
@@ -441,6 +444,10 @@ impl App {
                 Ok(Given { shared: 0, .. }) => self.info("It's shared there already."),
                 _ => self.info("Shared."),
             },
+            Then::Words => match serde_json::from_value::<Vec<String>>(v) {
+                Ok(failed) if !failed.is_empty() => self.error(format!("It works in your other zones, but not in: {}. Try again.", clean(&failed.join(", ")))),
+                _ => self.info("It works in all your zones now. Your other devices ask whether it was you: say yes there."),
+            },
             Then::Forgotten if v == Value::Bool(false) => {
                 let text = "This device has left your zones, but the others can't be told while the server can't be reached. Better try again later: otherwise they go on seeing this device until someone removes it. Forget everything anyway?";
                 self.mode = Mode::Sure { text: text.into(), act: Request::Forget { anyway: true }, said: String::new() };
@@ -564,15 +571,35 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Esc => self.mode = Mode::Normal,
                 _ => {}
             },
-            Mode::Phrase { words, name, device } => match key.code {
+            Mode::Phrase { words, names } => match key.code {
                 KeyCode::Char('y') => {
-                    let r = Request::Setup { name: name.clone(), device: device.clone(), words: std::mem::take(words) };
+                    let words = std::mem::take(words);
+                    let act = match names.take() {
+                        Some((name, device)) => Act::Call(Request::Setup { name, device, words }, say("Welcome. Make a zone (n), or open a link that someone sent you (l).")),
+                        None => Act::Call(Request::NewWords(words), Then::Words),
+                    };
                     self.mode = Mode::Normal;
-                    return self.act(Act::Call(r, say("Welcome. Make a zone (n), or open a link that someone sent you (l).")));
+                    return self.act(act);
                 }
-                KeyCode::Esc => self.welcome(),
+                KeyCode::Esc if names.is_some() => self.welcome(),
+                KeyCode::Esc => self.mode = Mode::Normal,
                 _ => {}
             },
+            Mode::Words(q) => {
+                let id = q.id.clone();
+                let yes = match key.code {
+                    KeyCode::Char('y') => true,
+                    KeyCode::Char('n') => false,
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        return None;
+                    }
+                    _ => return None,
+                };
+                self.mode = Mode::Normal;
+                let said = if yes { "It's used from now on." } else { "It doesn't work, and the device that made it is no longer in these zones." };
+                return self.act(Act::Call(Request::AnswerWords { id, yes }, say(said)));
+            }
             Mode::Question(id) => {
                 let id = *id;
                 let yes = match key.code {
@@ -697,7 +724,7 @@ impl App {
         let change = |zone, change| (Request::Change { zone, change }, say("Changed."));
         let r = match kind {
             Kind::New => {
-                self.mode = Mode::Phrase { words: phrase::new().to_string(), name: v[0].clone(), device: v[1].clone() };
+                self.mode = Mode::Phrase { words: phrase::new().to_string(), names: Some((v[0].clone(), v[1].clone())) };
                 self.said = Default::default();
                 return None;
             }
@@ -749,7 +776,7 @@ impl App {
 
     /// The questions of others come first, then invitations.
     fn attend(&mut self) {
-        let next = self.questions().next().map(|t| Mode::Question(t.id)).or_else(|| self.opened().next().or(self.unfinished().next()).map(|p| Mode::Pairing(p.id)));
+        let next = self.questions().next().map(|t| Mode::Question(t.id)).or_else(|| self.st.words.first().cloned().map(Mode::Words)).or_else(|| self.opened().next().or(self.unfinished().next()).map(|p| Mode::Pairing(p.id)));
         if let Some(m) = next {
             if let Mode::Pairing(id) = m {
                 self.known.insert(id);
@@ -794,7 +821,7 @@ impl App {
                     FILES => self.files.len(),
                     PEOPLE => self.rows().len(),
                     FOLDERS => self.st.folders.len(),
-                    SETTINGS => 5,
+                    SETTINGS => 6,
                     _ => 0,
                 };
                 let at = if self.tab == ZONES { &mut self.zone } else { &mut self.sel[self.tab] };
@@ -981,6 +1008,11 @@ impl App {
             1 => self.act(set(Prefs { strip_gps: !p.strip_gps, ..p })),
             2 => self.act(set(Prefs { relay_only: !p.relay_only, ..p })),
             3 => self.act(Act::Form(Kind::Server)),
+            4 if self.st.me.is_none() => None,
+            4 => {
+                self.mode = Mode::Phrase { words: phrase::new().to_string(), names: None };
+                None
+            }
             _ => self.act(Act::Sure(forget_text(&self.st), Request::Forget { anyway: false }, String::new())),
         }
     }

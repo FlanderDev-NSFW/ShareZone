@@ -120,6 +120,20 @@ pub enum Event {
     Compare { who: String, zone: String },
     /// This device is no longer in a zone, and it wasn't this device's user who left.
     Removed { zone: String },
+    /// Another device of the user made new recovery words, see [`Hub::words_questions`].
+    NewWords { made_on: String },
+    /// This device's data is in use elsewhere, too, so here it goes on as another device.
+    Copied { zone: String },
+}
+
+/// Were the recovery words that another device made really the user's?
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordsQuestion {
+    pub id: String,
+    /// Names of the devices.
+    pub made_on: String,
+    /// Names of the zones.
+    pub zones: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +210,10 @@ pub struct ZoneView {
     pub here: HashSet<DeviceId>,
     pub last_contact: Option<i64>,
     pub problem: Option<String>,
+    /// What doesn't work although the server answers, for the user.
+    pub notice: Option<String>,
+    /// The user's recovery words are known not to bring them back into this zone. New ones do.
+    pub words_missing: bool,
 }
 
 impl ZoneView {
@@ -222,6 +240,7 @@ impl ZoneView {
 
 struct Open {
     on: Arc<Online>,
+    words_missing: AtomicBool,
     live: Mutex<Option<Live>>,
     pull: Notify,
     tasks: Mutex<JoinSet<()>>,
@@ -248,6 +267,8 @@ pub struct Hub {
     publishing: tokio::sync::Mutex<()>,
     /// Other zones that a new device of one's own is still being let into.
     linking: watch::Sender<usize>,
+    /// Questions about recovery words that the user was told of.
+    told_words: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -271,6 +292,17 @@ pub fn explain(e: &Error) -> String {
         Error::Invalid(why) if why.contains("recovery phrase") => format!("{}{}.", why[..1].to_uppercase(), &why[1..]),
         Error::Transfer(why) => why.clone(),
         e => e.to_string(),
+    }
+}
+
+/// What was changed is written down, and the others are told later.
+fn told(r: Result<()>) -> Result<()> {
+    match r {
+        Err(e @ (Error::Server(_) | Error::Full)) => {
+            tracing::info!("the others hear of a change later: {e}");
+            Ok(())
+        }
+        r => r,
     }
 }
 
@@ -341,6 +373,7 @@ impl Hub {
             events,
             publishing: Default::default(),
             linking: watch::Sender::new(0),
+            told_words: Default::default(),
         });
         stored(hub.store.prune())?;
         hub.open_zones().await?;
@@ -355,6 +388,9 @@ impl Hub {
                 tracing::error!("a zone can't be opened: {e}");
                 lock(&self.broken).push((id, e.to_string()));
             }
+        }
+        if lock(&self.broken).is_empty() {
+            self.disk.up_to_date()?;
         }
         self.bump();
         Ok(())
@@ -404,6 +440,80 @@ impl Hub {
     /// Whether the phrase was typed since the program started, so that it needn't be again.
     pub fn knows_phrase(&self) -> bool {
         lock(&self.secret).is_some()
+    }
+
+    /// New recovery words, for all zones that this device is in. The old ones aren't taken back:
+    /// whoever has them can still use them. The user's other devices ask whether it's all right.
+    /// Returns the names of zones where it didn't work.
+    pub async fn new_words(self: &Arc<Self>, words: &str) -> Result<Vec<String>> {
+        let key = phrase::key(words)?;
+        let me = self.me().ok_or(Error::Invalid("a name is missing"))?;
+        let id = key.id();
+        self.set_me(Me { phrase: id.clone(), ..me })?;
+        *lock(&self.secret) = Some(key);
+        Ok(self.use_words(&id).await)
+    }
+
+    /// Have the words with this public key work in all zones. Returns where it didn't.
+    async fn use_words(self: &Arc<Self>, phrase: &str) -> Vec<String> {
+        let mut failed = vec![];
+        for o in self.all().into_iter().filter(|o| o.on.is_in()) {
+            if o.on.words_hold(phrase, None).await != Some(true)
+                && let Err(e) = told(o.on.change(|z| z.make_words(phrase)).await)
+            {
+                tracing::warn!("new recovery words for a zone: {e}");
+                failed.push(o.on.settings().name);
+            }
+            self.look_at_words(&o).await;
+        }
+        self.bump();
+        failed
+    }
+
+    /// Recovery words that other devices of the user made. Those for several zones are one
+    /// question.
+    pub fn words_questions(&self) -> Vec<WordsQuestion> {
+        let mut all: BTreeMap<String, WordsQuestion> = BTreeMap::new();
+        for o in self.all().into_iter().filter(|o| o.on.is_in()) {
+            for w in o.on.new_words() {
+                let id = w.phrase.unwrap_or(w.key);
+                let q = all.entry(id.clone()).or_insert(WordsQuestion { id, made_on: w.made_on, zones: vec![] });
+                q.zones.push(o.on.settings().name);
+            }
+        }
+        all.into_values().collect()
+    }
+
+    /// `yes`: they are used from now on, also for other zones. No: they are gone, and the devices
+    /// that made them, too.
+    pub async fn answer_words(self: &Arc<Self>, id: &str, yes: bool) -> Result<()> {
+        // Those for the other zones may just be arriving.
+        let _ = self.sync().await;
+        let mut phrase = None;
+        for o in self.all().into_iter().filter(|o| o.on.is_in()) {
+            for w in o.on.new_words().into_iter().filter(|w| w.phrase.as_deref().unwrap_or(&w.key) == id) {
+                told(o.on.change(|z| if yes { z.agree_to_words(&w.key) } else { z.refuse_words(&w.key) }).await)?;
+                phrase = w.phrase;
+            }
+        }
+        if let (true, Some(p), Some(me)) = (yes, phrase, self.me()) {
+            if me.phrase != p {
+                self.set_me(Me { phrase: p.clone(), ..me })?;
+                lock(&self.secret).take();
+            }
+            self.use_words(&p).await;
+        }
+        self.bump();
+        Ok(())
+    }
+
+    async fn look_at_words(&self, o: &Open) {
+        let secret = lock(&self.secret).as_ref().map(|k| DeviceKey::from_seed(&k.seed()));
+        let Some(me) = self.me() else { return };
+        let missing = o.on.is_in() && o.on.words_hold(&me.phrase, secret.as_ref()).await == Some(false);
+        if o.words_missing.swap(missing, Relaxed) != missing {
+            self.bump();
+        }
     }
 
     pub fn prefs(&self) -> Prefs {
@@ -460,6 +570,8 @@ impl Hub {
             here: on.here(),
             last_contact,
             problem,
+            notice: on.notice(),
+            words_missing: o.words_missing.load(Relaxed),
         }
     }
 
@@ -521,7 +633,7 @@ impl Hub {
         let relay_url = relay_of(&z.server);
         let cfg = Config { relay_only: self.prefs().relay_only && relay_url.is_some(), relay_url, download_dir: self.platform.downloads.clone(), rules, disk: Some(self.disk.clone()), open: self.platform.open.clone() };
         let (on, asks) = Online::start(z, cfg).await?;
-        let o = Arc::new(Open { live: Mutex::new(self.awake.load(Relaxed).then(|| on.live())), on, pull: Notify::new(), tasks: Default::default() });
+        let o = Arc::new(Open { words_missing: AtomicBool::new(false), live: Mutex::new(self.awake.load(Relaxed).then(|| on.live())), on, pull: Notify::new(), tasks: Default::default() });
         {
             let mut t = lock(&o.tasks);
             t.spawn(answer(Arc::downgrade(self), o.on.zone_id(), asks));
@@ -587,11 +699,7 @@ impl Hub {
     /// same device.
     pub async fn set_push(&self, zone: &ZoneId, push: Option<Push>) -> Result<()> {
         let o = self.open_one(zone)?;
-        match o.on.set_push(push).await {
-            // Told with the next contact.
-            Err(Error::Server(_)) => Ok(()),
-            r => r,
-        }
+        told(o.on.set_push(push).await)
     }
 
     /// Something came in at a push address. Is it someone who wants this device to
@@ -611,13 +719,7 @@ impl Hub {
     /// Change something in a zone; the others hear of it at once, or as soon as they can.
     async fn change(&self, zone: &ZoneId, f: impl FnOnce(&mut Zone) -> Result<()>) -> Result<()> {
         let o = self.open_one(zone)?;
-        match o.on.change(f).await {
-            Err(Error::Server(e)) => {
-                tracing::info!("a change waits for the server: {e}");
-                Ok(())
-            }
-            r => r,
-        }
+        told(o.on.change(f).await)
     }
 
     pub async fn change_settings(&self, zone: &ZoneId, f: impl FnOnce(&mut Settings)) -> Result<()> {
@@ -643,7 +745,7 @@ impl Hub {
         match o.on.change(|z| z.leave()).await {
             Ok(()) => self.forget(zone).await,
             // `follow` does the rest as soon as the server answers.
-            Err(Error::Server(_)) => {
+            Err(Error::Server(_) | Error::Full) => {
                 self.bump();
                 Ok(())
             }
@@ -726,11 +828,6 @@ impl Hub {
         if !self.view(o).can_share() {
             return Ok(0);
         }
-        // The server being away doesn't matter: what's written down is told later.
-        let told = |r: Result<()>| match r {
-            Err(Error::Server(_)) => Ok(()),
-            r => r,
-        };
         for (entry, path) in on.mine() {
             if let Some(now) = stored(self.store.own_file(&entry))?.map(PathBuf::from).filter(|now| *now != path) {
                 on.moved(&entry, &now)?;
@@ -779,7 +876,7 @@ impl Hub {
         let mine = |o: &Arc<Open>| o.on.files().into_iter().filter(|f| f.device == *o.on.device()).map(|f| f.entry).collect::<Vec<_>>();
         let listed: HashSet<EntryId> = self.all().iter().flat_map(mine).collect();
         let copies = stored(self.store.shared_copies())?;
-        let needed = |(entry, state): &(EntryId, String)| state == "pending" || state == "published" && listed.contains(entry);
+        let needed = |(entry, state): &(EntryId, String)| state == "pending" || state == "theirs" || state == "published" && listed.contains(entry);
         Ok(copies.into_iter().filter(|(.., p)| !p.iter().any(needed)).map(|(id, path, _)| (id, path.into())).collect())
     }
 
@@ -1066,6 +1163,35 @@ impl Hub {
         if self.disk.zones()?.contains(zone) { self.forget(zone).await } else { Ok(()) }
     }
 
+    /// The data of this device was copied, and the other one keeps the keys.
+    fn split(self: &Arc<Self>, zone: ZoneId) {
+        let Some(o) = ({
+            let mut z = lock(&self.zones);
+            z.iter().position(|o| o.on.zone_id() == zone).map(|i| z.remove(i))
+        }) else {
+            return;
+        };
+        self.stop_all(|t| t.zone == zone);
+        let hub = self.clone();
+        // On its own: this ends the task that it was called from.
+        tokio::spawn(async move {
+            lock(&o.tasks).abort_all();
+            lock(&o.live).take();
+            let r = async {
+                o.on.split_off().await?;
+                stored(hub.store.disown_publications(&zone))
+            };
+            match r.await {
+                Ok(()) => drop(hub.events.send(Event::Copied { zone: o.on.settings().name })),
+                Err(e) => tracing::error!("a copied zone can't go on with keys of its own: {e}"),
+            }
+            if let Err(e) = async { hub.bring_up(hub.disk.load(&zone)?).await }.await {
+                lock(&hub.broken).push((zone, e.to_string()));
+            }
+            hub.bump();
+        });
+    }
+
     // ------------------------------------------------------------ in the background
 
     async fn after_change(self: &Arc<Self>, o: &Arc<Open>) {
@@ -1088,6 +1214,15 @@ impl Hub {
                 let _ = self.events.send(Event::Removed { zone: on.settings().name });
             }
             return;
+        }
+        if on.copied() {
+            return self.split(zone);
+        }
+        self.look_at_words(o).await;
+        for q in self.words_questions() {
+            if lock(&self.told_words).insert(q.id) {
+                let _ = self.events.send(Event::NewWords { made_on: q.made_on });
+            }
         }
         o.pull.notify_one();
         let missing: Vec<String> = on.files().into_iter().filter_map(|f| f.preview).filter(|h| on.preview(h).is_none()).collect::<HashSet<_>>().into_iter().collect();

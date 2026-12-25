@@ -213,14 +213,17 @@ impl ShareZone {
         let _ = self.progress.lock().await.changed().await;
     }
 
-    /// The name of a zone that this phone or its user was removed from. Everything else that
-    /// happens is in [`ShareZone::transfers`] and [`ShareZone::pairings`].
-    pub async fn wait_removed(&self) -> Option<String> {
+    /// Something the user should be told. Everything else that happens is in
+    /// [`ShareZone::transfers`] and [`ShareZone::pairings`].
+    pub async fn wait_event(&self) -> Option<Happened> {
         let mut events = self.events.lock().await;
         loop {
-            if let hub::Event::Removed { zone } = events.recv().await? {
-                return Some(zone);
-            }
+            return Some(match events.recv().await? {
+                hub::Event::Removed { zone } => Happened::Removed { zone },
+                hub::Event::NewWords { made_on } => Happened::NewPhrase { made_on },
+                hub::Event::Copied { zone } => Happened::Copied { zone },
+                hub::Event::Question { .. } | hub::Event::Compare { .. } => continue,
+            });
         }
     }
 
@@ -238,6 +241,20 @@ impl ShareZone {
     /// Whether the phrase was typed since the app started, so that it needn't be again.
     pub fn knows_phrase(&self) -> bool {
         self.hub.knows_phrase()
+    }
+
+    /// Another recovery phrase, for all zones. Returns the names of those where it didn't work.
+    pub async fn renew_phrase(&self, words: String) -> Result<Vec<String>> {
+        Ok(self.hub.new_words(&words).await?)
+    }
+
+    /// Recovery phrases that were made on other devices of this user. Was it them?
+    pub fn phrase_questions(&self) -> Vec<PhraseQuestion> {
+        self.hub.words_questions().into_iter().map(|q| PhraseQuestion { id: q.id, made_on: q.made_on, zones: q.zones }).collect()
+    }
+
+    pub async fn answer_phrase(&self, id: String, yes: bool) -> Result<()> {
+        Ok(self.hub.answer_words(&id, yes).await?)
     }
 
     pub fn prefs(&self) -> PrefsRecord {
@@ -557,6 +574,8 @@ impl ShareZone {
             leaving: z.leaving,
             last_contact: z.last_contact,
             problem: z.problem,
+            notice: z.notice,
+            phrase_missing: z.words_missing,
         }
     }
 }

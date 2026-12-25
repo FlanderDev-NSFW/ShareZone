@@ -71,7 +71,8 @@ impl App {
                 let text = format!("{} wants {}.", clean(&t.who), clean(&t.name));
                 popup_text(f, " Someone wants a file ", vec![Line::from(text), Line::default(), bold("y send it · n decline · Esc later")]);
             }
-            Mode::Phrase { words, .. } => {
+            Mode::Words(q) => popup_text(f, " New recovery phrase ", vec![Line::from(text::words_question(q)), Line::from("If not, someone has that device: it is removed from these zones."), Line::default(), bold("y it was me · n it wasn't · Esc later")]),
+            Mode::Phrase { words, names } => {
                 let words: Vec<&str> = words.split(' ').collect();
                 let mut lines = vec![Line::from("Write these twelve words down and keep them somewhere safe. If you ever lose all your devices, they bring you back into your zones."), Line::default()];
                 for (i, row) in words.chunks(3).enumerate() {
@@ -80,6 +81,9 @@ impl App {
                 }
                 lines.push(Line::default());
                 lines.push(Line::from("They are shown only now, and nobody can look them up for you. Whoever has them can take your place."));
+                if names.is_none() {
+                    lines.push(Line::from("The old ones go on working for whoever has them."));
+                }
                 lines.push(Line::default());
                 lines.push(bold("y I've written them down · Esc back"));
                 popup_text(f, " Your recovery phrase ", lines);
@@ -92,6 +96,9 @@ impl App {
         let first = self.questions().next();
         if let Some(t) = first {
             return Some(format!(" {} wants {}: press ! to answer", clean(&t.who), clean(&t.name)));
+        }
+        if !self.st.words.is_empty() {
+            return Some(" A new recovery phrase was made on another device: press ! to answer".into());
         }
         if self.opened().next().is_some() {
             return Some(" Someone opened your link: press ! to compare the number".into());
@@ -130,6 +137,7 @@ impl App {
             let away = z.problem.is_some() && z.is_in;
             let state = if z.is_in { format!(" · {}", text::server_state(z)) } else { String::new() };
             lines.push(Line::from(vec![Span::from(format!("“{}”", clean(&z.settings.name))).bold(), Span::from(format!(" {}{state}", text::standing(z))).fg(if away { WARN } else { Color::Reset })]));
+            lines.extend(text::warnings(z).into_iter().map(|w| Line::from(format!("  {w}")).fg(WARN)));
         }
         lines.extend(st.broken.iter().map(|(_, why)| Line::from(format!("A zone can't be opened: {why}")).fg(BAD)));
         if st.zones.is_empty() && st.me.is_some() {
@@ -173,6 +181,7 @@ impl App {
                 lines.push(Line::from(format!("{active} of the others active now")));
             }
             lines.push(Line::from(text::server_state(z)).fg(if z.problem.is_some() { WARN } else { Color::Reset }));
+            lines.extend(text::warnings(z).into_iter().map(|w| Line::from(w).fg(WARN)));
             lines.push(Line::default());
             lines.push(Line::from(format!("Files stay listed for {}.", text::days(z.settings.days))));
             if z.settings.strip_gps {
@@ -268,7 +277,8 @@ impl App {
             two("When another device wants a file from here", text::policy(p.policy).to_string()),
             two(&format!("Take location data out of photos: {}", on_off(p.strip_gps)), "for photos shared from now on".into()),
             two(&format!("Hide this machine's IP address from others: {}", on_off(p.relay_only)), "slower: everything goes through the server, still encrypted".into()),
-            two("Server for new zones", clean(&self.st.server)),
+            two("Server for new zones", if self.st.server.is_empty() { "none yet: you or someone you know runs it".into() } else { clean(&self.st.server) }),
+            two("New recovery phrase…", "if you lost the old one".into()),
             two("Forget everything…", "leave all zones with this device and delete everything about them here".into()),
         ];
         f.render_stateful_widget(list(items, " Settings of this device ".into()), area, &mut ListState::default().with_selected(Some(self.sel[SETTINGS])));

@@ -245,6 +245,9 @@ fn a_service_and_someone_else() {
         assert_eq!(std::fs::metadata(anna.path(p)).unwrap().permissions().mode() & 0o777, mode, "{p}");
     }
     anna.setup("Anna");
+    // There's no server that would be right for everyone.
+    assert!(anna.fails(&["zones", "create", "Home"]).contains("Which server?"));
+    assert!(anna.run(&["settings"]).contains("server: none yet"));
     anna.run(&["zones", "create", "Home", "--server", &server.url()]);
     assert!(anna.run(&["zones"]).contains("Home · owner · only you"));
     assert!(anna.fails(&["setup", "--name", "Someone"]).contains("already"));
@@ -376,9 +379,18 @@ fn my_devices_and_losing_them() {
     anna.stop_service();
     assert!(laptop.fails(&["remove", "Home", "--device", "laptop", "--yes"]).contains("no other device"));
 
+    // The paper with the words is lost, so she makes new ones.
+    let shown = laptop.run(&["phrase", "new"]);
+    let new_phrase = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(new_phrase.split(' ').count() == 12 && new_phrase != phrase, "{shown}");
+    anna.until(&["phrase"], "made on your device “laptop”, for “Home”, “Work”");
+    assert!(anna.run(&["phrase", "accept"]).contains("Accepted"));
+    assert!(anna.fails(&["phrase", "accept"]).contains("no new recovery phrase"));
+    bob.run(&["sync"]);
+
     // All lost. Bob is still there, and Anna has her twelve words.
     let new = Box_::new();
-    bring(&bob, "Home", "recover", &new, &["--name", "Anna", "--device", "new"], Some(&phrase));
+    bring(&bob, "Home", "recover", &new, &["--name", "Anna", "--device", "new"], Some(&new_phrase));
     let people = new.run(&["people"]);
     assert!(people.contains("Home · owner") && people.contains("new (this device)") && !people.contains("laptop"), "{people}");
     laptop.until(&["zones"], "Home · you're no longer in it");

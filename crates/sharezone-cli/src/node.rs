@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 
-use crate::paths::{DEFAULT_SERVER, Paths};
+use crate::paths::Paths;
 use crate::scan;
 use crate::wire::{self, Folder, Given, Greeting, Request, State};
 
@@ -159,6 +159,8 @@ impl Node {
                         Event::Question { .. } => {}
                         Event::Compare { .. } => tracing::info!("someone opened an invitation; it needs `sharezone-cli confirm`"),
                         Event::Removed { .. } => tracing::warn!("this device was removed from a zone"),
+                        Event::NewWords { .. } => tracing::warn!("another device of yours made new recovery words; was that you? Answer with `sharezone-cli phrase`"),
+                        Event::Copied { .. } => tracing::warn!("ShareZone's data from here is also in use on another device; in one of your zones, this one is a device of its own now, marked as a copy"),
                     },
                     Ok(()) = news.changed() => {}
                     Ok(()) = progress.changed() => {}
@@ -241,10 +243,11 @@ impl Node {
             zones,
             broken: hub.broken(),
             prefs: hub.prefs(),
-            server: if kept.server.is_empty() { DEFAULT_SERVER.into() } else { kept.server },
+            server: kept.server,
             folders: kept.folders,
             pairings: hub.pairings(),
             transfers: hub.transfers(),
+            words: hub.words_questions(),
             received: self.paths.received(),
         }
     }
@@ -273,6 +276,8 @@ impl Node {
                 }
                 ok(hub.introduce(&name, &device, &words).map_err(say)?)
             }
+            Request::NewWords(words) => ok(hub.new_words(&words).await.map_err(say)?),
+            Request::AnswerWords { id, yes } => ok(hub.answer_words(&id, yes).await.map_err(say)?),
             Request::Join { link, device, words } => {
                 let parsed: Link = link.parse().map_err(say)?;
                 let id = hub.join(&link, device.as_deref(), words.as_deref()).await.map_err(say)?;
@@ -298,6 +303,9 @@ impl Node {
             Request::Cancel(id) => ok(hub.cancel_pairing(id)),
             Request::Linked => ok(hub.linked(Duration::from_secs(60)).await),
             Request::Create { name, server } => {
+                if server.trim().is_empty() {
+                    return Err("Which server? It passes messages on, and you or someone you know runs it.".into());
+                }
                 let server = hub::server_url(&server);
                 let id = hub.create(&server, &name).await.map_err(say)?;
                 self.keep(|k| k.server = server)?;

@@ -199,6 +199,8 @@ async fn only_with_the_key_to_the_mailbox() {
             match ws.next().await {
                 Some(Ok(Message::Text(t))) if t.as_str() == WATCHING => return Some(ws),
                 Some(Ok(Message::Ping(_))) => {}
+                // The names of those that aren't empty.
+                Some(Ok(Message::Text(_))) => {}
                 _ => return None,
             }
         }
@@ -221,5 +223,6 @@ async fn only_with_the_key_to_the_mailbox() {
     while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
         heard.extend(m.is_text().then(|| m.to_text().unwrap().to_string()));
     }
-    assert_eq!(heard, [NEWS]);
+    // And which mailbox it is.
+    assert_eq!(heard, [format!(r#"{{"in":["{}"]}}"#, mine.address()), NEWS.into()]);
 }

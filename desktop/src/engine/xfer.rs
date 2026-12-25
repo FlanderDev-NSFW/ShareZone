@@ -33,6 +33,8 @@ fn tell(e: &Arc<Engine>, ev: Event) {
             platform::notify(&format!("{who} opened your link"), &format!("Open ShareZone to compare the code and let them into “{zone}”."))
         }
         Event::Removed { zone } => platform::notify("You're no longer in a zone", &format!("Someone removed you or this computer from “{zone}”.")),
+        Event::NewWords { made_on } => platform::notify("New recovery words", &format!("They were made on your device “{made_on}”. Open ShareZone to say whether that was you.")),
+        Event::Copied { zone } => platform::notify("Copied to another device", &format!("ShareZone's data from here is also in use on another device. In “{zone}”, this one is a device of its own now, marked as a copy.")),
     }
 }
 

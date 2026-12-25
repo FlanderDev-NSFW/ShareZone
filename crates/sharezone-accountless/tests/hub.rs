@@ -403,3 +403,134 @@ async fn out_of_all_zones() {
     until("Bob being gone", || bobs(&anna.hub).is_none().then_some(())).await;
     bob.hub.leave_all().await.unwrap();
 }
+
+fn copy(from: &Path, to: &Path) {
+    for f in std::fs::read_dir(from).unwrap().map(|f| f.unwrap()).filter(|f| f.path().is_file()) {
+        std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+    }
+}
+
+fn devices_of(h: &Hub, zone: &ZoneId, who: &str) -> Vec<String> {
+    let mut v: Vec<String> = h.zone(zone).unwrap().people.iter().find(|p| p.name == who).map(|p| p.devices.values().cloned().collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The paper with the words is lost, but there are still devices.
+#[tokio::test]
+async fn new_recovery_words() {
+    let h = host().await;
+    let (mut anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    let work = anna.hub.create(&h.url, "Work").await.unwrap();
+    bring(&anna.hub, home, Kind::Person(ZoneRole::Member), &bob.hub, None).await;
+    bring(&anna.hub, work, Kind::Person(ZoneRole::Member), &bob.hub, None).await;
+    let laptop = open(tempfile::tempdir().unwrap()).await;
+    bring(&anna.hub, home, Kind::Device, &laptop.hub, Some("Laptop")).await;
+    until("both zones", || (laptop.hub.zones().len() == 2).then_some(())).await;
+    assert!(!anna.hub.zone(&home).unwrap().words_missing);
+
+    let new = words::new();
+    assert_eq!(laptop.hub.new_words(&new).await.unwrap(), Vec::<String>::new());
+    assert!(laptop.hub.knows_phrase() && laptop.hub.words_questions().is_empty());
+    // One question on the other device, for both zones.
+    let q = until("the question", || anna.hub.words_questions().into_iter().find(|q| q.zones.len() == 2)).await;
+    assert_eq!((anna.hub.words_questions().len(), q.made_on.as_str()), (1, "Laptop"));
+    assert_eq!(anna.events.try_recv().map(|e| matches!(e, Event::Compare { .. })), Ok(true));
+    let told = until("being told", || std::iter::from_fn(|| anna.events.try_recv().ok()).find(|e| matches!(e, Event::NewWords { .. }))).await;
+    assert_eq!(told, Event::NewWords { made_on: "Laptop".into() });
+    anna.hub.answer_words(&q.id, true).await.unwrap();
+    assert!(anna.hub.words_questions().is_empty());
+    assert_eq!(anna.hub.me().unwrap().phrase, laptop.hub.me().unwrap().phrase);
+    drop((anna, laptop));
+
+    let back = open(tempfile::tempdir().unwrap()).await;
+    back.hub.introduce("Anna", "New phone", &new).unwrap();
+    bring(&bob.hub, home, Kind::Recover, &back.hub, None).await;
+    bring(&bob.hub, work, Kind::Recover, &back.hub, None).await;
+    assert!(back.hub.zone(&home).unwrap().owner());
+    until("Bob seeing it", || (devices_of(&bob.hub, &home, "Anna") == ["New phone"]).then_some(())).await;
+    until("the words being fine", || (!back.hub.zone(&home)?.words_missing).then_some(())).await;
+    assert!(back.hub.words_questions().is_empty());
+}
+
+/// It wasn't the user, but someone who has their phone.
+#[tokio::test]
+async fn words_that_a_thief_made() {
+    let h = host().await;
+    let (anna, old) = device("Anna").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    let phone = open(tempfile::tempdir().unwrap()).await;
+    bring(&anna.hub, home, Kind::Device, &phone.hub, Some("Phone")).await;
+    let (bob, _) = device("Bob").await;
+    bring(&anna.hub, home, Kind::Person(ZoneRole::Viewer), &bob.hub, None).await;
+    let thiefs = words::new();
+    phone.hub.new_words(&thiefs).await.unwrap();
+    let q = until("the question", || anna.hub.words_questions().pop()).await;
+    anna.hub.answer_words(&q.id, false).await.unwrap();
+    assert!(anna.hub.words_questions().is_empty());
+    assert_eq!(devices_of(&anna.hub, &home, "Anna"), ["Anna's computer"]);
+    until("the phone being out", || (!phone.hub.zone(&home)?.is_in).then_some(())).await;
+    until("Bob knowing it", || (devices_of(&bob.hub, &home, "Anna").len() == 1).then_some(())).await;
+    // The thief's words are of no use, the old ones still are. But not on Anna's own invitation:
+    // that would take out the device it came from.
+    for (by, w, ok) in [(&bob, thiefs.to_string(), false), (&anna, old.clone(), false), (&bob, old, true)] {
+        let back = open(tempfile::tempdir().unwrap()).await;
+        back.hub.introduce("Anna", "New phone", &w).unwrap();
+        let i = by.hub.invite(home, Kind::Recover, DEVICE_VALID).await.unwrap();
+        let j = back.hub.join(&pairing(&by.hub, i).link, None, None).await.unwrap();
+        tokio::join!(code(&by.hub, i), code(&back.hub, j));
+        by.hub.confirm_pairing(i);
+        let came = until("the end", || match pairing(&back.hub, j).stage {
+            Stage::Failed(_) => Some(false),
+            Stage::Done(_) => Some(true),
+            _ => None,
+        });
+        assert_eq!(came.await, ok);
+    }
+}
+
+/// The user copied the program's data to a new computer, and uses both.
+#[tokio::test]
+async fn a_copied_folder() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    bob.hub.set_prefs(Prefs { policy: RequestPolicy::AlwaysAuto, ..Default::default() }).await.unwrap();
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    bring(&anna.hub, home, Kind::Person(ZoneRole::Member), &bob.hub, None).await;
+    share(&bob, "before.txt", b"before");
+    bob.hub.publish().await.unwrap();
+    sees(&anna.hub, &home, "before.txt").await;
+    let Device { hub, dir, .. } = bob;
+    hub.shut_down().await;
+    drop(hub);
+    let other = tempfile::tempdir().unwrap();
+    copy(dir.path(), other.path());
+    let (mut one, mut two) = (open(dir).await, open(other).await);
+    let mut names = until("two devices", || Some(devices_of(&anna.hub, &home, "Bob")).filter(|d| d.len() == 2)).await;
+    names.sort();
+    assert_eq!(names, ["Bob's computer", "Bob's computer (copy)"]);
+    until("both being here", || (anna.hub.zone(&home)?.here.len() == 3).then_some(())).await;
+    // Exactly one of them went, and each works on its own.
+    let mut copied = 0;
+    for d in [&mut one, &mut two] {
+        copied += std::iter::from_fn(|| d.events.try_recv().ok()).filter(|e| *e == Event::Copied { zone: "Home".into() }).count();
+        until("being back", || d.hub.zone(&home)?.is_in.then_some(())).await;
+    }
+    assert_eq!(copied, 1);
+    for (d, name) in [(&one, "one.txt"), (&two, "two.txt")] {
+        share(d, name, name.as_bytes());
+        d.hub.publish().await.unwrap();
+        let f = sees(&anna.hub, &home, name).await;
+        assert_eq!(read(&anna.hub.download(home, f.entry).await.unwrap()), name.as_bytes());
+    }
+    // Still there, once, from whoever kept the keys.
+    let before: Vec<Shared> = anna.hub.files(&home).into_iter().filter(|f| f.meta.name == "before.txt").collect();
+    assert_eq!(before.len(), 1);
+    assert_eq!(read(&anna.hub.download(home, before[0].entry).await.unwrap()), b"before");
+    // It stays that way.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(devices_of(&anna.hub, &home, "Bob").len(), 2);
+}

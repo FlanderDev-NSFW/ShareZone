@@ -137,10 +137,32 @@ pub struct ZoneRecord {
     pub owner: bool,
     pub last_contact: Option<i64>,
     pub problem: Option<String>,
+    /// What doesn't work although the server answers.
+    pub notice: Option<String>,
+    /// The recovery phrase doesn't bring this user back into this zone.
+    pub phrase_missing: bool,
     /// This phone shares what it finds here.
     pub publish: bool,
     pub auto_pull: bool,
     pub push: PushState,
+}
+
+/// A recovery phrase that was made on another device.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PhraseQuestion {
+    pub id: String,
+    pub made_on: String,
+    pub zones: Vec<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum Happened {
+    /// This phone or its user was removed from a zone.
+    Removed { zone: String },
+    /// See [`crate::ShareZone::phrase_questions`].
+    NewPhrase { made_on: String },
+    /// This phone's data is in use elsewhere, too, so here it goes on as another device.
+    Copied { zone: String },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

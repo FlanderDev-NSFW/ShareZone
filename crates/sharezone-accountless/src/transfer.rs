@@ -23,7 +23,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{
+        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -51,7 +54,7 @@ use crate::{
     log::{OpId, Settings, State},
     notes::Presence,
     wake::{self, Push},
-    zone::{Person, Shared, Zone},
+    zone::{NewWords, Person, Shared, Zone},
 };
 use uuid::Uuid;
 
@@ -77,6 +80,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// How long it then has to wake up.
 const WAKE: Duration = Duration::from_secs(25);
 /// The same for a zone that isn't this one and for a device that isn't in it.
+/// How often to insist at once on being the one with this device's keys, before that waits for
+/// the next time anyway.
+const MAX_ANSWERS: u32 = 8;
 const OUTSIDE: &str = "not in this zone";
 
 pub struct Config {
@@ -209,6 +215,9 @@ struct Known {
     files: Vec<Shared>,
     settings: Settings,
     is_in: bool,
+    outdated: bool,
+    copied: bool,
+    words: Vec<NewWords>,
     people: Vec<Person>,
     presence: HashMap<DeviceId, Presence>,
     push: HashMap<DeviceId, Push>,
@@ -222,7 +231,7 @@ impl Known {
         let devices = state.devices();
         let presence = devices.iter().filter_map(|d| Some((d.clone(), z.presence(d)?.clone()))).collect();
         let push = devices.iter().filter_map(|d| Some((d.clone(), z.push_of(d)?.clone()))).collect();
-        Arc::new(Known { state, files: z.files(), settings: z.log.settings(), is_in: z.is_in(), people: z.people(), presence, push, own_push: z.push.as_ref().map(|p| (p.push.clone(), z.push_is_outdated())) })
+        Arc::new(Known { state, files: z.files(), settings: z.log.settings(), is_in: z.is_in(), outdated: z.is_outdated(), copied: z.is_copied(), words: z.new_words(), people: z.people(), presence, push, own_push: z.push.as_ref().map(|p| (p.push.clone(), z.push_is_outdated())) })
     }
 
     fn person(&self, device: &str) -> Option<&OpId> {
@@ -240,8 +249,10 @@ pub struct Online {
     known: RwLock<Arc<Known>>,
     changes: watch::Sender<()>,
     looked: Mutex<Option<Instant>>,
+    answers: AtomicU32,
     /// When the server last answered, and what's wrong since.
     contact: Mutex<(Option<i64>, Option<String>)>,
+    notice: Mutex<Option<String>>,
     ep: Endpoint,
     /// Whether the relay was waited for.
     relayed: OnceCell<()>,
@@ -317,7 +328,9 @@ impl Online {
             known: RwLock::new(Known::of(&zone)),
             changes: watch::Sender::new(()),
             looked: Mutex::new(None),
+            answers: Default::default(),
             contact: Default::default(),
+            notice: Default::default(),
             zone: tokio::sync::Mutex::new(zone),
             cfg,
             ep: ep.clone(),
@@ -350,18 +363,33 @@ impl Online {
             a.relay_url == addr.relay_url && set(a) == set(&addr)
         };
         let push = z.push.as_ref().map(|p| p.push.clone());
-        if !z.presence(&self.device).is_some_and(|p| p.transport == transport && same(&p.addr) && p.push == push) {
-            z.set_presence(Some((transport, addr)));
+        if z.is_contradicted() || !z.presence(&self.device).is_some_and(|p| p.transport == transport && same(&p.addr) && p.push == push) {
+            z.set_presence(Some((transport.clone(), addr.clone())));
         }
-        let r = z.sync().await;
+        let mut r = z.sync().await;
+        // Either something old, or a copy of this device, which will answer.
+        if r.is_ok() && z.is_contradicted() && !z.is_copied() && self.answers.fetch_add(1, Relaxed) < MAX_ANSWERS {
+            z.set_presence(Some((transport, addr)));
+            r = z.sync().await;
+        }
         self.learn(&z);
         // Also if it failed half way: what did arrive won't come again.
         self.disk.save(&z)?;
         if r.is_ok() {
             *self.looked.lock().unwrap() = Some(Instant::now());
         }
-        self.trouble(r.as_ref().err().map(ToString::to_string));
+        // It does answer, but not everything works.
+        let notice = r.as_ref().err().filter(|e| matches!(e, Error::Full | Error::Outdated)).map(ToString::to_string);
+        self.trouble(r.as_ref().err().filter(|_| notice.is_none()).map(ToString::to_string));
+        if std::mem::replace(&mut *self.notice.lock().unwrap(), notice.clone()) != notice {
+            self.changes.send_replace(());
+        }
         r
+    }
+
+    /// For the user: what doesn't work in this zone although the server answers.
+    pub fn notice(&self) -> Option<String> {
+        self.notice.lock().unwrap().clone()
     }
 
     /// `None`: the server answers.
@@ -421,8 +449,14 @@ impl Online {
 
     /// The mailboxes, and what the server needs to say when something comes in.
     pub(crate) async fn watch(&self) -> (BTreeSet<String>, Vec<Watch>) {
-        let z = self.zone.lock().await;
-        (z.addresses(), z.watch())
+        let mut z = self.zone.lock().await;
+        z.watched()
+    }
+
+    /// The server named the mailboxes with something new in them, unless it's an old one.
+    /// `all`: these are all that aren't empty.
+    pub(crate) async fn named(&self, addresses: Option<BTreeSet<String>>, all: bool) {
+        self.zone.lock().await.look_in(addresses, all);
     }
 
     /// Up to date, or as good as it gets right now.
@@ -490,6 +524,17 @@ impl Online {
     /// Whether this device is still part of the zone.
     pub fn is_in(&self) -> bool {
         self.known().is_in
+    }
+
+    /// Another program uses this device's keys, too, and it's up to this one to get its own; see
+    /// [`Zone::split_off`].
+    pub(crate) fn copied(&self) -> bool {
+        self.known().copied
+    }
+
+    /// Recovery words that another device of this person made, and that weren't answered yet.
+    pub fn new_words(&self) -> Vec<NewWords> {
+        self.known().words.clone()
     }
 
     /// Everyone in the zone, this device's user first.
@@ -603,6 +648,23 @@ impl Online {
     /// The files of this device that are shared here, and where they are.
     pub fn mine(&self) -> HashMap<EntryId, PathBuf> {
         self.local.lock().unwrap().iter().map(|(e, l)| (*e, l.path.clone())).collect()
+    }
+
+    /// Go on with keys of its own; see [`Online::copied`]. The files listed so far are the other
+    /// one's. To be started again after that.
+    pub(crate) async fn split_off(&self) -> Result<()> {
+        let mut z = self.zone.lock().await;
+        self.ep.close().await;
+        z.split_off()?;
+        self.disk.save(&z)
+    }
+
+    /// Whether the user's recovery words bring them back into this zone; see
+    /// [`Zone::words_hold`]. `secret`: if they were typed since the program started.
+    pub(crate) async fn words_hold(&self, phrase: &str, secret: Option<&DeviceKey>) -> Option<bool> {
+        let z = self.zone.lock().await;
+        let key = |k: &DeviceKey| k.id() == phrase;
+        z.words_hold(phrase).or_else(|| secret.filter(|k| key(k)).map(|k| z.log.find_recovery(k).is_some()))
     }
 
     /// Take no more requests, and end those that are running.
@@ -830,7 +892,10 @@ impl Online {
         let known = self.look().await;
         let person = known.person(&hello.device).ok_or(OUTSIDE)?.clone();
         if hello.v != PROTOCOL {
-            return Err("unsupported protocol version".into());
+            return Err("one of the two devices needs a newer version of ShareZone".into());
+        }
+        if known.outdated {
+            return Err("the other device needs a newer version of ShareZone".into());
         }
         let (entry, offset) = match hello.want {
             Want::File { entry, offset } => (entry, offset),

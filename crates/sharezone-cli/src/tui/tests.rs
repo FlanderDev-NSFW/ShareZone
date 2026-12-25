@@ -37,6 +37,8 @@ fn zone(name: &str, role: ZoneRole) -> ZoneView {
         device: "box-0123456789".into(),
         here: HashSet::from(["box-0123456789".to_string(), "Bob's phone-0123456789".into()]),
         last_contact: Some(now_ms()),
+        notice: None,
+        words_missing: false,
         problem: None,
     }
 }
@@ -295,7 +297,7 @@ fn settings_and_folders() {
     shows(&a, &["Never ask: everyone in a zone gets its files"]);
     let always = Prefs { policy: RequestPolicy::AlwaysAuto, ..a.st.prefs };
     assert_eq!(press(&mut a, "↓↓\n"), Some(Do::Call(Request::Prefs(always), say("Changed."))));
-    press(&mut a, "↓↓↓↓\n");
+    press(&mut a, "↓↓↓↓↓\n");
     shows(&a, &["This device leaves all zones and forgets everything", "Your other devices stay in."]);
     assert_eq!(press(&mut a, "y"), Some(Do::Call(Request::Forget { anyway: false }, Then::Forgotten)));
     a.hear(Msg::Answer(Then::Forgotten, Ok(json!(false))));
@@ -327,4 +329,29 @@ fn any_size_will_do() {
     }
     press(&mut a, "2e");
     sized(&a, 1, 1);
+}
+
+#[test]
+fn another_recovery_phrase() {
+    let mut a = app(state());
+    press(&mut a, "6↓↓↓↓\n");
+    shows(&a, &["Your recovery phrase", "12. ", "The old ones go on working"]);
+    let Mode::Phrase { words, .. } = &a.mode else { panic!() };
+    let given = words.clone();
+    assert_eq!(press(&mut a, "y"), Some(Do::Call(Request::NewWords(given), Then::Words)));
+    a.hear(Msg::Answer(Then::Words, Ok(serde_json::json!(["Work"]))));
+    shows(&a, &["not in: Work"]);
+
+    // On another device.
+    let q = WordsQuestion { id: "ab".into(), made_on: "phone".into(), zones: vec!["Home".into(), "Work".into()] };
+    let mut a = app(State { words: vec![q], ..state() });
+    shows(&a, &["A new recovery phrase was made on another device: press !"]);
+    press(&mut a, "!");
+    shows(&a, &["made on your device “phone”, for “Home”, “Work”", "Was that you?"]);
+    assert!(matches!(press(&mut a, "n"), Some(Do::Call(Request::AnswerWords { id, yes: false }, _)) if id == "ab"));
+
+    let mut st = state();
+    st.zones[0].words_missing = true;
+    st.zones[1].notice = Some("The mailbox is full.".into());
+    shows(&app(st), &["doesn't bring you back into this zone", "The mailbox is full."]);
 }

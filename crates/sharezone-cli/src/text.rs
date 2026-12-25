@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use sharezone_accountless::{
-    hub::{Pairing, Stage, ZoneView},
+    hub::{Pairing, Stage, WordsQuestion, ZoneView},
     join::Purpose,
 };
 use sharezone_core::{RequestPolicy, store::now_ms};
@@ -104,6 +104,17 @@ pub fn server_state(z: &ZoneView) -> String {
         (None, Some(_)) => "connected".into(),
         (None, None) => "connecting".into(),
     }
+}
+
+/// What the user should know or do about a zone.
+pub fn warnings(z: &ZoneView) -> Vec<String> {
+    let words = z.words_missing.then(|| "Your recovery phrase doesn't bring you back into this zone. Make a new one: sharezone-cli phrase new, or in Settings.".to_string());
+    z.notice.clone().into_iter().chain(words).filter(|_| z.is_in).collect()
+}
+
+pub fn words_question(q: &WordsQuestion) -> String {
+    let zones: Vec<String> = q.zones.iter().map(|z| format!("“{}”", clean(z))).collect();
+    format!("A new recovery phrase was made on your device “{}”, for {}. Was that you?", clean(&q.made_on), zones.join(", "))
 }
 
 /// For someone who comes from the version with accounts.

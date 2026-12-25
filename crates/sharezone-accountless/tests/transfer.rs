@@ -248,7 +248,7 @@ async fn outsiders_and_pretenders() {
     assert_eq!(ask(&bob.id, &|_, t| bobs_key.sign(&proof(&zone, &[7; 32], t)), 2).await, no, "Bob's proof for elsewhere");
     assert_eq!(ask(&bob.id, &|f, _| bobs_key.sign(&proof(&zone, f, &[7; 32])), 2).await, no, "Bob's proof for someone else");
     assert_eq!(ask(&bob.id, &|f, t| bobs_key.sign(&proof(&uuid::Uuid::nil(), f, t)), 2).await, no, "for another zone");
-    assert_eq!(ask(&bob.id, &|f, t| bobs_key.sign(&proof(&zone, f, t)), 9).await["reason"], "unsupported protocol version");
+    assert_eq!(ask(&bob.id, &|f, t| bobs_key.sign(&proof(&zone, f, t)), 9).await["reason"], "one of the two devices needs a newer version of ShareZone");
     // This way it's right, so it was the above that was wrong with the others.
     assert_eq!(ask(&bob.id, &|f, t| bobs_key.sign(&proof(&zone, f, t)), 2).await, serde_json::json!({ "t": "ready", "size": 5 }));
 }

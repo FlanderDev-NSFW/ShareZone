@@ -11,11 +11,12 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use iroh::Watcher;
-use sharezone_proto::mailbox::{NEWS, PREFIX, WATCHING};
+use sharezone_proto::mailbox::{NEWS, Named, PREFIX, WATCHING};
 use tokio::{net::TcpStream, task::JoinHandle, time::Instant};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message};
 
 use crate::{
+    Error,
     mailbox::Mailbox,
     transfer::Online,
 };
@@ -99,6 +100,8 @@ async fn connected(on: &Weak<Online>) -> Result<(), String> {
     drop(this);
     let mut ws = dial(&at).await?;
     let mut watched = BTreeSet::new();
+    // What the server named since the last look.
+    let mut named = None;
     loop {
         {
             let Some(this) = on.upgrade() else { return Ok(()) };
@@ -108,27 +111,50 @@ async fn connected(on: &Weak<Online>) -> Result<(), String> {
                 let (addresses, watch) = this.watch().await;
                 if addresses != watched {
                     ws.send(Message::text(serde_json::to_string(&watch).expect("plain data"))).await.map_err(|e| e.to_string())?;
-                    while hear(&mut ws).await? != WATCHING {}
+                    until(&mut ws, WATCHING, &mut named).await?;
+                    this.named(named.take(), true).await;
                     watched = addresses;
                 }
-                this.sync().await.map_err(|e| e.to_string())?;
+                match this.sync().await {
+                    // A new connection wouldn't help.
+                    Ok(()) | Err(Error::Full | Error::Outdated) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
                 if this.watch().await.0 == watched {
                     break;
                 }
             }
         }
         let anyway = tokio::time::sleep(ANYWAY);
+        let mut everything = false;
         tokio::select! {
-            r = async { while hear(&mut ws).await? != NEWS {} Ok::<_, String>(()) } => r?,
+            r = until(&mut ws, NEWS, &mut named) => r?,
             // Another network: the others have to know.
             r = addr.updated() => { r.map_err(|e| e.to_string())?; }
-            _ = anyway => {}
+            _ = anyway => everything = true,
         }
         // News rarely comes alone. And if something is missing that several could add, whoever
         // comes first does it.
         tokio::time::sleep(Duration::from_millis(50 + rand::random::<u64>() % 350)).await;
-        while let Ok(m) = tokio::time::timeout(Duration::ZERO, hear(&mut ws)).await {
-            m?;
+        while let Ok(r) = tokio::time::timeout(Duration::ZERO, until(&mut ws, NEWS, &mut named)).await {
+            r?;
+        }
+        if let Some(this) = on.upgrade() {
+            let new = named.take().unwrap_or_default();
+            this.named((!everything).then_some(new), false).await;
+        }
+    }
+}
+
+/// Waits for `what`, and collects the names that come before it.
+async fn until(ws: &mut Socket, what: &str, named: &mut Option<BTreeSet<String>>) -> Result<(), String> {
+    loop {
+        let m = hear(ws).await?;
+        if m == what {
+            return Ok(());
+        }
+        if let Ok(n) = serde_json::from_str::<Named>(&m) {
+            named.get_or_insert_default().extend(n.addresses);
         }
     }
 }

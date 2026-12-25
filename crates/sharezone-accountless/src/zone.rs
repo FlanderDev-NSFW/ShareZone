@@ -1,5 +1,8 @@
 //! A device's copy of a zone. The current key's mailbox holds the whole log; mailboxes of earlier
 //! keys only lead to the next one, so someone who was removed learns nothing more there.
+//!
+//! Anyone who has a key can also fill its mailbox. For that there's a mailbox for every two
+//! devices, which nobody else can find: there, one can still be told the next key.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,8 +17,8 @@ use zeroize::Zeroizing;
 use crate::{
     Error, Result,
     disk::ChannelState,
-    log::{Action, Card, Log, Op, OpId, Settings},
-    mailbox::{MAX_MESSAGE, Mailbox},
+    log::{Action, Card, Log, MAX_NAME, Op, OpId, PersonId, Settings, VERSION, Words},
+    mailbox::{MAX_MESSAGE, Mailbox, client},
     notes::{Listing, MAX_LISTED_MS, Presence, Signed},
     wake::{Own, Push},
 };
@@ -25,6 +28,13 @@ const MAX_FILES: usize = 5000;
 
 /// Mailboxes to look into at most; someone in the zone could make up any number of keys.
 const MAX_BOXES: usize = 32;
+/// As many as the server lets one connection watch.
+const MAX_WATCHED: usize = 64;
+/// A key this old may be replaced to get an empty mailbox. Not sooner, or someone who fills
+/// one after the other would keep everybody busy.
+const FULL_AFTER: i64 = 3_600_000;
+/// If a zone needs more than this, an empty mailbox would soon be full again.
+const MAX_WEIGHT: usize = 4 << 20;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -38,6 +48,12 @@ enum Message {
         files: Vec<Signed<Listing>>,
         #[serde(default)]
         here: Vec<Signed<Presence>>,
+    },
+    /// Between two devices: "I can't open the key with this id that I was given", and the answer.
+    Stuck { key: String },
+    Key {
+        #[serde(with = "b64")]
+        key: Vec<u8>,
     },
 }
 
@@ -95,6 +111,23 @@ impl Person {
     }
 }
 
+/// Recovery words that another device of this person made. Were they really the user's?
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWords {
+    pub key: PersonId,
+    /// The devices that made them, by name.
+    pub made_on: String,
+    /// The words' public key, if this device was told.
+    pub phrase: Option<String>,
+}
+
+/// The mailboxes between two devices that are worth a look.
+enum Look {
+    /// Nobody said which.
+    All,
+    In(BTreeSet<String>),
+}
+
 struct Channel {
     /// Counts up; the oldest goes when there are too many.
     nr: u64,
@@ -106,6 +139,8 @@ struct Channel {
     reads: u32,
     /// This device made the key.
     mine: bool,
+    /// Since when it's known here.
+    at: i64,
 }
 
 pub struct Zone {
@@ -118,6 +153,22 @@ pub struct Zone {
     files: BTreeMap<(DeviceId, EntryId), (Signed<Listing>, Listing)>,
     here: BTreeMap<DeviceId, (Signed<Presence>, Presence)>,
     pub(crate) push: Option<Own>,
+    http: reqwest::Client,
+    pairs: BTreeMap<DeviceId, Mailbox>,
+    look: Look,
+    /// Told to a device in the mailbox between the two, since the program started.
+    told: BTreeSet<(DeviceId, String)>,
+    /// Keys that this device was given, but can't open.
+    stuck: BTreeSet<String>,
+    /// The presence this program made last: number and transport key.
+    said: Option<(i64, String)>,
+    /// Another program spoke as this device after that: its transport key, whether it was heard
+    /// before [`Zone::set_presence`] answered it, and whether it was heard since.
+    twin: Option<(String, bool, bool)>,
+}
+
+fn told_context(zone: &ZoneId) -> Vec<u8> {
+    [b"sharezone/v2/words-told\0".as_slice(), zone.as_bytes()].concat()
 }
 
 fn key_id(zone: &ZoneId, key: &[u8; 32]) -> String {
@@ -139,7 +190,23 @@ impl Zone {
     }
 
     pub(crate) fn new(server: &str, key: DeviceKey, log: Log) -> Zone {
-        Zone { server: server.into(), key, log, channels: BTreeMap::new(), last: None, files: BTreeMap::new(), here: BTreeMap::new(), push: None }
+        Zone {
+            server: server.into(),
+            key,
+            log,
+            channels: BTreeMap::new(),
+            last: None,
+            files: BTreeMap::new(),
+            here: BTreeMap::new(),
+            push: None,
+            http: client(),
+            pairs: BTreeMap::new(),
+            look: Look::All,
+            told: BTreeSet::new(),
+            stuck: BTreeSet::new(),
+            said: None,
+            twin: None,
+        }
     }
 
     // For [`crate::disk`].
@@ -151,7 +218,7 @@ impl Zone {
     pub(crate) fn channel_states(&self) -> BTreeMap<String, ChannelState> {
         let state = |c: &Channel| {
             let (run, since) = c.mailbox.position();
-            ChannelState { nr: c.nr, key: c.key.to_vec(), run, since, there: c.there.clone(), reads: c.reads, mine: c.mine }
+            ChannelState { nr: c.nr, key: c.key.to_vec(), run, since, there: c.there.clone(), reads: c.reads, mine: c.mine, at: c.at }
         };
         self.channels.iter().map(|(id, c)| (id.clone(), state(c))).collect()
     }
@@ -173,7 +240,7 @@ impl Zone {
             }
             let c = z.channels.get_mut(&id).expect("just learnt");
             c.mailbox.resume(s.run, s.since);
-            (c.nr, c.there, c.reads, c.mine) = (s.nr, s.there, s.reads, s.mine);
+            (c.nr, c.there, c.reads, c.mine, c.at) = (s.nr, s.there, s.reads, s.mine, s.at);
         }
         z.last = last.filter(|l| z.channels.contains_key(l));
         for n in notes {
@@ -185,10 +252,21 @@ impl Zone {
         Ok(z)
     }
 
+    #[cfg(test)]
+    pub(crate) fn backdate_keys(&mut self, ms: i64) {
+        self.channels.values_mut().for_each(|c| c.at -= ms);
+    }
+
     /// Whether this device is still part of the zone, as far as it was told.
     pub fn is_in(&self) -> bool {
         let me = self.key.id();
-        self.log.member_of(&me).is_some() && !self.log.shut_out(&me)
+        // By rules that this version doesn't know, it might still be.
+        self.is_outdated() || self.log.member_of(&me).is_some() && !self.log.shut_out(&me)
+    }
+
+    /// The zone has rules that only later versions of ShareZone know.
+    pub fn is_outdated(&self) -> bool {
+        self.log.version() > VERSION
     }
 
     /// The zone key in use, if this device has it.
@@ -197,13 +275,101 @@ impl Zone {
         self.channels.get(&id).map(|c| (id, c.key.clone()))
     }
 
-    /// Addresses of the mailboxes this device looks into.
+    /// Addresses of the mailboxes this device looks into, without those between two devices.
     pub fn addresses(&self) -> BTreeSet<String> {
         self.channels.values().map(|c| c.mailbox.address()).collect()
     }
 
-    pub(crate) fn watch(&self) -> Vec<Watch> {
-        self.channels.values().map(|c| c.mailbox.watch()).collect()
+    /// All of them, and what the server needs for that.
+    pub(crate) fn watched(&mut self) -> (BTreeSet<String>, Vec<Watch>) {
+        self.pair_up();
+        let all: Vec<&Mailbox> = self.channels.values().map(|c| &c.mailbox).chain(self.pairs.values()).take(MAX_WATCHED).collect();
+        (all.iter().map(|m| m.address()).collect(), all.iter().map(|m| m.watch()).collect())
+    }
+
+    /// `None`: the server doesn't say. `all`: the others are empty.
+    pub(crate) fn look_in(&mut self, addresses: Option<BTreeSet<String>>, all: bool) {
+        match (&mut self.look, addresses) {
+            (look, None) => *look = Look::All,
+            (look, Some(new)) if all => *look = Look::In(new),
+            (Look::All, _) => {}
+            (Look::In(at), Some(new)) => at.extend(new),
+        }
+    }
+
+    /// A mailbox with each other device that is in the zone.
+    fn pair_up(&mut self) {
+        let me = self.key.id();
+        let mut here = self.log.state().devices();
+        here.remove(&me);
+        self.pairs.retain(|d, _| here.contains(d));
+        for d in here {
+            if !self.pairs.contains_key(&d)
+                && let Ok(secret) = self.key.shared(&d, &[b"mailbox".as_slice(), self.log.zone.as_bytes()].concat())
+            {
+                self.pairs.insert(d, Mailbox::with(self.http.clone(), &self.server, &[b"pair".as_slice(), secret.as_slice()].concat()));
+            }
+        }
+    }
+
+    async fn read_pairs(&mut self) -> Result<()> {
+        self.pair_up();
+        let wanted = |m: &Mailbox| match &self.look {
+            Look::All => true,
+            Look::In(at) => at.contains(&m.address()),
+        };
+        let reads = self.pairs.iter_mut().filter(|(_, m)| wanted(m)).map(|(d, m)| async { m.read::<Message>().await.map(|(all, _)| (d.clone(), all)) });
+        let heard = futures_util::future::try_join_all(reads).await?;
+        self.look = Look::In(BTreeSet::new());
+        let mut answers = vec![];
+        for (from, messages) in heard {
+            for m in messages {
+                match m {
+                    Message::Next { op } => self.hear_op(op),
+                    Message::Ops { ops } => ops.into_iter().for_each(|o| self.hear_op(o)),
+                    Message::Stuck { key } => answers.extend(self.channels.get(&key).map(|c| (from.clone(), key, c.key.to_vec()))),
+                    Message::Key { key } => {
+                        if let Ok(key) = <[u8; 32]>::try_from(key)
+                            && self.stuck.contains(&key_id(&self.log.zone, &key))
+                        {
+                            self.learn(key);
+                        }
+                    }
+                    Message::Notes { .. } => {}
+                }
+            }
+        }
+        for (to, id, key) in answers {
+            self.whisper(&to, &format!("key {id}"), &Message::Key { key }).await?;
+        }
+        Ok(())
+    }
+
+    /// In the mailbox between the two, unless it was said there already.
+    async fn whisper(&mut self, to: &str, about: &str, m: &Message) -> Result<()> {
+        let said = (to.to_string(), about.to_string());
+        if let Some(mailbox) = self.pairs.get(to).filter(|_| !self.told.contains(&said)) {
+            match mailbox.put(m).await {
+                // They have filled it themselves.
+                Ok(()) | Err(Error::Full) => drop(self.told.insert(said)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn whisper_to_all(&mut self, about: &str, m: &Message) -> Result<()> {
+        self.pair_up();
+        for to in self.pairs.keys().cloned().collect::<Vec<_>>() {
+            self.whisper(&to, about, m).await?;
+        }
+        Ok(())
+    }
+
+    /// One bad op doesn't spoil the others.
+    fn hear_op(&mut self, op: Op) {
+        self.unseal(&op);
+        let _ = self.log.add(op);
     }
 
     pub(crate) fn learn(&mut self, key: [u8; 32]) -> String {
@@ -219,8 +385,8 @@ impl Zone {
             }
         }
         let nr = self.channels.values().map(|c| c.nr + 1).max().unwrap_or(0);
-        let mailbox = Mailbox::new(&self.server, &key);
-        self.channels.insert(id.clone(), Channel { nr, key: Zeroizing::new(key), mailbox, there: BTreeSet::new(), reads: 0, mine: false });
+        let mailbox = Mailbox::with(self.http.clone(), &self.server, &key);
+        self.channels.insert(id.clone(), Channel { nr, key: Zeroizing::new(key), mailbox, there: BTreeSet::new(), reads: 0, mine: false, at: now_ms() });
         id
     }
 
@@ -232,7 +398,12 @@ impl Zone {
         }
         let me = self.key.id();
         let key = sealed.get(&me).and_then(|s| b64::decode(s).ok()).and_then(|s| sealed::open(&self.key, &key_context(&self.log.zone, &id), &s).ok());
-        let Some(key) = key.and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()).filter(|k| key_id(&self.log.zone, k) == id) else { return false };
+        let Some(key) = key.and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok()).filter(|k| key_id(&self.log.zone, k) == id) else {
+            if sealed.contains_key(&me) {
+                self.stuck.insert(id);
+            }
+            return false;
+        };
         self.learn(key);
         true
     }
@@ -255,6 +426,54 @@ impl Zone {
     pub async fn sync(&mut self) -> Result<()> {
         // Reading may lead to further keys and so to further mailboxes.
         let mut read = BTreeSet::new();
+        loop {
+            self.read_channels(&mut read).await?;
+            // Someone who has filled a mailbox can't keep others from saying it here.
+            if matches!(&self.look, Look::In(at) if at.is_empty()) {
+                break;
+            }
+            self.read_pairs().await?;
+        }
+        for key in self.stuck.iter().filter(|k| !self.channels.contains_key(*k)).cloned().collect::<Vec<_>>() {
+            self.whisper_to_all(&format!("stuck {key}"), &Message::Stuck { key: key.clone() }).await?;
+        }
+        if self.is_outdated() {
+            return Err(Error::Outdated);
+        }
+        if self.current().is_none() && self.log.member_of(&self.key.id()).is_some() {
+            self.renew_key()?;
+        }
+        if let Some((id, _)) = self.current() {
+            self.last = Some(id);
+        }
+        match self.tell().await {
+            Err(Error::Full) if self.renew_when_full()? => self.tell().await,
+            Err(Error::Full) => {
+                // At least who is in the zone has to get around, or nobody could end this.
+                let there = self.last.as_ref().and_then(|l| self.channels.get(l)).map(|c| c.there.clone()).unwrap_or_default();
+                let missing: Vec<(OpId, Op)> = self.log.ops().filter(|(id, _)| !there.contains(*id)).map(|(i, o)| (i.clone(), o.clone())).collect();
+                for (id, op) in missing {
+                    self.whisper_to_all(&id, &Message::Ops { ops: vec![op] }).await?;
+                }
+                Err(Error::Full)
+            }
+            r => r,
+        }
+    }
+
+    /// Listings pile up in a mailbox until they expire there. A new key brings an empty one, in
+    /// which only what still holds is repeated.
+    fn renew_when_full(&mut self) -> Result<bool> {
+        let old = self.last.as_ref().and_then(|l| self.channels.get(l)).is_some_and(|c| now_ms() - c.at >= FULL_AFTER);
+        let weight = self.log.ops().map(|(_, o)| o.body.len() * 4 / 3 + 300).sum::<usize>() + self.files.values().map(|(s, _)| s.size()).sum::<usize>();
+        if !old || weight > MAX_WEIGHT || self.current().is_none() {
+            return Ok(false);
+        }
+        self.renew_key()?;
+        Ok(true)
+    }
+
+    async fn read_channels(&mut self, read: &mut BTreeSet<String>) -> Result<()> {
         while let Some(id) = self.channels.keys().find(|k| !read.contains(*k)).cloned() {
             let c = self.channels.get_mut(&id).expect("found");
             let (messages, fresh) = c.mailbox.read::<Message>().await?;
@@ -272,6 +491,8 @@ impl Zone {
                         c.there.extend(files.iter().map(Signed::id).chain(here.iter().map(Signed::id)));
                         notes.push((files, here));
                     }
+                    // Not in this kind of mailbox.
+                    Message::Stuck { .. } | Message::Key { .. } => {}
                 }
             }
             c.there.extend(ops.iter().map(Op::id));
@@ -279,20 +500,10 @@ impl Zone {
                 files.into_iter().for_each(|f| self.hear_file(f));
                 here.into_iter().for_each(|h| self.hear_presence(h));
             }
-            for op in ops {
-                self.unseal(&op);
-                // One bad op doesn't spoil the others.
-                let _ = self.log.add(op);
-            }
+            ops.into_iter().for_each(|o| self.hear_op(o));
             read.insert(id);
         }
-        if self.current().is_none() && self.log.member_of(&self.key.id()).is_some() {
-            self.renew_key()?;
-        }
-        if let Some((id, _)) = self.current() {
-            self.last = Some(id);
-        }
-        self.tell().await
+        Ok(())
     }
 
     async fn tell(&mut self) -> Result<()> {
@@ -317,11 +528,22 @@ impl Zone {
         let Some((next, current)) = self.log.current_key().filter(|(_, k)| self.channels.contains_key(k)) else { return Ok(()) };
         let here = self.log.state().devices();
         let held: BTreeSet<String> = self.channels.keys().cloned().collect();
+        let mut full = vec![];
         for (id, c) in self.channels.iter_mut().filter(|(id, _)| **id != current) {
             let leads_on = c.there.iter().any(|op| *op == next || self.log.leads_on(op, id, &here).is_some_and(|k| held.contains(k)));
             if !leads_on {
-                c.mailbox.put(&Message::Next { op: self.log.get(&next).expect("current").clone() }).await?;
-                c.there.insert(next.clone());
+                match c.mailbox.put(&Message::Next { op: self.log.get(&next).expect("current").clone() }).await {
+                    Ok(()) => drop(c.there.insert(next.clone())),
+                    Err(Error::Full) => full.push(id.clone()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if !full.is_empty() {
+            let op = self.log.get(&next).expect("current").clone();
+            self.whisper_to_all(&next, &Message::Next { op }).await?;
+            for id in full {
+                self.channels.get_mut(&id).expect("just there").there.insert(next.clone());
             }
         }
         Ok(())
@@ -372,6 +594,11 @@ impl Zone {
 
     fn hear_presence(&mut self, s: Signed<Presence>) {
         let Some(p) = s.check(&self.log.zone) else { return };
+        // Nobody else can say anything as this device, unless its data was copied.
+        if s.author == self.key.id() && !p.transport.is_empty() && self.said.as_ref().is_some_and(|(seq, t)| p.seq >= *seq && p.transport != *t) {
+            let before = self.twin.as_ref().is_some_and(|(t, before, _)| *t == p.transport && *before);
+            self.twin = Some((p.transport.clone(), before, true));
+        }
         if self.here.get(&s.author).is_none_or(|(_, k)| p.seq > k.seq) {
             self.here.insert(s.author.clone(), (s, p));
         }
@@ -441,6 +668,10 @@ impl Zone {
     /// Say how this device can be reached; `None`: not any more.
     pub fn set_presence(&mut self, transport: Option<(String, DeviceAddr)>) {
         let (transport, addr) = transport.unwrap_or((String::new(), DeviceAddr { relay_url: None, direct_addrs: vec![], updated_at: 0 }));
+        if let Some((_, before, now)) = &mut self.twin {
+            (*before, *now) = (*before || *now, false);
+        }
+        self.said = Some((self.next_seq(), transport.clone()));
         let p = Presence { seq: self.next_seq(), transport, addr, push: self.push.as_ref().map(|p| p.push.clone()) };
         let s = Signed::new(&self.key, &self.log.zone, &p);
         self.hear_presence(s);
@@ -449,6 +680,38 @@ impl Zone {
     /// Where a device of the zone was last, unless it has said goodbye.
     pub fn presence(&self, device: &str) -> Option<&Presence> {
         self.here.get(device).map(|(_, p)| p).filter(|p| !p.transport.is_empty())
+    }
+
+    /// This device's data was copied, and the copy is in use, too. Only one of the two can keep
+    /// the keys, since the others can reach only one. Both come to the same result as to which.
+    ///
+    /// Something this program said before it was restarted, or before its data was restored from
+    /// a backup, may also be newer than what it knows. But that doesn't answer.
+    pub(crate) fn is_copied(&self) -> bool {
+        matches!((&self.twin, &self.said), (Some((theirs, true, true)), Some((_, mine))) if mine > theirs)
+    }
+
+    /// Another program had the last word on where this device is.
+    pub(crate) fn is_contradicted(&self) -> bool {
+        self.twin.as_ref().is_some_and(|(.., now)| *now)
+    }
+
+    /// Go on as another device of the same person.
+    pub(crate) fn split_off(&mut self) -> Result<()> {
+        let (member, me) = self.log.member_of(&self.key.id()).ok_or(Error::NotAllowed)?;
+        const COPY: &str = " (copy)";
+        let mut name = me.devices[&self.key.id()].clone();
+        while name.len() > MAX_NAME - COPY.len() {
+            name.pop();
+        }
+        let key = DeviceKey::generate();
+        let card = Card::new(&self.log.zone, &me.person, &key, &(name + COPY));
+        self.log.act(&self.key, Action::AddDevice { member, card })?;
+        self.key = key;
+        self.pairs.clear();
+        // The push address is the other one's, too.
+        (self.said, self.twin, self.push, self.look) = (None, None, None, Look::All);
+        Ok(())
     }
 
     /// Where a device of the zone can be woken.
@@ -505,8 +768,75 @@ impl Zone {
 
     /// Take one of this person's own devices out of the zone.
     pub fn remove_device(&mut self, device: &str) -> Result<OpId> {
+        let me = self.key.id();
+        let (member, _) = self.log.member_of(&me).ok_or(Error::NotAllowed)?;
+        let mine: Vec<Words> = self.log.words(&member).into_values().filter(|w| self.log.relies(&me, &w.words.key) && !self.log.relies(device, &w.words.key)).map(|w| w.words.clone()).collect();
+        let id = self.log.act(&self.key, Action::RemoveDevice { member: member.clone(), device: device.into() })?;
+        if device != me {
+            // It might refuse words that it never agreed to, as if that had been before. What is
+            // said now, it can't have known then.
+            for words in mine {
+                self.log.act(&self.key, Action::Words { member: member.clone(), words, told: BTreeMap::new() })?;
+            }
+        }
+        Ok(id)
+    }
+
+    /// From now on, the recovery words with this public key bring this person back into the zone,
+    /// too. Their other devices ask whether that's right.
+    pub fn make_words(&mut self, phrase: &str) -> Result<()> {
+        let me = self.key.id();
+        let (member, m) = self.log.member_of(&me).ok_or(Error::NotAllowed)?;
+        let words = Words::new(&self.log.zone, &member, phrase)?;
+        let ctx = told_context(&self.log.zone);
+        let others = m.devices.into_keys().filter(|d| *d != me).take(100);
+        let told = others.map(|d| Ok((d.clone(), b64::encode(&sealed::seal(&d, &ctx, phrase.as_bytes())?)))).collect::<Result<_>>()?;
+        self.log.act(&self.key, Action::Words { member, words, told }).map(|_| ())
+    }
+
+    /// Words that another device of this person made, and that this one has neither agreed to
+    /// nor refused.
+    pub fn new_words(&self) -> Vec<NewWords> {
+        let me = self.key.id();
+        let Some((member, m)) = self.log.member_of(&me) else { return vec![] };
+        let ctx = told_context(&self.log.zone);
+        let open = |s: &String| String::from_utf8(sealed::open(&self.key, &ctx, &b64::decode(s).ok()?).ok()?.to_vec()).ok();
+        let all = self.log.words(&member).into_iter().filter(|(key, _)| !self.log.relies(&me, key));
+        all.map(|(key, w)| {
+            // Only if it's true: these words are meant to be used for other zones, too.
+            let phrase = w.told.iter().filter_map(|(_, t)| open(t.get(&me)?)).find(|p| w.words.are(&self.log.zone, p));
+            let names: BTreeSet<&str> = w.by.iter().map(|d| m.devices.get(d).map_or("a device that was removed", String::as_str)).collect();
+            NewWords { key, made_on: names.into_iter().collect::<Vec<_>>().join(", "), phrase }
+        })
+        .collect()
+    }
+
+    /// They are the user's: no device can refuse them any more that this one let in, nor itself.
+    pub fn agree_to_words(&mut self, key: &str) -> Result<()> {
         let (member, _) = self.log.member_of(&self.key.id()).ok_or(Error::NotAllowed)?;
-        self.log.act(&self.key, Action::RemoveDevice { member, device: device.into() })
+        let words = self.log.words(&member).get(key).ok_or(Error::NotAllowed)?.words.clone();
+        self.log.act(&self.key, Action::Words { member, words, told: BTreeMap::new() }).map(|_| ())
+    }
+
+    /// They aren't. The devices that made them go, too.
+    pub fn refuse_words(&mut self, key: &str) -> Result<()> {
+        let me = self.key.id();
+        let (member, m) = self.log.member_of(&me).ok_or(Error::NotAllowed)?;
+        if self.log.relies(&me, key) {
+            return Err(Error::NotAllowed);
+        }
+        let by = self.log.words(&member).get(key).map(|w| w.by.clone()).unwrap_or_default();
+        self.log.act(&self.key, Action::Refuse { member, key: key.into() })?;
+        by.iter().filter(|d| m.devices.contains_key(*d)).try_for_each(|d| self.remove_device(d).map(|_| ()))
+    }
+
+    /// Whether the words with this public key bring this person back. `None`: they were never
+    /// changed here since the person joined.
+    pub fn words_hold(&self, phrase: &str) -> Option<bool> {
+        let me = self.key.id();
+        let (_, m) = self.log.member_of(&me)?;
+        let these: Vec<PersonId> = self.log.all_words().filter(|w| w.are(&self.log.zone, phrase) && self.log.relies(&me, &w.key)).map(|w| w.key.clone()).collect();
+        (!these.is_empty()).then(|| these.iter().any(|k| m.words.contains(k)))
     }
 
     pub fn change_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Result<()> {

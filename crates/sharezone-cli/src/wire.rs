@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sharezone_accountless::{
-    hub::{Pairing, Prefs, Transfer, ZoneView},
+    hub::{Pairing, Prefs, Transfer, WordsQuestion, ZoneView},
     join::Kind,
     zone::Shared,
 };
@@ -62,6 +62,10 @@ pub enum Request {
     /// → `Vec<File>`, newest first.
     Files(ZoneId),
     Setup { name: String, device: String, words: String },
+    /// New recovery words. → names of zones where it didn't work.
+    NewWords(String),
+    /// See [`State::words`].
+    AnswerWords { id: String, yes: bool },
     /// → the id of a [`Pairing`]
     Join { link: String, device: Option<String>, words: Option<String> },
     /// → the id of a [`Pairing`]
@@ -121,11 +125,13 @@ pub struct State {
     /// Zones that can't be opened, and why.
     pub broken: Vec<(ZoneId, String)>,
     pub prefs: Prefs,
-    /// For new zones.
+    /// For new zones; empty: the user hasn't said yet.
     pub server: String,
     pub folders: Vec<Folder>,
     pub pairings: Vec<Pairing>,
     pub transfers: Vec<Transfer>,
+    /// Recovery words that other devices of the user made: was it them?
+    pub words: Vec<WordsQuestion>,
     /// Where files that were got are.
     pub received: PathBuf,
 }

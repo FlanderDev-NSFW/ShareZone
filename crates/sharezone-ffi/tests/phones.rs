@@ -180,7 +180,7 @@ async fn from_the_first_start_to_a_photo() {
     let id = anna.sz.zones()[0].people.iter().find(|p| !p.me).unwrap().id.clone();
     anna.sz.remove_person(home.clone(), id).await.unwrap();
     bob.sz.sync().await.unwrap();
-    assert_eq!(bob.sz.wait_removed().await.as_deref(), Some("Home"));
+    assert!(matches!(bob.sz.wait_event().await, Some(Happened::Removed { zone }) if zone == "Home"));
     assert!(!bob.sz.zones()[0].is_in);
     bob.sz.forget(home).await.unwrap();
     assert!(bob.sz.zones().is_empty());

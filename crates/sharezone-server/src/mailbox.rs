@@ -23,7 +23,7 @@ use axum::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sharezone_crypto::keys;
-use sharezone_proto::{b64, mailbox::{NEWS, Page, SIZES, WATCHING, Watch, now, request_bytes}};
+use sharezone_proto::{b64, mailbox::{NEWS, Named, Page, SIZES, WATCHING, Watch, now, request_bytes}};
 use tokio::sync::{Notify, watch};
 
 /// How far apart the clocks may be.
@@ -83,7 +83,11 @@ impl Boxes {
 
 /// Says that something was put into one of the mailboxes a connection watches. Several at once
 /// become one.
-type Bell = Weak<Notify>;
+#[derive(Default)]
+struct Bell {
+    ring: Notify,
+    news: Mutex<HashSet<[u8; 32]>>,
+}
 
 #[derive(Clone)]
 pub struct Server {
@@ -92,7 +96,7 @@ pub struct Server {
     run: String,
     start: Instant,
     boxes: Arc<Mutex<Boxes>>,
-    watched: Arc<Mutex<HashMap<[u8; 32], Vec<Bell>>>>,
+    watched: Arc<Mutex<HashMap<[u8; 32], Vec<Weak<Bell>>>>>,
     closed: watch::Sender<bool>,
 }
 
@@ -159,8 +163,12 @@ async fn put(State(s): State<Server>, Path(address): Path<String>, headers: Head
         return Ok(StatusCode::OK);
     }
     // Full is full: nobody can push out what others put there.
-    if used + body.len() > s.limits.box_bytes || all.bytes + body.len() > s.limits.total_bytes {
+    if used + body.len() > s.limits.box_bytes {
         return Err(StatusCode::INSUFFICIENT_STORAGE);
+    }
+    // Another mailbox wouldn't help.
+    if all.bytes + body.len() > s.limits.total_bytes {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     all.bytes += body.len();
     let b = all.boxes.entry(address).or_default();
@@ -171,13 +179,16 @@ async fn put(State(s): State<Server>, Path(address): Path<String>, headers: Head
     // Copied: a slice would keep the whole receive buffer alive.
     b.items.push_back(Item { seq: b.next, at: Instant::now(), hash, data: Bytes::copy_from_slice(&body) });
     drop(all);
-    s.watched.lock().unwrap().get(&address).into_iter().flatten().filter_map(Weak::upgrade).for_each(|b| b.notify_one());
+    s.watched.lock().unwrap().get(&address).into_iter().flatten().filter_map(Weak::upgrade).for_each(|b| {
+        b.news.lock().unwrap().insert(address);
+        b.ring.notify_one();
+    });
     Ok(StatusCode::CREATED)
 }
 
 async fn live(State(s): State<Server>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(64 << 10).on_upgrade(move |socket| async move {
-        let bell = Arc::new(Notify::new());
+        let bell = Arc::new(Bell::default());
         let mut mine = HashSet::new();
         // However it ended: the other side is gone or did something wrong.
         let _ = s.stay(socket, &bell, &mut mine).await;
@@ -186,7 +197,7 @@ async fn live(State(s): State<Server>, ws: WebSocketUpgrade) -> Response {
 }
 
 impl Server {
-    async fn stay(&self, mut socket: WebSocket, bell: &Arc<Notify>, mine: &mut HashSet<[u8; 32]>) -> Option<()> {
+    async fn stay(&self, mut socket: WebSocket, bell: &Arc<Bell>, mine: &mut HashSet<[u8; 32]>) -> Option<()> {
         let mut ping = tokio::time::interval(PING);
         let mut closed = self.closed.subscribe();
         loop {
@@ -196,20 +207,29 @@ impl Server {
                         let list: Vec<Watch> = serde_json::from_str(&t).ok().filter(|l: &Vec<Watch>| l.len() <= MAX_WATCHED)?;
                         let list = list.iter().map(|w| signed("WATCH", &w.address, 0, w.time, b"", &w.signature)).collect::<Result<_, _>>().ok()?;
                         self.watch(bell, mine, list);
+                        let full = {
+                            let all = self.boxes.lock().unwrap();
+                            mine.iter().filter(|a| all.boxes.contains_key(*a)).copied().collect()
+                        };
+                        socket.send(named(full)).await.ok()?;
                         socket.send(Message::Text(WATCHING.into())).await.ok()?;
                     }
                     Message::Close(_) => return None,
                     _ => {}
                 },
                 _ = async { closed.wait_for(|c| *c).await.map(|_| ()) } => return None,
-                _ = bell.notified() => socket.send(Message::Text(NEWS.into())).await.ok()?,
+                _ = bell.ring.notified() => {
+                    let news = std::mem::take(&mut *bell.news.lock().unwrap());
+                    socket.send(named(news)).await.ok()?;
+                    socket.send(Message::Text(NEWS.into())).await.ok()?;
+                }
                 _ = ping.tick() => socket.send(Message::Ping(Bytes::new())).await.ok()?,
             }
         }
     }
 
     /// From now on `new` instead of `mine`.
-    fn watch(&self, bell: &Arc<Notify>, mine: &mut HashSet<[u8; 32]>, new: HashSet<[u8; 32]>) {
+    fn watch(&self, bell: &Arc<Bell>, mine: &mut HashSet<[u8; 32]>, new: HashSet<[u8; 32]>) {
         let me = Arc::downgrade(bell);
         let mut all = self.watched.lock().unwrap();
         for a in mine.difference(&new) {
@@ -235,6 +255,11 @@ impl Server {
     pub fn watched(&self) -> usize {
         self.watched.lock().unwrap().len()
     }
+}
+
+fn named(addresses: HashSet<[u8; 32]>) -> Message {
+    let n = Named { addresses: addresses.iter().map(hex::encode).collect() };
+    Message::Text(serde_json::to_string(&n).expect("plain data").into())
 }
 
 async fn read(State(s): State<Server>, Path(address): Path<String>, Query(q): Query<Since>, headers: HeaderMap) -> Result<Json<Page>, StatusCode> {

@@ -15,6 +15,15 @@
 //!    once. Only the recovery key stands above them; it can also undo such removals.
 //! 5. Removing an owner freezes what they did under that ownership: it is judged by what the
 //!    removal's author knew. So nothing made up later can take that back either.
+//! 6. A person can get further recovery words from any of their devices ([`Words`]). Their other
+//!    devices can refuse them, except those that rely on them ([`View::relies`]): that made or
+//!    agreed to them, or were let in by one that had, or by the words themselves.
+//!
+//! **Later versions.** An op that this version doesn't understand keeps its place in the log, but
+//! counts for nothing. Whoever invents one that matters to who is in the zone lets it count only
+//! in zones that an owner has raised to a new [`VERSION`]; devices that don't know that version
+//! stop acting there. New fields in ops that exist are ignored by older versions, so they too may
+//! only appear in such zones, unless ignoring them does no harm.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -25,6 +34,9 @@ use sharezone_proto::{DeviceId, ZoneId, ZoneRole, b64};
 
 use crate::{Error, Result};
 
+/// The rules that this program knows. Zones begin with 1.
+pub const VERSION: u32 = 1;
+
 /// Hex SHA-256 of author and body. Without the signature: signing again makes no new op.
 pub type OpId = String;
 /// Public key of a person's recovery key in this zone.
@@ -34,6 +46,8 @@ const OP: &[u8] = b"sharezone/v2/op\0";
 const CARD_DEVICE: &[u8] = b"sharezone/v2/card-device\0";
 const RECOVERY: &[u8] = b"sharezone/v2/recovery\0";
 const CARD_PERSON: &[u8] = b"sharezone/v2/card-person\0";
+const WORDS: &[u8] = b"sharezone/v2/words\0";
+const WORDS_TAG: &[u8] = b"sharezone/v2/words-tag\0";
 pub const MAX_OP: usize = 48 * 1024;
 const MAX_PARENTS: usize = 64;
 /// In bytes, for zones, people and devices.
@@ -75,8 +89,7 @@ impl Card {
     }
 
     fn open_recovery(&self, zone: &ZoneId, phrase: &DeviceKey) -> Option<DeviceKey> {
-        let seed = sealed::open(phrase, &[RECOVERY, zone.as_bytes()].concat(), &self.recovery).ok()?;
-        Some(DeviceKey::from_seed(seed.as_slice().try_into().ok()?)).filter(|k| k.id() == self.person)
+        open_recovery(zone, phrase, &self.recovery).filter(|k| k.id() == self.person)
     }
 
     fn sign(zone: &ZoneId, person: &str, device: &DeviceKey, who: &str, name: &str, recovery: Vec<u8>) -> Card {
@@ -107,6 +120,55 @@ impl Card {
 
     pub fn check_vouched(&self, zone: &ZoneId, vouched: &[u8]) -> bool {
         self.check(zone) && keys::verify(&self.person, &self.bytes(CARD_PERSON, zone), vouched).is_ok()
+    }
+}
+
+fn open_recovery(zone: &ZoneId, phrase: &DeviceKey, sealed: &[u8]) -> Option<DeviceKey> {
+    let seed = sealed::open(phrase, &[RECOVERY, zone.as_bytes()].concat(), sealed).ok()?;
+    Some(DeviceKey::from_seed(seed.as_slice().try_into().ok()?))
+}
+
+/// Another recovery key of a person, for new recovery words. The one on their first card stays
+/// above it: with that, everything that was done with this one can be undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Words {
+    pub key: PersonId,
+    /// The key, sealed to the words.
+    #[serde(with = "b64")]
+    sealed: Vec<u8>,
+    /// Lets devices that have the words' public key tell which ones these are; see [`Words::are`].
+    tag: String,
+    /// By `key`, so that nobody passes off someone else's as theirs.
+    #[serde(with = "b64")]
+    proof: Vec<u8>,
+}
+
+impl Words {
+    /// `phrase`: the public key of the new words. The recovery key is forgotten at once.
+    pub fn new(zone: &ZoneId, member: &str, phrase: &str) -> Result<Words> {
+        let key = DeviceKey::generate();
+        let sealed = sealed::seal(phrase, &[RECOVERY, zone.as_bytes()].concat(), key.seed().as_slice())?;
+        let mut w = Words { key: key.id(), sealed, tag: Self::tag(zone, phrase), proof: vec![] };
+        w.proof = key.sign(&w.bytes(zone, member));
+        Ok(w)
+    }
+
+    fn tag(zone: &ZoneId, phrase: &str) -> String {
+        hex::encode(Sha256::digest([WORDS_TAG, zone.as_bytes(), phrase.as_bytes()].concat()))
+    }
+
+    fn bytes(&self, zone: &ZoneId, member: &str) -> Vec<u8> {
+        [WORDS, zone.as_bytes(), member.as_bytes(), &(self.tag.len() as u32).to_be_bytes(), self.tag.as_bytes(), &self.sealed].concat()
+    }
+
+    fn check(&self, zone: &ZoneId, member: &str) -> bool {
+        self.sealed.len() <= 128 && self.tag.len() == 64 && keys::verify(&self.key, &self.bytes(zone, member), &self.proof).is_ok()
+    }
+
+    /// Whether they claim to be the ones with this public key. Any device of the person could say
+    /// so of others.
+    pub fn are(&self, zone: &ZoneId, phrase: &str) -> bool {
+        self.tag == Self::tag(zone, phrase)
     }
 }
 
@@ -150,6 +212,21 @@ pub enum Action {
     Undo { member: OpId, removals: BTreeSet<OpId> },
     /// A new zone key, sealed to every device that is in the zone.
     Key { key: String, sealed: BTreeMap<DeviceId, String> },
+    /// Further recovery words. Others of the person's devices agree by repeating them. `told`:
+    /// for those devices, the words' public key, sealed.
+    Words {
+        member: OpId,
+        words: Words,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        told: BTreeMap<DeviceId, String>,
+    },
+    /// "Those weren't me": the words with this key don't count, nor what was done with them.
+    Refuse { member: OpId, key: PersonId },
+    /// The zone needs programs that know the rules of this version.
+    Version { under: OpId, version: u32 },
+    /// From a later version of ShareZone.
+    #[serde(skip)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +314,8 @@ pub struct Member {
     pub devices: BTreeMap<DeviceId, String>,
     /// Those that hold; the person is in the zone as long as there is one.
     pub claims: BTreeSet<OpId>,
+    /// Keys of further recovery words that hold.
+    pub words: BTreeSet<PersonId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -264,6 +343,13 @@ pub struct Log {
     nodes: Vec<Node>,
     index: HashMap<OpId, usize>,
     waiting: BTreeMap<OpId, (Op, Body)>,
+}
+
+/// See [`Log::words`].
+pub struct WordsMade<'a> {
+    pub words: &'a Words,
+    pub by: Vec<DeviceId>,
+    pub told: Vec<(DeviceId, &'a BTreeMap<DeviceId, String>)>,
 }
 
 /// One look at a set of ops; remembers what it has worked out.
@@ -321,6 +407,18 @@ impl Log {
                 Settings { name: name.clone(), days: DEFAULT_DAYS, strip_gps: false }
             }
         }
+    }
+
+    /// The rules that count here; if they are later ones than [`VERSION`], this program can't
+    /// tell who is in the zone.
+    pub fn version(&self) -> u32 {
+        let raised: Vec<(usize, u32)> = self.nodes.iter().enumerate().filter_map(|(i, n)| if let Action::Version { version, .. } = n.action { Some((i, version)) } else { None }).collect();
+        if raised.is_empty() {
+            return 1;
+        }
+        let all = self.all();
+        let mut v = self.view(&all);
+        raised.into_iter().filter(|(i, _)| v.counts(*i)).map(|(_, n)| n).max().unwrap_or(1)
     }
 
     /// Who can remove `member`: any owner, or if they are an owner themselves, only those above
@@ -414,6 +512,9 @@ impl Log {
 
     /// Make, check and add an op by this device, on top of everything that counts here.
     pub fn act(&mut self, key: &DeviceKey, action: Action) -> Result<OpId> {
+        if self.version() > VERSION {
+            return Err(Error::Outdated);
+        }
         let all = self.all();
         let counting: Vec<usize> = {
             let mut v = self.view(&all);
@@ -429,6 +530,10 @@ impl Log {
         // What the op names has to be in its past, even if it doesn't count right now.
         if let Action::Revoke { claims: named, .. } | Action::Undo { removals: named, .. } = &action {
             parents.extend(named.iter().filter(|c| self.index.get(*c).is_some_and(|i| !covered.has(*i))).cloned());
+        }
+        if let Action::RemoveDevice { device, .. } = &action {
+            let added = |n: &&Node| n.allowed && matches!(&n.action, Action::AddDevice { card, .. } if card.device == *device);
+            parents.extend(self.nodes.iter().filter(added).filter(|n| !covered.has(self.index[&n.id])).map(|n| n.id.clone()).take(MAX_PARENTS / 4));
         }
         let op = Op::sign(key, &Body { parents, action });
         let id = op.id();
@@ -526,10 +631,58 @@ impl Log {
 
     /// For the holder of a recovery phrase: the member it belongs to, and their recovery key.
     pub fn find_recovery(&self, phrase: &DeviceKey) -> Option<(OpId, DeviceKey)> {
+        let st = self.state();
         self.nodes.iter().find_map(|n| match &n.action {
             Action::Genesis { card, .. } | Action::Admit { card, .. } => card.open_recovery(&self.zone, phrase).map(|k| (n.id.clone(), k)),
+            Action::Words { member, words, .. } if n.allowed && st.members.get(member).is_some_and(|m| m.words.contains(&words.key)) => {
+                open_recovery(&self.zone, phrase, &words.sealed).filter(|k| k.id() == words.key).map(|k| (member.clone(), k))
+            }
             _ => None,
         })
+    }
+
+    /// Whether `device` relies on the words with this key, so that it can't refuse them.
+    pub fn relies(&self, device: &str, key: &str) -> bool {
+        let all = self.all();
+        self.view(&all).relies(device, key)
+    }
+
+    /// The words that hold for `member`, each with the devices that made or agreed to them, and
+    /// what they told the others.
+    pub fn words(&self, member: &str) -> BTreeMap<PersonId, WordsMade<'_>> {
+        let st = self.state();
+        let mut out: BTreeMap<PersonId, WordsMade> = BTreeMap::new();
+        for n in &self.nodes {
+            if let Action::Words { member: m, words, told } = &n.action
+                && m == member
+                && n.allowed
+                && st.members.get(member).is_some_and(|m| m.words.contains(&words.key))
+            {
+                let w = out.entry(words.key.clone()).or_insert_with(|| WordsMade { words, by: vec![], told: vec![] });
+                w.by.push(n.op.author.clone());
+                w.told.push((n.op.author.clone(), told));
+            }
+        }
+        out
+    }
+
+    /// Also those that don't hold.
+    pub fn all_words(&self) -> impl Iterator<Item = &Words> {
+        self.nodes.iter().filter(|n| n.allowed).filter_map(|n| if let Action::Words { words, .. } = &n.action { Some(words) } else { None })
+    }
+
+    /// All devices that `member` ever had.
+    pub fn all_devices(&self, member: &str) -> BTreeSet<DeviceId> {
+        self.devices_ever(member, &self.all())
+    }
+
+    fn devices_ever(&self, member: &str, set: &Bits) -> BTreeSet<DeviceId> {
+        let of = |i: usize| match &self.nodes[i].action {
+            Action::Genesis { card, .. } | Action::Admit { card, .. } if self.nodes[i].id == member => Some(card.device.clone()),
+            Action::AddDevice { member: m, card } if m == member => Some(card.device.clone()),
+            _ => None,
+        };
+        set.iter().filter(|i| self.nodes[*i].allowed).filter_map(of).collect()
     }
 
     fn at(&self, id: &str, past: &Bits) -> Option<usize> {
@@ -585,7 +738,7 @@ impl Log {
             _ => None,
         };
         // The author acts for this member of the zone.
-        let speaks = |m: &str| st.members.get(m).is_some_and(|x| x.devices.contains_key(author) || x.person == author);
+        let speaks = |m: &str| st.members.get(m).is_some_and(|x| x.devices.contains_key(author) || x.person == author || x.words.contains(author));
         let holds = |claim: &str| -> Option<usize> {
             let i = self.at(claim, past)?;
             let m = self.holder(i)?;
@@ -593,7 +746,7 @@ impl Log {
         };
         let as_owner = |under: &str| holds(under).is_some_and(|i| self.owns(i));
         match action {
-            Action::Genesis { .. } => false,
+            Action::Genesis { .. } | Action::Unknown => false,
             Action::Admit { under, role, card, vouched } => as_owner(under) && *role != ZoneRole::Owner && card.check_vouched(&self.zone, vouched),
             Action::Promote { under, member } => as_owner(under) && st.members.contains_key(member),
             Action::SetRole { under, member, role } => as_owner(under) && *role != ZoneRole::Owner && st.members.contains_key(member),
@@ -604,11 +757,19 @@ impl Log {
                     && !claims.is_empty() && claims.iter().all(|c| self.at(c, past).is_some_and(|c| self.holder(c).is_some() && self.may_revoke(u, c)))
             }
             Action::AddDevice { member, card } => speaks(member) && person_of(member) == Some(&card.person) && card.check(&self.zone),
-            Action::RemoveDevice { member, device } => speaks(member) && st.members[member].devices.contains_key(device),
+            // Also one that is out already: see [`crate::join::come_back`].
+            Action::RemoveDevice { member, device } => speaks(member) && self.devices_ever(member, past).contains(device),
             Action::Undo { member, removals } => {
                 person_of(member).is_some_and(|p| p == author)
                     && removals.iter().all(|r| self.at(r, past).is_some_and(|r| matches!(&self.nodes[r].action, Action::RemoveDevice { member: m, .. } if m == member)))
             }
+            Action::Words { member, words, .. } => speaks(member) && person_of(member) != Some(&words.key) && words.check(&self.zone, member),
+            // Not with other words: they say nothing about whose these are.
+            Action::Refuse { member, key } => {
+                st.members.get(member).is_some_and(|x| x.devices.contains_key(author) || x.person == author)
+                    && past.iter().any(|i| self.nodes[i].allowed && matches!(&self.nodes[i].action, Action::Words { member: m, words, .. } if m == member && words.key == *key))
+            }
+            Action::Version { under, version } => as_owner(under) && *version > 1,
             Action::Key { key, sealed } => {
                 key.len() == 64
                     && sealed.keys().cloned().collect::<BTreeSet<_>>() == st.devices()
@@ -624,7 +785,14 @@ fn check_op(op: &Op) -> Result<Body> {
         return Err(Error::Invalid("op too large"));
     }
     keys::verify(&op.author, &Op::bytes(&op.author, &op.body), &op.signature).map_err(|_| Error::Invalid("signature"))?;
-    let b: Body = serde_json::from_slice(&op.body).map_err(|_| Error::Invalid("op"))?;
+    // Dropping what a later version made would also cut off everything built on it.
+    #[derive(Deserialize)]
+    struct Unknown {
+        parents: BTreeSet<OpId>,
+    }
+    let b: Body = serde_json::from_slice(&op.body)
+        .or_else(|_| serde_json::from_slice::<Unknown>(&op.body).map(|u| Body { parents: u.parents, action: Action::Unknown }))
+        .map_err(|_| Error::Invalid("op"))?;
     if b.parents.len() > MAX_PARENTS {
         return Err(Error::Invalid("too many parents"));
     }
@@ -648,6 +816,7 @@ impl View<'_> {
         }
         let c = self.log.nodes[i].allowed
             && match self.frozen_by(i) {
+                _ if let Action::Refuse { key, .. } = &self.log.nodes[i].action => !self.relies(&self.log.nodes[i].op.author, key),
                 removals if removals.is_empty() => self.device_ok(i) && self.owner_ok(i),
                 removals => removals.into_iter().all(|x| self.counted_for(x, i)),
             };
@@ -658,7 +827,7 @@ impl View<'_> {
     /// The ownership an op acts under.
     fn ownership(&self, i: usize) -> Option<usize> {
         match &self.log.nodes[i].action {
-            Action::Admit { under, .. } | Action::Promote { under, .. } | Action::SetRole { under, .. } | Action::Settings { under, .. } | Action::Revoke { under, .. } => {
+            Action::Admit { under, .. } | Action::Promote { under, .. } | Action::SetRole { under, .. } | Action::Settings { under, .. } | Action::Revoke { under, .. } | Action::Version { under, .. } => {
                 Some(self.log.index[under]).filter(|u| self.log.owns(*u))
             }
             _ => None,
@@ -692,6 +861,43 @@ impl View<'_> {
         self.set.iter().any(|u| self.log.nodes[u].allowed && matches!(&self.log.nodes[u].action, Action::Undo { removals, .. } if removals.contains(id)))
     }
 
+    /// Rule 6: `who` (a device or the key of other words) has made or agreed to the words with this
+    /// `key`, or everyone who let them in had. Looks at what is allowed only, not at what counts,
+    /// so it ends.
+    ///
+    /// A thief can sign with a stolen device as if it hadn't seen what it did before. So "had"
+    /// means: unless they knew at that point that they let `who` in. And *everyone*, or a thief
+    /// could tie others to words of their own by letting them in once more.
+    fn relies(&self, who: &str, key: &str) -> bool {
+        self.relied(who, key, None, &mut BTreeSet::new())
+    }
+
+    fn relied(&self, who: &str, key: &str, before: Option<usize>, seen: &mut BTreeSet<(String, Option<usize>)>) -> bool {
+        // Going round in circles says nothing either way.
+        if who == key || !seen.insert((who.into(), before)) {
+            return true;
+        }
+        let nodes = &self.log.nodes;
+        let mut let_in = vec![];
+        let mut first = false;
+        for i in self.set.iter().filter(|i| nodes[*i].allowed) {
+            match &nodes[i].action {
+                Action::Words { words, .. } if nodes[i].op.author == who && words.key == key && before.is_none_or(|b| i == b || !nodes[i].past.has(b)) => return true,
+                Action::Words { words, .. } if words.key == who => let_in.push(i),
+                Action::AddDevice { card, .. } if card.device == who => let_in.push(i),
+                Action::Genesis { card, .. } | Action::Admit { card, .. } if card.device == who => first = true,
+                _ => {}
+            }
+        }
+        !first && !let_in.is_empty() && let_in.into_iter().all(|i| self.relied(&nodes[i].op.author, key, Some(i), seen))
+    }
+
+    fn refused(&mut self, made: usize) -> bool {
+        let (log, set) = (self.log, self.set);
+        let Action::Words { words, .. } = &log.nodes[made].action else { return false };
+        set.iter().any(|f| matches!(&log.nodes[f].action, Action::Refuse { key, .. } if *key == words.key) && log.nodes[f].past.has(made) && self.counts(f))
+    }
+
     fn device_ok(&mut self, i: usize) -> bool {
         let (log, set) = (self.log, self.set);
         let n = &log.nodes[i];
@@ -702,6 +908,12 @@ impl View<'_> {
         for r in set.iter() {
             let Action::RemoveDevice { member, device } = &log.nodes[r].action else { continue };
             if *device != n.op.author || !self.apart(r, i) || !log.nodes[r].allowed {
+                continue;
+            }
+            // Someone who relies on these words can't take them away by removing who made them.
+            if let Action::Words { words, .. } = &n.action
+                && self.relies(&log.nodes[r].op.author, &words.key)
+            {
                 continue;
             }
             let by_recovery_key = log.nodes[log.index[member]].person() == Some(&log.nodes[r].op.author);
@@ -717,6 +929,7 @@ impl View<'_> {
         n.past.iter().any(|a| match &log.nodes[a].action {
             Action::Genesis { card, .. } | Action::Admit { card, .. } => card.device == *author || card.person == *author,
             Action::AddDevice { card, .. } => card.device == *author && self.counts(a),
+            Action::Words { words, .. } => words.key == *author && self.counts(a) && !self.refused(a),
             _ => false,
         }) || matches!(n.action, Action::Genesis { .. })
     }
@@ -779,7 +992,7 @@ impl View<'_> {
                 last.map(|(_, r)| *r).min().unwrap_or(first)
             };
             let name = if card.who.is_empty() { &card.name } else { &card.who }.clone();
-            st.members.insert(m.clone(), Member { person: card.person.clone(), name, role, devices: BTreeMap::from([(card.device.clone(), card.name.clone())]), claims });
+            st.members.insert(m.clone(), Member { person: card.person.clone(), name, role, devices: BTreeMap::from([(card.device.clone(), card.name.clone())]), claims, words: BTreeSet::new() });
         }
         for i in set.iter() {
             if let Action::AddDevice { member, card } = &log.nodes[i].action
@@ -787,6 +1000,13 @@ impl View<'_> {
                 && self.counts(i)
             {
                 m.devices.insert(card.device.clone(), card.name.clone());
+            }
+            if let Action::Words { member, words, .. } = &log.nodes[i].action
+                && let Some(m) = st.members.get_mut(member)
+                && self.counts(i)
+                && !self.refused(i)
+            {
+                m.words.insert(words.key.clone());
             }
         }
         // A removed device stays removed; it would have to come back with a new key.

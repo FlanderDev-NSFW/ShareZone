@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.sharezone_ffi.FileRecord
@@ -48,6 +49,8 @@ sealed interface Screen {
     data class ZoneSettings(val zone: String) : Screen
     data object Settings : Screen
     data object Health : Screen
+    /** Another recovery phrase, to be written down. */
+    data object NewPhrase : Screen
 
     /** Where "Back" leads, if anywhere inside the app. */
     val back: Screen?
@@ -56,7 +59,7 @@ sealed interface Screen {
             is Invite -> Zone(zone)
             is People -> Zone(zone)
             is ZoneSettings -> Zone(zone)
-            Health -> Settings
+            Health, NewPhrase -> Settings
             else -> null
         }
 
@@ -96,6 +99,9 @@ interface Actions {
     fun edit(start: Start) {}
     fun begin() {}
     fun copyPhrase(words: String) {}
+    fun setWritten(written: Boolean) {}
+    fun renewPhrase() {}
+    fun answerPhrase(id: String, yes: Boolean) {}
     fun edit(link: LinkForm) {}
     fun openLink() {}
     fun createZone(server: String, name: String) {}
@@ -136,6 +142,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
     val busy = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
     val start = MutableStateFlow(Start())
+    /** Instead of a lost recovery phrase, while it's shown. */
+    val renewal = MutableStateFlow<Start?>(null)
     val link = MutableStateFlow(LinkForm())
     val files = MutableStateFlow<List<FileRecord>>(emptyList())
     /** The file open in the gallery. */
@@ -147,7 +155,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
     val health = MutableStateFlow<Health.State?>(null)
     val over = MutableStateFlow<Over?>(null)
     /** For the next zone: where the last one is. */
-    val server = MutableStateFlow(saved.getString(SERVER, null) ?: BuildConfig.DEFAULT_SERVER)
+    val server = MutableStateFlow(saved.getString(SERVER, null).orEmpty())
     private val failed = mutableSetOf<ULong>()
 
     private fun place(state: Core.State, me: MeRecord?, at: Screen): Screen = when {
@@ -201,6 +209,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
 
     override fun navigate(to: Screen) {
         viewing.value = null
+        renewal.value = if (to == Screen.NewPhrase) Start(phrase = newPhrase()) else null
         at.value = to
         look()
     }
@@ -259,6 +268,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
     override fun copyPhrase(words: String) {
         copy(words, secret = true)
         message.value = "Copied. Paste them into your password manager, for example."
+    }
+
+    override fun setWritten(written: Boolean) = renewal.update { it?.copy(written = written) }
+
+    override fun renewPhrase() {
+        val words = renewal.value?.takeIf { it.written }?.phrase ?: return
+        task {
+            val failed = it.renewPhrase(words)
+            message.value = if (failed.isEmpty()) "Your new recovery phrase works in all your zones. Your other devices ask whether it was you: say yes there."
+            else "The new recovery phrase doesn't work in ${failed.joinToString()} yet. Try again."
+            navigate(Screen.Settings)
+        }
+    }
+
+    override fun answerPhrase(id: String, yes: Boolean) = task {
+        it.answerPhrase(id, yes)
+        Core.lists(it)
+        message.value = if (yes) "The new recovery phrase is used from now on." else "It doesn't work, and the device that made it is no longer in these zones."
     }
 
     private fun copy(text: String, secret: Boolean = false) {
@@ -382,9 +409,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
     }
 
     override fun createZone(server: String, name: String) {
-        val at = server.trim().ifEmpty { BuildConfig.DEFAULT_SERVER }
-        if (name.isBlank()) {
-            message.value = "Give the zone a name."
+        val at = server.trim()
+        if (name.isBlank() || at.isEmpty()) {
+            message.value = if (name.isBlank()) "Give the zone a name." else "Enter the address of a server. You or someone you know runs it."
             return
         }
         task {
@@ -503,7 +530,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), Actions {
             try {
                 Core.scope.async { Core.startOver(anyway) }.await()
                 over.value = null
-                server.value = BuildConfig.DEFAULT_SERVER
+                server.value = ""
                 link.value = LinkForm()
                 at.value = Screen.Home
             } catch (e: SzException) {

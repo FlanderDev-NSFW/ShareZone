@@ -20,6 +20,7 @@ import org.robolectric.annotation.Config
 import uniffi.sharezone_ffi.MeRecord
 import uniffi.sharezone_ffi.PairingRecord
 import uniffi.sharezone_ffi.Phase
+import uniffi.sharezone_ffi.PhraseQuestion
 import uniffi.sharezone_ffi.Policy
 import uniffi.sharezone_ffi.PrefsRecord
 import uniffi.sharezone_ffi.Purpose
@@ -37,6 +38,7 @@ class ScreensTest : ScreenTest() {
     private val does = object : Actions {
         override fun begin() { calls += "begin" }
         override fun copyPhrase(words: String) { calls += "copy phrase" }
+        override fun answerPhrase(id: String, yes: Boolean) { calls += "phrase $id $yes" }
         override fun invite(zone: String, purpose: Purpose, role: Role) { calls += "invite $purpose $role" }
         override fun shareLink(p: PairingRecord, zoneName: String) { calls += "share $zoneName" }
         override fun confirm(pairing: ULong) { calls += "confirm $pairing" }
@@ -117,6 +119,22 @@ class ScreensTest : ScreenTest() {
         ui.onNodeWithText("It's the same: let it in").assertIsDisplayed()
         p = pairing(Purpose.PERSON, Stage.Failed("The other side didn't answer in time. Try again with a new link."))
         shots("pairing-failed")
+    }
+
+    @Test fun anotherRecoveryPhrase() {
+        val q = PhraseQuestion("ab", "Laptop", listOf("Family", "Work"))
+        val z = zone().copy(notice = "The mailbox is full.", phraseMissing = true)
+        show { Page(emptyList(), emptyList(), listOf(z), does, listOf(q)) { home(listOf(z), emptyList(), MediaScanner.Access(true, false, true), 0, "", false, does) {} } }
+        ui.onNodeWithText("made on your device “Laptop”, for “Family”, “Work”", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("The mailbox is full.", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("doesn't bring you back into this zone", substring = true).assertIsDisplayed()
+        ui.onNodeWithText("It wasn't me").performClick()
+        assertTrue("too soon", calls.isEmpty())
+        shots("phrase-question")
+        Thread.sleep(900)
+        ui.onNodeWithText("It wasn't me").performClick()
+        ui.onNodeWithText("It was me").performClick()
+        assertEquals(listOf("phrase ab false", "phrase ab true"), calls)
     }
 
     @Test fun openingALink() {

@@ -20,7 +20,7 @@ use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Image, PathPromptOptions, SharedString, Task, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px,
     size,
 };
-use sharezone_accountless::hub::{Hub, Pairing, Phase, Prefs, Stage, Transfer, ZoneView, explain};
+use sharezone_accountless::hub::{Hub, Pairing, Phase, Prefs, Stage, Transfer, WordsQuestion, ZoneView, explain};
 use sharezone_accountless::zone::Shared;
 use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, Paths, Role, Status};
 use sharezone_desktop::platform;
@@ -34,7 +34,8 @@ use theme::*;
 use tray::TrayState;
 use widgets::*;
 
-pub const DEFAULT_SERVER: &str = "https://sharezone.flander.dev";
+/// How to set up a server.
+pub const SERVER_HELP: &str = "https://github.com/FlanderDev-NSFW/ShareZone#your-own-server";
 
 /// Messages from the tray and from other launches (single instance).
 #[derive(Debug)]
@@ -111,6 +112,10 @@ pub struct Root {
     start: Start,
     /// The user says that they wrote the phrase down.
     written: bool,
+    /// Other recovery words than before, to be written down.
+    new_words: Option<Zeroizing<String>>,
+    /// Those that were made on other devices, and since when the question is there.
+    words_questions: Vec<(WordsQuestion, std::time::Instant)>,
     /// A link was opened for which the recovery phrase is missing.
     needs_words: bool,
     in_name: Entity<TextInput>,
@@ -147,7 +152,7 @@ pub struct Root {
 
 impl Root {
     pub fn new(cx: &mut Context<Self>, paths: Paths, keys: KeySource, engine: Option<Arc<Engine>>, tray_ok: bool, tray: watch::Sender<TrayState>, startup_error: Option<String>) -> Self {
-        let server = Engine::saved_server(&paths).unwrap_or_else(|| DEFAULT_SERVER.into());
+        let server = Engine::saved_server(&paths).unwrap_or_default();
         let device = platform::computer_name();
         let fonts = system_fonts();
         Self {
@@ -169,12 +174,14 @@ impl Root {
             message: startup_error.map(|e| (e, true, std::time::Instant::now())),
             start: Start::New,
             written: false,
+            new_words: None,
+            words_questions: Vec::new(),
             needs_words: false,
             in_name: cx.new(|cx| TextInput::new(cx, "What others see, for example Anna", "")),
             in_device: cx.new(|cx| TextInput::new(cx, "Name of this computer", &device)),
             in_link: cx.new(|cx| TextInput::new(cx, "Paste the link here", "")),
             in_words: cx.new(|cx| TextInput::new(cx, "The twelve words", "")),
-            in_server: cx.new(|cx| TextInput::new(cx, DEFAULT_SERVER, &server)),
+            in_server: cx.new(|cx| TextInput::new(cx, "For example https://zones.example.org", &server)),
             in_zone: cx.new(|cx| TextInput::new(cx, "For example Family", "")),
             in_rename: cx.new(|cx| TextInput::new(cx, "New name", "")),
             panel: None,
@@ -257,6 +264,8 @@ impl Root {
         F: Future<Output = sharezone_accountless::Result<T>> + Send + 'static,
     {
         let Some(hub) = self.hub() else { return };
+        // What went wrong before has nothing to do with this.
+        self.message.take_if(|(_, is_err, _)| *is_err);
         let fut = f(hub);
         self.run(cx, async move { fut.await.map_err(|e| explain(&e)) }, done);
     }
@@ -339,6 +348,9 @@ impl Root {
         self.zones = hub.zones();
         self.zones.sort_by_key(|z| (z.settings.name.to_lowercase(), z.id));
         self.broken = hub.broken();
+        let before = std::mem::take(&mut self.words_questions);
+        let since = |q: &WordsQuestion| before.iter().find(|(b, _)| b.id == q.id).map_or_else(std::time::Instant::now, |(_, t)| *t);
+        self.words_questions = hub.words_questions().into_iter().map(|q| (since(&q), q)).map(|(t, q)| (q, t)).collect();
         if let Screen::Zone(z) = self.screen {
             if self.zone(&z).is_none() {
                 self.navigate(Screen::Home, cx);
@@ -376,7 +388,7 @@ impl Root {
         self.tray.send_replace(TrayState {
             active: self.hub().is_some_and(|h| h.me().is_some()),
             paused: self.status.paused_until.is_some(),
-            waiting: questions + codes,
+            waiting: questions + codes + self.words_questions.len(),
             problem: self.zones.iter().find_map(|z| z.problem.is_some().then(|| "The server can't be reached".to_string())),
         });
     }
@@ -404,6 +416,7 @@ impl Root {
 
     fn navigate(&mut self, s: Screen, cx: &mut Context<Self>) {
         self.sure = None;
+        self.new_words = None;
         self.close_gallery(cx);
         if self.screen != s {
             self.panel = None;

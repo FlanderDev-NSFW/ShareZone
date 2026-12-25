@@ -1,5 +1,8 @@
 package dev.sharezone
 
+import uniffi.sharezone_ffi.PhraseQuestion
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,6 +70,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
     val zones by Core.zones.collectAsStateWithLifecycle()
     val pairings by Core.pairings.collectAsStateWithLifecycle()
     val transfers by Core.transfers.collectAsStateWithLifecycle()
+    val phrases by Core.phrases.collectAsStateWithLifecycle()
     val zone = zones.firstOrNull { it.id == screen.ofZone }
     val title = when (screen) {
         is Screen.Zone -> zone?.name ?: "Zone"
@@ -76,6 +80,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
         Screen.Link -> "Open a link"
         Screen.Settings -> "Settings"
         Screen.Health -> "Check setup"
+        Screen.NewPhrase -> "New recovery phrase"
         else -> "ShareZone"
     }
     Scaffold(
@@ -100,7 +105,7 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
         Box(Modifier.padding(pad).fillMaxSize().imePadding()) {
             /** Questions and codes come first, wherever the user is. */
             @Composable
-            fun page(content: LazyListScope.() -> Unit) = Page(pairings, transfers, zones, vm, content)
+            fun page(content: LazyListScope.() -> Unit) = Page(pairings, transfers, zones, vm, phrases, content)
             when (val s = screen) {
                 Screen.Opening -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 is Screen.Broken -> BrokenScreen(s.why, vm)
@@ -124,6 +129,10 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
                     val over by vm.over.collectAsStateWithLifecycle()
                     page { item { Spaced { SettingsPage(prefs, push, me, zones, theme, over, vm) } } }
                 }
+                Screen.NewPhrase -> {
+                    val new by vm.renewal.collectAsStateWithLifecycle()
+                    page { new?.phrase?.let { words -> item { Spaced { PhrasePage(words, new?.written == true, busy, true, vm::setWritten, vm::renewPhrase, vm::back, vm) } } } }
+                }
                 Screen.Health -> {
                     val health by vm.health.collectAsStateWithLifecycle()
                     page { health?.let { item { Spaced { HealthPage(it, onRequestAccess, vm) } } } }
@@ -146,12 +155,13 @@ fun AppUi(vm: AppViewModel, onRequestAccess: () -> Unit) {
 }
 
 @Composable
-fun Page(pairings: List<PairingRecord>, transfers: List<TransferRecord>, zones: List<ZoneRecord>, does: Actions, content: LazyListScope.() -> Unit) {
+fun Page(pairings: List<PairingRecord>, transfers: List<TransferRecord>, zones: List<ZoneRecord>, does: Actions, phrases: List<PhraseQuestion> = emptyList(), content: LazyListScope.() -> Unit) {
     val below = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = below + 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (pairings.isNotEmpty() || transfers.any { it.phase == uniffi.sharezone_ffi.Phase.Question }) item(key = "cards") {
+        if (pairings.isNotEmpty() || phrases.isNotEmpty() || transfers.any { it.phase == uniffi.sharezone_ffi.Phase.Question }) item(key = "cards") {
             Spaced {
                 AskCards(transfers, does)
+                phrases.forEach { PhraseCard(it, does) }
                 PairingCards(pairings, zones, does)
             }
         }
@@ -200,6 +210,8 @@ fun LazyListScope.home(zones: List<ZoneRecord>, broken: List<String>, access: Me
     item { Status(zones, broken) }
 }
 
+private const val SERVER_HELP = "https://github.com/FlanderDev-NSFW/ShareZone#your-own-server"
+
 @Composable
 private fun NewZone(server: String, open: Boolean, busy: Boolean, does: Actions) {
     var shown by rememberSaveable { mutableStateOf(open) }
@@ -208,11 +220,21 @@ private fun NewZone(server: String, open: Boolean, busy: Boolean, does: Actions)
     var at by rememberSaveable(server) { mutableStateOf(server) }
     Group("New zone") {
         Field("Name", name, words = true) { name = it }
-        Field("Server", at, uri = true) { at = it }
-        Text("The server passes messages on. It can't read them.", style = MaterialTheme.typography.bodySmall)
-        Button({ does.createZone(at, name) }, enabled = !busy && name.isNotBlank()) { Text("Create") }
+        Field("Server, for example https://zones.example.org", at, uri = true) { at = it }
+        Text("The server passes messages on, and can't read them. You or someone you know runs it.", style = MaterialTheme.typography.bodySmall)
+        val open = LocalUriHandler.current
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button({ does.createZone(at, name) }, enabled = !busy && name.isNotBlank() && at.isNotBlank()) { Text("Create") }
+            TextButton({ open.openUri(SERVER_HELP) }) { Text("How to set one up") }
+        }
     }
 }
+
+/** What the user should know or do about a zone. */
+fun warnings(z: ZoneRecord): List<String> = if (!z.isIn) emptyList() else listOfNotNull(
+    z.notice?.let { "“${z.name}”: $it" },
+    "“${z.name}”: your recovery phrase doesn't bring you back into this zone. Make a new one in the settings.".takeIf { z.phraseMissing },
+)
 
 /** How it stands with the servers, and whether that's fine. */
 fun status(zones: List<ZoneRecord>, ago: (Long) -> String): Pair<Boolean, String>? {
@@ -233,6 +255,7 @@ fun status(zones: List<ZoneRecord>, ago: (Long) -> String): Pair<Boolean, String
 @Composable
 private fun Status(zones: List<ZoneRecord>, broken: List<String>) = Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
     broken.forEach { Text("A zone can't be opened: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+    zones.flatMap(::warnings).forEach { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     status(zones, ::agoText)?.let { (fine, text) ->
         Text(text, color = if (fine) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
@@ -249,6 +272,7 @@ fun SettingsPage(prefs: PrefsRecord?, push: String, me: MeRecord?, zones: List<Z
     Group("You") {
         me?.let { Text("${it.name}, on “${it.device}”") }
         Text("There is no account: your zones exist only on the devices in them. Your recovery phrase isn't stored anywhere, so keep what you wrote down.", style = MaterialTheme.typography.bodyMedium)
+        OutlinedButton({ does.navigate(Screen.NewPhrase) }, Modifier.fillMaxWidth()) { Text("I lost my recovery phrase…", textAlign = TextAlign.Center) }
         OutlinedButton({ does.askStartOver(true) }, Modifier.fillMaxWidth()) { Text("Remove ShareZone's data from this phone…", textAlign = TextAlign.Center) }
     }
     Text("ShareZone ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)

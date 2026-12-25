@@ -7,6 +7,7 @@ use sharezone_accountless::hub::{DEVICE_VALID, Hub, PERSON_VALID, Pairing, Stage
 use sharezone_accountless::join::{Kind, Link, Purpose};
 use sharezone_accountless::phrase;
 use sharezone_proto::ZoneId;
+use zeroize::Zeroizing;
 
 use super::input::{Submit, TextInput};
 use super::theme::*;
@@ -70,6 +71,43 @@ impl Root {
         div().size_full().flex().items_center().justify_center().child(c).into_any_element()
     }
 
+    /// The words, to be written down. `again`: instead of ones that are lost.
+    pub(super) fn render_phrase(&self, c: Div, words: Zeroizing<String>, again: bool, cx: &mut Context<Self>) -> Div {
+        let mut list = div().grid().grid_cols(3).gap_2().p_3().rounded_md().bg(rgb(BG));
+        for (i, w) in words.split_whitespace().enumerate() {
+            list = list.child(row().gap_1().child(label(format!("{}.", i + 1)).w(px(20.))).child(div().font_family(self.mono_font.clone()).child(w.to_string())));
+        }
+        c
+            .child(heading("Your recovery phrase"))
+            .child(div().text_sm().child("Write these twelve words down and keep them somewhere safe. If you ever lose all your devices, they bring you back into your zones."))
+            .child(list)
+            .child(label("They are shown only now, and nobody can look them up for you. Whoever has them can take your place, so don't send them to anyone."))
+            .when(again, |c| c.child(label("The old ones go on working for whoever has them.")))
+            .child(toggle("written", "I've written them down", self.written).on_click(click(cx, |this, _| this.written = !this.written)))
+            .child(
+                row()
+                    .justify_end()
+                    .child(button("phrase-back", if again { "Cancel" } else { "Back" }, false).on_click(click(cx, move |this, _| if again { this.new_words = None } else { this.start = Start::New })))
+                    .child(button("phrase-copy", "Copy", false).on_click(click(cx, move |this, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(words.to_string()));
+                        this.info("Copied. Paste them into your password manager, for example.");
+                    })))
+                    .child(button("phrase-go", "Continue", self.written).when(!self.written, |b| b.opacity(0.5)).on_click(click(cx, move |this, cx| {
+                        if this.written {
+                            if again { this.use_new_words(cx) } else { this.begin(cx) }
+                        }
+                    }))),
+            )
+    }
+
+    fn use_new_words(&mut self, cx: &mut Context<Self>) {
+        let Some(words) = self.new_words.take() else { return };
+        self.ask(cx, |hub| async move { hub.new_words(&words).await }, |this, failed: Vec<String>, _| match failed.is_empty() {
+            true => this.info("Your new recovery phrase works in all your zones. Your other devices ask whether it was you: say yes there."),
+            false => this.error(format!("The new recovery phrase doesn't work in {} yet. Try again.", failed.join(", "))),
+        });
+    }
+
     pub(super) fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let page = |c: Div| div().id("welcome").size_full().overflow_y_scroll().child(div().min_h_full().flex().items_center().justify_center().p_6().child(c)).into_any_element();
         // A link was opened: that goes first.
@@ -83,32 +121,7 @@ impl Root {
             cx.notify();
         }));
         if let Start::Phrase(words) = &self.start {
-            let words = words.clone();
-            let mut list = div().grid().grid_cols(3).gap_2().p_3().rounded_md().bg(rgb(BG));
-            for (i, w) in words.split_whitespace().enumerate() {
-                list = list.child(row().gap_1().child(label(format!("{}.", i + 1)).w(px(20.))).child(div().font_family(self.mono_font.clone()).child(w.to_string())));
-            }
-            let c = c
-                .child(heading("Your recovery phrase"))
-                .child(div().text_sm().child("Write these twelve words down and keep them somewhere safe. If you ever lose all your devices, they bring you back into your zones."))
-                .child(list)
-                .child(label("They are shown only now, and nobody can look them up for you. Whoever has them can take your place, so don't send them to anyone."))
-                .child(toggle("written", "I've written them down", self.written).on_click(click(cx, |this, _| this.written = !this.written)))
-                .child(
-                    row()
-                        .justify_end()
-                        .child(button("phrase-back", "Back", false).on_click(click(cx, |this, _| this.start = Start::New)))
-                        .child(button("phrase-copy", "Copy", false).on_click(click(cx, move |this, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(words.to_string()));
-                            this.info("Copied. Paste them into your password manager, for example.");
-                        })))
-                        .child(button("phrase-go", "Continue", self.written).when(!self.written, |b| b.opacity(0.5)).on_click(click(cx, |this, cx| {
-                            if this.written {
-                                this.begin(cx);
-                            }
-                        }))),
-                );
-            return page(c);
+            return page(self.render_phrase(c, words.clone(), false, cx));
         }
         let (new, other, lost) = (matches!(self.start, Start::New), matches!(self.start, Start::OtherDevice), matches!(self.start, Start::LostDevices));
         let c = c

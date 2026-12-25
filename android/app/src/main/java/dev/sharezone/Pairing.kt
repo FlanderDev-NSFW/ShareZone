@@ -35,6 +35,7 @@ import com.journeyapps.barcodescanner.BarcodeEncoder
 import kotlinx.coroutines.delay
 import uniffi.sharezone_ffi.PairingRecord
 import uniffi.sharezone_ffi.Phase
+import uniffi.sharezone_ffi.PhraseQuestion
 import uniffi.sharezone_ffi.Purpose
 import uniffi.sharezone_ffi.Role
 import uniffi.sharezone_ffi.Stage
@@ -78,6 +79,14 @@ private fun Title(text: String) = Text(text, style = MaterialTheme.typography.ti
 @Composable
 private fun Code(code: String) =
     Text("${code.take(code.length / 2)} ${code.drop(code.length / 2)}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.displaySmall)
+
+@Composable
+fun PhraseCard(q: PhraseQuestion, does: Actions) = Framed {
+    Title("A new recovery phrase")
+    Text("It was made on your device “${q.madeOn}”, for ${q.zones.joinToString { "“$it”" }}. Was that you? If not, someone has that device, and it is removed from these zones.")
+    Button(seen(q.id) { does.answerPhrase(q.id, true) }, Modifier.fillMaxWidth()) { Text("It was me") }
+    OutlinedButton(seen(q.id) { does.answerPhrase(q.id, false) }, Modifier.fillMaxWidth()) { Text("It wasn't me") }
+}
 
 @Composable
 fun PairingCard(p: PairingRecord, zone: String, does: Actions) {

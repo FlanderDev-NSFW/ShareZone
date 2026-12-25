@@ -68,5 +68,5 @@ val bob = person("Bob", Role.MEMBER, device("Bob's phone"), canRemove = true)
 
 fun zone(name: String = "Family", people: List<PersonRecord> = listOf(anna, bob), isIn: Boolean = true, leaving: Boolean = false, push: PushState = PushState.FINE, problem: String? = null, lastContact: Long? = 1) = ZoneRecord(
     id = "z-$name", name = name, days = 7u, stripGps = false, people = people, isIn = isIn, leaving = leaving,
-    canShare = isIn && people[0].role != Role.VIEWER, owner = isIn && people[0].role == Role.OWNER, lastContact = lastContact, problem = problem, publish = true, autoPull = false, push = push,
+    canShare = isIn && people[0].role != Role.VIEWER, owner = isIn && people[0].role == Role.OWNER, lastContact = lastContact, problem = problem, notice = null, phraseMissing = false, publish = true, autoPull = false, push = push,
 )

@@ -86,6 +86,12 @@ impl Root {
         for (_, why) in &self.broken {
             c = c.child(health(false, format!("A zone can't be opened: {why}")));
         }
+        for z in self.zones.iter().filter(|z| z.is_in) {
+            let words = z.words_missing.then(|| "your recovery phrase doesn't bring you back into this zone. Make a new one in the settings.".to_string());
+            for why in z.notice.clone().into_iter().chain(words) {
+                c = c.child(health(false, format!("“{}”: {why}", z.settings.name)));
+            }
+        }
         let away: Vec<_> = self.zones.iter().filter(|z| z.problem.is_some()).collect();
         c = match away.first() {
             Some(z) => {
@@ -172,15 +178,18 @@ impl Root {
             .child(title("New zone"))
             .child(field("Name", &self.in_zone))
             .child(field("Server that passes messages on (it can't read them)", &self.in_server))
-            .child(row().justify_end().child(button("create-zone", "Create", true).on_click(click(cx, |this, cx| this.create_zone(cx)))));
+            .child(label("You or someone you know runs it."))
+            .child(row().justify_end().child(button("server-help", "How to set one up", false).on_click(|_, _, cx| cx.open_url(super::SERVER_HELP))).child(button("create-zone", "Create", true).on_click(click(cx, |this, cx| this.create_zone(cx)))));
         col.child(zones).child(div().flex().flex_wrap().gap_3().child(new).child(link)).child(self.render_health(cx)).into_any_element()
     }
 
     fn create_zone(&mut self, cx: &mut Context<Self>) {
         let (name, server) = (self.in_zone.read(cx).text(), self.in_server.read(cx).text());
-        let server = if server.trim().is_empty() { super::DEFAULT_SERVER.to_string() } else { server };
         if name.trim().is_empty() {
             return self.error("Give the zone a name.");
+        }
+        if server.trim().is_empty() {
+            return self.error("Enter the address of a server. You or someone you know runs it.");
         }
         let used = sharezone_accountless::hub::server_url(&server);
         self.ask(cx, |hub| async move { hub.create(&server, &name).await }, move |this, id, cx| {
@@ -191,13 +200,41 @@ impl Root {
         });
     }
 
+    fn answer_words(&mut self, id: String, yes: bool, cx: &mut Context<Self>) {
+        // As with [`Root::was_seen`].
+        if !self.words_questions.iter().any(|(q, t)| q.id == id && t.elapsed() > Duration::from_millis(800)) {
+            return;
+        }
+        self.ask(cx, |hub| async move { hub.answer_words(&id, yes).await }, move |this, _, cx| {
+            this.info(if yes { "The new recovery phrase is used from now on." } else { "It doesn't work, and the device that made it is no longer in these zones." });
+            this.on_news(cx);
+        });
+    }
+
     /// Requests that wait for this computer's user.
     pub(super) fn render_asks(&self, cx: &mut Context<Self>) -> Option<Div> {
         let asks: Vec<&Transfer> = self.transfers.iter().filter(|t| t.phase == Phase::Question).collect();
-        if asks.is_empty() {
+        if asks.is_empty() && self.words_questions.is_empty() {
             return None;
         }
         let mut col = div().flex().flex_col().gap_2().mb_4();
+        for (q, _) in &self.words_questions {
+            let zones: Vec<String> = q.zones.iter().map(|z| format!("“{z}”")).collect();
+            let answer = |yes: bool| {
+                let id = q.id.clone();
+                click(cx, move |this, cx| this.answer_words(id.clone(), yes, cx))
+            };
+            col = col.child(
+                card()
+                    .child(title("A new recovery phrase"))
+                    .child(div().text_sm().child(format!("It was made on your device “{}”, for {}. Was that you? If not, someone has that device, and it is removed from these zones.", q.made_on, zones.join(", "))))
+                    .child(
+                        row()
+                            .child(button(format!("words-yes-{}", q.id), "It was me", true).on_click(answer(true)))
+                            .child(button(format!("words-no-{}", q.id), "It wasn't me", false).on_click(answer(false))),
+                    ),
+            );
+        }
         for t in asks {
             let id = t.id;
             col = col.child(
@@ -300,6 +337,10 @@ impl Root {
             .child(title("You"))
             .children(me.map(|m| div().text_sm().child(format!("{}, on “{}”", m.name, m.device))))
             .child(label("There is no account: your zones exist only on the devices in them. Your recovery phrase isn't stored anywhere, so keep what you wrote down."))
+            .child(row().child(button("new-words", "I lost my recovery phrase…", false).on_click(click(cx, |this, _| {
+                this.written = false;
+                this.new_words = Some(sharezone_accountless::phrase::new());
+            }))))
             .child(label(format!("Data: {} and {} · Log: {}", zones.display(), index.display(), self.paths.log().display())))
             .child(if over {
                 let alone: Vec<String> = self.zones.iter().filter(|z| z.is_in && z.people.first().is_some_and(|p| p.me && p.devices.len() == 1)).map(|z| z.settings.name.clone()).collect();
@@ -323,6 +364,7 @@ impl Root {
             } else {
                 row().child(button("over", "Remove ShareZone's data from this computer…", false).on_click(click(cx, |this, _| this.sure = Some(Sure::StartOver))))
             });
+        let you = self.new_words.clone().map_or(you, |w| self.render_phrase(card().gap_3(), w, true, cx));
         div().flex().flex_col().gap_4().child(heading("Settings")).child(folders).child(sending).child(general).child(you).into_any_element()
     }
 

@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::{
     Error, Result,
     live::Bell,
-    log::{Action, Card, Log, Op, OpId, PersonId},
+    log::{Action, Card, Log, Op, OpId, PersonId, VERSION},
     mailbox::{MAX_MESSAGE, Mailbox},
     zone::{Me, Zone},
 };
@@ -106,6 +106,9 @@ impl Pace {
 pub struct Link {
     pub server: String,
     pub purpose: Purpose,
+    /// The rules of the zone ([`crate::log::VERSION`]). A later version may also join in a
+    /// different way: whoever doesn't know it needn't begin.
+    version: u8,
     zone: ZoneId,
     secret: [u8; 16],
     commit: [u8; 16],
@@ -113,7 +116,7 @@ pub struct Link {
 
 impl std::fmt::Display for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let raw = [&[self.purpose as u8 + 1], self.zone.as_bytes().as_slice(), &self.secret, &self.commit, self.server.as_bytes()].concat();
+        let raw = [&[(self.purpose as u8 + 1) | ((self.version - 1) << 4)], self.zone.as_bytes().as_slice(), &self.secret, &self.commit, self.server.as_bytes()].concat();
         write!(f, "{PREFIX}{}", b64::encode(&raw))
     }
 }
@@ -129,18 +132,21 @@ impl std::str::FromStr for Link {
         if raw.len() < 50 {
             return Err(bad());
         }
-        let purpose = match raw[0] {
+        let version = (raw[0] >> 4) + 1;
+        let purpose = match raw[0] & 15 {
+            _ if u32::from(version) > VERSION => return Err(Error::Outdated),
             1 => Purpose::Person,
             2 => Purpose::Device,
             3 => Purpose::Recover,
-            _ => return Err(bad()),
+            0 => return Err(bad()),
+            _ => return Err(Error::Outdated),
         };
         let part = |i: usize| <[u8; 16]>::try_from(&raw[i..i + 16]).expect("16 bytes");
         let server = String::from_utf8(raw[49..].to_vec()).map_err(|_| bad())?;
         if !server.starts_with("https://") && !server.starts_with("http://") {
             return Err(bad());
         }
-        Ok(Link { server, purpose, zone: Uuid::from_bytes(part(1)), secret: part(17), commit: part(33) })
+        Ok(Link { server, purpose, version, zone: Uuid::from_bytes(part(1)), secret: part(17), commit: part(33) })
     }
 }
 
@@ -255,10 +261,14 @@ impl Invite {
         if matches!(kind, Kind::Person(_)) && me.role != ZoneRole::Owner {
             return Err(Error::NotAllowed);
         }
+        if zone.is_outdated() {
+            return Err(Error::Outdated);
+        }
+        let version = u8::try_from(zone.log.version()).ok().filter(|v| *v <= 16).ok_or(Error::Outdated)?;
         let person = (kind == Kind::Device).then_some(me.person);
         let purpose = kind.purpose();
         let reveal = Reveal { nonce: rand::random::<[u8; 32]>().to_vec(), genesis: zone.log.root().clone(), purpose: purpose as u8, person };
-        let link = Link { server: zone.server.clone(), purpose, zone: zone.log.zone, secret: rand::random(), commit: commit(&zone.log.zone, &reveal) };
+        let link = Link { server: zone.server.clone(), purpose, version, zone: zone.log.zone, secret: rand::random(), commit: commit(&zone.log.zone, &reveal) };
         Ok(Invite { mailbox: rendezvous(&link), link, kind, reveal, until: Instant::now() + valid, hello: None, card: None, recovered: None, log_sent: false })
     }
 
@@ -353,9 +363,15 @@ impl Invite {
         if ops.is_empty() {
             return Err(Error::WrongPhrase);
         }
+        let mut log = zone.log.clone();
         for op in ops {
-            zone.log.add(op)?;
+            log.add(op)?;
         }
+        if log.member_of(&zone.key.id()).is_none() {
+            self.mailbox.put(&Message::Declined).await?;
+            return Err(Error::Transfer("These recovery words are your own, and they would take this device out. To add a device while you still have this one, use a link for a device of yours.".into()));
+        }
+        zone.log = log;
         let device = &self.hello.as_ref().expect("waited").device;
         zone.log.member_of(device).map(|(id, _)| id).ok_or(Error::NotAllowed)
     }
@@ -374,6 +390,39 @@ impl Invite {
             Kind::Recover => Err(Error::Invalid("card")),
         }
     }
+}
+
+/// What [`come_back`] did.
+pub struct Back {
+    pub device: DeviceKey,
+    pub ops: Vec<Op>,
+}
+
+/// The words let `device` in and all others of the person out.
+pub fn come_back(log: &mut Log, phrase: &DeviceKey, device: &DeviceKey, name: &str) -> Result<Back> {
+    let (member, key) = log.find_recovery(phrase).ok_or(Error::WrongPhrase)?;
+    let now = log.state().members.get(&member).ok_or(Error::NotAllowed)?.clone();
+    let mut new = vec![];
+    // The others first. Otherwise they could still remove the new one as if they knew nothing
+    // of their own removal. Those that are out already, too: they could make up words that seem
+    // older than that, and whoever removed them may have been a thief.
+    for device in log.all_devices(&member) {
+        new.push(log.act(&key, Action::RemoveDevice { member: member.clone(), device })?);
+    }
+    let card = Card::new(&log.zone, &now.person, device, name);
+    new.push(log.act(&key, Action::AddDevice { member: member.clone(), card })?);
+    let me = device.id();
+    // Whoever has other words isn't trusted any more, unless these came from there.
+    for other in now.words.iter().filter(|w| **w != key.id() && !log.relies(&me, w)).cloned().collect::<Vec<_>>() {
+        new.push(log.act(device, Action::Refuse { member: member.clone(), key: other })?);
+    }
+    // Said again, so that it doesn't matter what the old devices say about these words.
+    let again = log.words(&member).get(&key.id()).map(|w| w.words.clone());
+    if let Some(words) = again {
+        new.push(log.act(device, Action::Words { member, words, told: BTreeMap::new() })?);
+    }
+    let ops = new.iter().map(|id| log.get(id).expect("just made").clone()).collect();
+    Ok(Back { device: DeviceKey::from_seed(&device.seed()), ops })
 }
 
 /// The joiner's side.
@@ -475,14 +524,8 @@ impl Join {
         for op in ops {
             log.add(op)?;
         }
-        let (member, key) = log.find_recovery(self.phrase.as_ref().ok_or(Error::WrongPhrase)?).ok_or(Error::WrongPhrase)?;
-        let old = log.state().members.get(&member).ok_or(Error::NotAllowed)?.devices.clone();
-        let card = Card::new(&log.zone, &key.id(), &self.key, &self.hello.name);
-        let mut new = vec![log.act(&key, Action::AddDevice { member: member.clone(), card })?];
-        for device in old.into_keys() {
-            new.push(log.act(&key, Action::RemoveDevice { member: member.clone(), device })?);
-        }
-        Ok(new.iter().map(|id| log.get(id).expect("just made").clone()).collect())
+        let phrase = self.phrase.as_ref().ok_or(Error::WrongPhrase)?;
+        Ok(come_back(&mut log, phrase, &self.key, &self.hello.name)?.ops)
     }
 
     /// Waits for the inviter's yes.

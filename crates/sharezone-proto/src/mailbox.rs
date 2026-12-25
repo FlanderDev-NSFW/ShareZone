@@ -16,6 +16,14 @@ const REQUEST: &[u8] = b"sharezone/v2/box-request\0";
 pub const WATCHING: &str = "watching";
 pub const NEWS: &str = "news";
 
+/// Comes before [`WATCHING`], with those of the watched mailboxes that aren't empty, and before
+/// [`NEWS`], with those that something was put into.
+#[derive(Serialize, Deserialize)]
+pub struct Named {
+    #[serde(rename = "in")]
+    pub addresses: Vec<String>,
+}
+
 /// Asks to be told of news in a mailbox.
 #[derive(Serialize, Deserialize)]
 pub struct Watch {

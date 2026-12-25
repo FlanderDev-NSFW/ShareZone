@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-pub const DEFAULT_SERVER: &str = "https://sharezone.flander.dev";
 pub const UNIT: &str = "sharezone-cli.service";
 
 #[derive(Debug, Clone)]

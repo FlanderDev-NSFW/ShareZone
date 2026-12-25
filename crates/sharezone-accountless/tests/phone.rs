@@ -207,6 +207,8 @@ async fn asleep_until_someone_knocks() {
     // The phone does something in between, and sleeps again.
     anna.hub.sync().await.unwrap();
     anna.hub.sleep().await;
+    // Not only the first half of it.
+    bob.hub.sync().await.unwrap();
     bob.hub.download(home, f.entry).await.unwrap();
     assert_eq!(*service.zones.lock().unwrap(), [Some(home)]);
     assert_eq!(anna.hub.knocked(b"something else"), None);
