@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run this version of the server on another machine: copies the setup there over ssh, pulls the
-# published image and (re)starts what changed. Data stays in the Docker volumes.
+# published image and (re)starts what changed. Docker volumes are never deleted.
 # Usage: SZ_DEPLOY_HOST=<ssh host> ./deploy.sh [--local]
 #   --local  an unreleased server: build the image over there from deploy/bin
 #            (tools/build-server.sh arm64) instead of pulling it
