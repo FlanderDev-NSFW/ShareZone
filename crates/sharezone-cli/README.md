@@ -24,6 +24,8 @@ sharezone-cli invite Home --as member                  # prints a link and a QR 
 
 **After losing all devices:** someone in your zone runs `sharezone-cli invite <zone> --as recover` (or does the same in an app), and you run `sharezone-cli join '<link>' --name Anna`. It asks for the twelve words, or reads them from standard input.
 
+**After losing only the twelve words:** `sharezone-cli phrase new` prints new ones for all your zones. Your other devices ask whether that was you; `phrase accept` and `phrase refuse` answer such a question here.
+
 **The service:**
 
 ```bash

@@ -33,10 +33,18 @@ A mailbox's address is an Ed25519 public key. The private key and the encryption
 - Items are encrypted with XChaCha20-Poly1305 and padded to 1, 4, 16, 64 or 256 KiB. Other sizes are refused.
 - **In memory only**, 30 days at most. Each start of the server has a random number; if it changed, devices put back what's missing. Nothing is lost as long as one device that has it comes online.
 - A full mailbox refuses new items; it doesn't push out old ones.
-- **Access code:** a server can ask for one (`SZ_ACCESS_CODE`). It's part of the address, `https://example.org/<code>`, so zones and links carry it along. It keeps strangers from using the server, nothing more: everyone in a zone can see it.
-- **News at once:** on the WebSocket `/live`, a device names the mailboxes it wants to watch, each request signed like the others. The server then only says "news", and the device reads as usual. An idle zone causes no requests. There's one connection per zone, so that the server isn't told that two zones belong to the same device (§8 says what it can guess). If the connection breaks, devices come back after a pause that grows and is partly random.
+- **Access code:** a server can ask for one (`SZ_ACCESS_CODE`). It's part of the address, `https://example.org/<code>`, so zones and links carry it along. It keeps strangers from using the server and its relay, nothing more: everyone in a zone can see it.
+- **Limits per network address** (`limits.rs`), for servers that are open to everyone: how much it may leave there (64 MiB at once and a tenth of that more per day, so that one address never takes up more than half of the memory), requests (20 per second, 1000 at once) and live connections (200). In IPv6, a /56 counts as one address. The server counts in memory only what came from an address, not which items or mailboxes. With an access code, the first limit is off.
+- **News at once:** on the WebSocket `/live`, a device names the mailboxes it wants to watch, each request signed like the others. The server then says "news" and in which of them, and the device reads those. An idle zone causes no requests. There's one connection per zone, so that the server isn't told that two zones belong to the same device (§8 says what it can guess). If the connection breaks, devices come back after a pause that grows and is partly random.
 
 The current key's mailbox holds the whole log. The mailboxes of earlier keys only get a pointer to a later key: the key op, sealed to the devices that are still in. A device that was away follows from one to the next; a pointer has to fit everyone who had the earlier key and is still in, or another one is added. Someone who was removed sees that there was a change and how many devices there are, but no names and nothing further.
+
+**One mailbox for each two devices.** Whoever has the zone key can fill its mailbox with rubbish, and nobody sees who it was. So any two devices of a zone also have a mailbox that only they can find: its secret is made from their two device keys (X25519). It's nearly always empty, and used for this:
+
+- *The zone's mailbox is full.* Changes in who is in the zone go through the pair mailboxes then, so that whoever fills it can still be removed. If the key is at least an hour old and what still holds would fit well into a new mailbox (4 MiB), a device makes a new key, and with it an empty one. That also helps when it was filled up honestly.
+- *A key was sealed wrongly*, by mistake or on purpose: the device it doesn't fit says so, and another one gives it the key.
+
+Someone who fills up a pair mailbox only harms the messages between themselves and one other device.
 
 ## 4. The zone log
 
@@ -51,7 +59,10 @@ Every change is an op, signed by a device, that names the latest ops its author 
 | `revoke` | an owner, or oneself | removes from the zone; also leaving and stepping down |
 | `add_device`, `remove_device` | the person's devices or recovery key | |
 | `undo` | the recovery key | takes back removals of devices |
+| `words` | the person's devices | makes or agrees to further recovery words (§6) |
+| `refuse` | the person's devices | says that such words weren't theirs |
 | `key` | any device in the zone | the new zone key |
+| `version` | an owner | from now on, later rules count here (below) |
 | `settings` | an owner | the zone's name, how long files stay listed, whether location data is taken out of photos |
 
 **The rules**
@@ -63,12 +74,18 @@ Every change is an op, signed by a device, that names the latest ops its author 
 5. *A removal freezes the past.* What a removed owner did, and the remover knew of, stays as the remover saw it. Without this rule, a removed owner could make up something "earlier" that undoes it.
 6. *Stepping down ends an ownership everywhere*, including for what the same person's other device does with it at that moment.
 
+7. *New recovery words count unless another device of that person refuses them* that doesn't rely on them itself, by having made or agreed to them, or because everyone who let it in had. What a device can't have known when it was added doesn't tie it.
+
+**Later versions.** An op that a program doesn't know is kept and passed on, but changes nothing. That's only right for things that needn't be understood. So a zone has a version, 1 today, which an owner raises when changes need new rules; it never goes down. A program that doesn't know that version shows the zone as it was, says that ShareZone has to be updated, and does nothing in it any more: it would come to other results than the others. Links name the version as well. Kinds of messages, notes and files that a program doesn't know are left out or shown as "other".
+
 **Why a tree?** The hard question is what happens when two owners remove each other at the same time. Letting both removals count, as [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0) does, lets one rogue owner take everyone down with them. Letting the more senior one win needs an order that a removed owner can't fake; the [discussion in local-first/auth](https://github.com/local-first-web/auth/discussions/35) shows how a forgotten device of a removed admin comes back to do just that. In a tree the case doesn't exist: of two owners at most one can remove the other.
 
 **What that means for users**
 - Nobody can remove the creator. If the creator goes rogue, the others have to make a new zone.
 - Two owners made by the creator can't remove each other. The app has to say so ("Only Anna can remove Bob").
 - If the only owner leaves, the zone goes on, but nobody can invite or remove any more. The app has to ask for a successor first.
+
+- Any owner can raise the version, also one who only wants to do harm. Older programs then stop in this zone until they are updated, which doesn't help if there is no such version. An owner can do worse, though.
 
 ## 5. The zone key
 
@@ -96,7 +113,15 @@ The names that a person and a device have in a zone are set when joining. Changi
 
 Each person has a *recovery phrase*, made on the first start and shown once. Devices keep only its public key. For each zone they make a recovery key, use it to vouch for the first device, seal it to the phrase, put that into the log and forget it. So a stolen device can't take over, and any member's copy of the log can give the recovery key back.
 
-After losing all devices: enter the phrase on a new one, and let any member send a link. The phrase opens the recovery key, which signs in the new device and removes the old ones; membership and role stay. This takes one link per zone. Without a phrase, one is simply invited again as a new person. The creator of a zone should have it, since nobody else can restore their place.
+After losing all devices: enter the phrase on a new one, and let any member send a link. The phrase opens the recovery key, which signs in the new device and removes the old ones; membership and role stay. This takes one link per zone. Without a phrase, one is simply invited again as a new person. The creator of a zone should have it, since nobody else can restore their place. Coming back removes every device that person ever had in the zone, and with them what those had added.
+
+**Lost words.** As long as there is a device, it can make new words. They get a recovery key of their own in each zone. The person's other devices are told and ask: "Was that you?"
+
+- *Yes* makes the new words theirs, too.
+- *No* takes the words out, together with the device that made them. So someone with a stolen device can't use it to come back after the owner has removed it: the owner says no, or uses the old words, which count for more than what the stolen device did.
+- Nobody answers, or there is no other device: the new words work.
+- **The old words go on working.** Otherwise a thief could put them out of use. Someone whose words were *stolen* therefore has to leave and be invited again as a new person.
+- A zone whose words aren't the ones typed last shows that they won't bring one back there.
 
 ## 7. Files
 
@@ -130,7 +155,9 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
 
-The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't know who belongs to the server.
+**A copied file.** Two devices with the same keys would take each other's news for their own, and only one could be reached. Each presence names the transport key of the running program, so a device notices when someone else speaks for it. A restored backup is the usual case: the other one never answers, and everything goes on as before. If it does answer, two programs are running. Then one of them goes on as a device of its own, with "(copy)" after its name: it makes new keys, adds itself with the old ones and tells the user. Files that the copy knew as its own stay with the original.
+
+**The relay** is for whoever may use the server. It can't know who that is, so the web server in front of both asks the server first, with the access code that devices send along. Each device may send 8 MiB per second through it (`deploy/relay.toml`).
 
 ### Several zones on one device
 
@@ -146,14 +173,12 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 
 ## 9. Open points
 
-- **A member can block a mailbox** by filling it up, or lead a single absent device astray with a key that doesn't fit. It's signed, so everyone sees who it was, and an owner can remove them; but devices that were away then need a direct connection to someone, or a new link. A mailbox per pair of devices as a fallback would solve it.
-- **Abuse of open servers.** Anyone can create mailboxes. There is a limit per mailbox and in total; a server can ask for an access code; limits per IP address are still to do, and the relay is open to everyone.
+- **A member can fill up the zone's mailbox** again and again. It stays possible to remove them, but nobody can tell who it was: rubbish carries no signature.
+- **Open servers** can be filled up by someone with many network addresses. An access code helps.
 - **The log only grows.** 300 changes are about 140 KB and take well under a second to check. Summaries for old zones can come later. A key op names every device, and with the size limit for ops there's room for roughly 200.
 - **Rule 3 costs honest work** if an owner is removed while they were adding people offline. The app should show what was dropped.
 - **Names are free to choose.** Two people can use the same. The app should show the short key next to equal names.
-- **A copied zone file** (a restored backup, say) makes two devices with the same keys. Each takes the other's news for its own, and only one of them can be reached. The app should notice and link the copy as a new device.
-- **It breaks compatibility.** Zones, people and devices have to be set up again. So this should happen before a public release or not at all.
-- **A lost phrase can't be replaced** in zones one is already in. Someone who has lost only the phrase should be able to set a new one from their device; that needs a rule for what a thief with that device could do.
+- **Stolen recovery words** can't be put out of use (§6).
 - **The protocol** is our own combination of known parts and hasn't been reviewed by anyone else.
 
 ## 10. What the tests show
@@ -162,6 +187,8 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 
 - **Agreement:** random zones, with everyone acting on what they happen to know, come out the same for any order of the ops.
 - **Removed owners:** random attacks by removed owners, on their own old state and on the full one, change nothing for the others. These runs found holes that the design on paper had: rules 5 and 6 come from them. So did three in the prototype: made-up changes that kept putting the current key out of use, viewers who couldn't add a second device, and someone who was removed and promoted at the same time, and then waited for a key in the wrong mailbox.
+- **Recovery words:** the same with thieves who have one device of someone and make, agree to and refuse words with it. Whoever still has the old words, or an untouched device, gets their place back, and nothing the thief made holds after that. These runs found two holes, both in what a thief can claim not to have known.
+- **Rubbish in mailboxes, wrongly sealed keys, copies, backups and later versions** each have a test of their own (`src/tests.rs`).
 - **Over a real server** (HTTP, on one machine): random zones with joining, removals, absences and restarts of the server. Everyone who is in agrees after at most two rounds, and nobody who is out has the current key.
 - **What the server has** was searched for names, ids, keys, file names and addresses: nothing.
 - **Restarts:** in the random zones, programs also crash at any moment and go on from what they had last written. Files stay shared after a crash.
@@ -175,6 +202,8 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 - **The Android app**, without a phone: `crates/sharezone-ffi/tests/phones.rs` has two phones share a photo through the interface that Kotlin uses. `CoreTest.kt` runs the app itself on the JVM, with the real core and a real server: an update from the version with accounts, first start, inviting, comparing the number, files in both directions, a question answered from the notification, going to sleep and back, leaving everything, and beginning anew as someone's second device.
 
 - **Different networks:** release 0.7.0 on a PC and a Raspberry Pi in two networks, over a public server with an access code behind a Cloudflare tunnel: joining by link, a 20 MB file, and a 5 MB file with both sides set to go through the relay only.
+
+- **The setup in `deploy/`** with its web server and the real relay: only with the access code, limits also for those who pretend to be someone else, news at once, and a file through the relay (`tools/test-setup.sh`).
 
 Not tested: a real push service, a real phone, large zones, and long absences beyond the 30 days.
 

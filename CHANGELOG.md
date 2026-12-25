@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+**Update all devices and the server together.** Zones, people and settings stay.
+
+- **New recovery words:** if you lost yours, make new ones in the settings (`sharezone-cli phrase new`). They work in all zones you're in. Your other devices ask whether that was you; "no" also removes the device that made them. The old words go on working for whoever has them.
+- **No server is suggested any more.** When you make a zone, the app asks for the address of a server that you or someone you know runs. The README says how to set one up.
+- **A member can't block a zone any more** by filling up its mailbox: changes in who is in the zone still get around, and an hour later there is a new mailbox.
+- **Copied data** (the app's folder on a second computer, for example) is noticed: the copy goes on as a device of its own instead of getting in the other one's way.
+- **Later versions:** from now on, an app that is too old for a zone says so instead of getting it wrong.
+- **Fixed:** someone who left a zone while the server was away could stay in the others' lists.
+- **Server:** limits for what one network address may leave, request and keep open. The relay now asks for the access code, too.
+- **Server setup:** all settings are in `.env`, explained in `.env.example`, and `compose.yaml` needn't be changed any more. It can also run directly on the internet, with its own certificate. The versions of all parts are fixed.
+  - **If you run a server:** take all files from the new archive. The push server only starts with `COMPOSE_PROFILES=push` and `SZ_PUSH_URL=https://<its name>` in `.env`; that name used to be in `compose.yaml`.
+
 ## 0.7.0
 
 - **No more accounts, in all apps.** You start with a name and twelve recovery words instead of an invite and a password. You add people and your own devices with a link or QR code and compare a number; the server learns neither names nor zones nor who is in them. New: people who can only look, "Stop sharing" for a single file, sharing while the server is away (the others hear of it later), an option to hide your IP address from others, and getting back in with the recovery words after losing all devices.

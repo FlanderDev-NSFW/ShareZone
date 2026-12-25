@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// One that a later version adds counts as [`EntryKind::Other`] here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum EntryKind {
     Photo,
     Video,
@@ -34,6 +35,12 @@ impl EntryKind {
             "download" => Self::Download,
             _ => Self::Other,
         }
+    }
+}
+
+impl From<String> for EntryKind {
+    fn from(s: String) -> Self {
+        Self::parse(&s)
     }
 }
 
@@ -86,5 +93,14 @@ mod tests {
         assert!(m.name.ends_with(".jpg"));
         assert_eq!((m.name.chars().count(), m.mime.len()), (MAX_NAME_CHARS, 127));
         assert_eq!(m.clone().shortened(), m);
+    }
+
+    #[test]
+    fn kinds() {
+        for k in ["photo", "video", "screenshot", "screen_recording", "download", "other"] {
+            let read: EntryKind = serde_json::from_str(&format!("\"{k}\"")).unwrap();
+            assert_eq!((read.as_str(), serde_json::to_string(&read).unwrap()), (k, format!("\"{k}\"")));
+        }
+        assert_eq!(serde_json::from_str::<EntryKind>("\"hologram\"").unwrap(), EntryKind::Other);
     }
 }

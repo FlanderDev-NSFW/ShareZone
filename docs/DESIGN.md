@@ -102,8 +102,8 @@ ShareZone/
 iroh 1.x gives us, in a single library, LAN direct connections, QUIC hole-punching, relay fallback, and connections authenticated by the device's Ed25519 key. That's the whole transport ladder plus E2E in transit. The cost is native-only clients and a fast release cadence; pin the version and track security releases. **Verified in M0:** the iroh relay works behind the Cloudflare tunnel. Peers hole-punch direct within <0.4 s, even phone-on-mobile ↔ home over IPv6. Relay-only runs at about 1 MiB/s, limited by the home upload link. On Android the core must call `ndk_context::initialize_android_context` once through a small JNI function, which iroh's network monitoring needs.
 
 ### 3.3 Server components
-- **sharezone-server** (axum): mailboxes under `/api/v2`, a WebSocket that tells of news in them, `/health`. All in memory: at most 8 MiB per mailbox, 512 MiB altogether (`SZ_MEMORY_MB`), 30 days. After a restart the devices put back what is missing. With `SZ_ACCESS_CODE`, only under `/<code>/api/v2`.
-- **iroh relay** as a sidecar container; Caddy routes `/api/*` and `/<code>/api/*` to the server and everything else (`/relay`, `/ping`, `/generate_204`) to the relay, so both share one hostname.
+- **sharezone-server** (axum): mailboxes under `/api/v2`, a WebSocket that tells of news in them, `/health`. All in memory: at most 8 MiB per mailbox, 512 MiB altogether (`SZ_MEMORY_MB`), 30 days. After a restart the devices put back what is missing. With `SZ_ACCESS_CODE`, only under `/<code>/api/v2`. Limits per network address: ACCOUNTLESS.md §3.
+- **iroh relay** as a sidecar container; Caddy routes `/api/*` and `/<code>/api/*` to the server and everything else (`/relay`, `/ping`, `/generate_204`) to the relay, so both share one hostname. For `/relay` it first asks the server whether the access code is right (`/relay-allowed`).
 - **ntfy** for waking phones. Devices post to it themselves (Web Push, RFC 8291, aes128gcm; no VAPID, which ntfy's UnifiedPush topics don't require); the server has no part in it.
 
 ---
@@ -191,10 +191,11 @@ Request policy (auto in own zones · always ask · always auto) · Wi-Fi-only tr
 
 ## 9. Deployment (Pi)
 
-- `deploy/compose.yaml` (project `sharezone`, files in `~/sharezone` on the Pi): `caddy` on 127.0.0.1:62549 routes to `server:8080` and `relay:3340` (iroh relay, `--dev` behind the tunnel). `ntfy` runs on 127.0.0.1:62550 with `auth-default-access: deny-all` and the declarative ACL `*:up*:rw`, so only UnifiedPush topics work and no ntfy accounts exist. The server has no volume. `server-data`, which it had until 0.6, is neither used nor deleted.
+- Settings are in `.env` (see `deploy/.env.example`), and nothing else has to be changed. `compose.https.yaml` on top makes Caddy take ports 80 and 443 with certificates of its own; the Pi doesn't need it. The images have fixed versions: raise the relay's together with `iroh`.
+- `deploy/compose.yaml` (project `sharezone`, files in `~/sharezone` on the Pi): `caddy` on 127.0.0.1:62549 routes to `server:8080` and `relay:3340` (iroh relay, `--dev` behind the tunnel). `ntfy` (only with `COMPOSE_PROFILES=push`) runs on 127.0.0.1:62550 with `auth-default-access: deny-all` and the declarative ACL `*:up*:rw`, so only UnifiedPush topics work and no ntfy accounts exist. The server has no volume. `server-data`, which it had until 0.6, is neither used nor deleted.
 - The server is the published image `ghcr.io/flanderdev-nsfw/sharezone-server` (arm64 and amd64): `debian:trixie-slim` plus the prebuilt binary, running as a non-root user. `.env` next to `compose.yaml` holds the version (`SZ_VERSION`).
 - Deploy: `SZ_DEPLOY_HOST=<host> deploy/deploy.sh` pulls the image of the current version there, copies the setup, writes `.env` and runs `docker compose up -d`. For an unreleased server: `tools/build-server.sh arm64`, then `deploy.sh --local` builds an image tagged `local` over there.
-- Server config is environment-only: `SZ_BIND`, `SZ_LOG`, `SZ_ACCESS_CODE`, `SZ_MEMORY_MB`; the last two go into `.env`, which `deploy.sh` keeps.
+- Server config is environment-only: `SZ_BIND`, `SZ_LOG`, `SZ_ACCESS_CODE`, `SZ_MEMORY_MB`, `SZ_IP_MB`, `SZ_CLIENT_IP` (the header in which the proxy names the caller; set in `compose.yaml`). What goes into `.env` over there is kept by `deploy.sh`.
 - Cloudflare public hostnames (already configured): `sharezone.flander.dev → http://127.0.0.1:62549` (server and `/relay`) and `push.flander.dev → http://127.0.0.1:62550`. Use `127.0.0.1`, not `localhost`, because of the IPv6 lesson from Nextcloud.
 - Respect Cloudflare's limits: small JSON or blob bodies (well under 100 MB), WebSocket heartbeats, and reconnect handling. The relay carries live QUIC-over-WebSocket. Cloudflare's terms on bulk relay traffic are accepted as a risk for now (§2) and should be revisited if relay volume grows.
 - Later: a UDP port forward for STUN or the iroh address-discovery service on the Pi to improve hole-punching.

@@ -15,7 +15,9 @@
 //!    once. Only the recovery key stands above them; it can also undo such removals.
 //! 5. Removing an owner freezes what they did under that ownership: it is judged by what the
 //!    removal's author knew. So nothing made up later can take that back either.
-//! 6. A person can get further recovery words from any of their devices ([`Words`]). Their other
+//! 6. Stepping down ends an ownership everywhere, also for what the same person's other devices
+//!    do with it at that moment.
+//! 7. A person can get further recovery words from any of their devices ([`Words`]). Their other
 //!    devices can refuse them, except those that rely on them ([`View::relies`]): that made or
 //!    agreed to them, or were let in by one that had, or by the words themselves.
 //!
@@ -861,7 +863,7 @@ impl View<'_> {
         self.set.iter().any(|u| self.log.nodes[u].allowed && matches!(&self.log.nodes[u].action, Action::Undo { removals, .. } if removals.contains(id)))
     }
 
-    /// Rule 6: `who` (a device or the key of other words) has made or agreed to the words with this
+    /// Rule 7: `who` (a device or the key of other words) has made or agreed to the words with this
     /// `key`, or everyone who let them in had. Looks at what is allowed only, not at what counts,
     /// so it ends.
     ///
