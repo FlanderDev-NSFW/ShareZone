@@ -41,7 +41,7 @@ You need a 64-bit Linux machine with Docker, such as a Raspberry Pi 4 or 5 or an
 
 There is nothing to back up: the server knows no people, devices or zones, and keeps only sealed messages in memory for devices that are away. If it starts again, the devices put back what is missing. The zones are on the devices, so what you should keep safe are your twelve recovery words.
 
-To update, change the version in `.env` and run `sudo docker compose up -d` again. The changelog says when `compose.yaml` changes too.
+To update, change the version in `.env` and run `sudo docker compose up -d` again. The changelog says when `compose.yaml` or `Caddyfile` change too; after that, also run `sudo docker compose restart caddy`.
 
 ## Build and contribute
 

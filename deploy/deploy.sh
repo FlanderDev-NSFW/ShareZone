@@ -25,4 +25,5 @@ fi
 ssh "$HOST" "cd $DIR && $GET"
 scp -q "${FILES[@]}" "$HOST:$DIR/"
 # Other settings in .env stay as they are.
-ssh "$HOST" "cd $DIR && touch .env && { grep -v '^SZ_VERSION=' .env || true; echo SZ_VERSION=$VERSION; } > .env.new && mv .env.new .env && sudo docker compose up -d --remove-orphans && sudo docker compose ps"
+# Only for its user: there may be an access code in it. Caddy and the relay read their files only when they start.
+ssh "$HOST" "cd $DIR && umask 077 && touch .env && { grep -v '^SZ_VERSION=' .env || true; echo SZ_VERSION=$VERSION; } > .env.new && mv .env.new .env && sudo docker compose up -d --remove-orphans && sudo docker compose restart caddy relay && sudo docker compose ps"
