@@ -7781,7 +7781,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-accountless"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "axum",
@@ -7814,7 +7814,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7837,7 +7837,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "hex",
@@ -7856,7 +7856,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-crypto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -7873,7 +7873,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-desktop"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -7914,7 +7914,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-ffi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "sharezone-accountless",
@@ -7931,7 +7931,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7941,7 +7941,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -7960,7 +7960,7 @@ dependencies = [
 
 [[package]]
 name = "sharezone-update"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "hex",

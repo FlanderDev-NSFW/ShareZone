@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 **Update all devices and the server together.** Zones, people and settings stay.
 
