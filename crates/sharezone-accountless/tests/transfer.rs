@@ -312,6 +312,26 @@ async fn only_what_was_shared_is_sent() {
     assert!(bob.get(&anna, &EntryId::nil()).await.is_err());
 }
 
+/// The file is cut off while it's being sent. What had come by then is good and stays.
+#[tokio::test]
+async fn a_file_that_gets_shorter_on_the_way() {
+    let h = host().await;
+    let (anna, bob) = two(&h, AlwaysAuto).await;
+    let big = content(80_000_000);
+    let e = anna.offer("big.bin", &big).await;
+    bob.on.sync().await.unwrap();
+    let path = anna.dir.path().join("big.bin");
+    let cut = std::sync::Once::new();
+    let moved = |_: u64| cut.call_once(|| std::fs::File::options().write(true).open(&path).unwrap().set_len(40_000_000).unwrap());
+    let err = bob.on.get(&anna.id, &e, &moved).await.unwrap_err().to_string();
+    assert!(err.contains("connection lost"), "{err}");
+    let part = std::fs::read(&bob.leftovers()[0]).unwrap();
+    assert!(!part.is_empty() && part.len() <= 40_000_000 && part == big[..part.len()]);
+    // The file is whole again: it goes on from there.
+    anna.write("big.bin", &big);
+    assert!(bob.get(&anna, &e).await.unwrap() == big);
+}
+
 #[tokio::test]
 async fn viewers_get_files_but_share_none() {
     let h = host().await;
@@ -366,6 +386,10 @@ async fn restarts_and_a_server_that_is_away() {
     let zone = on.stop().await.expect("nothing holds on to it");
     let (on, asks) = Online::start(zone, config(&dir.path().join("in"), AlwaysAuto)).await.unwrap();
     let anna = Dev { on, asks, dir, id };
+    anna.on.sync().await.unwrap();
+    // Bob still has the old address. The answer comes from the new one: started again, Anna
+    // doesn't know her file any more.
+    assert!(bob.get(&anna, &e).await.unwrap_err().contains("refused: the file is no longer shared"));
     let e = anna.offer("a.txt", b"hello").await;
     let after = at(&anna, &anna.id).await.unwrap();
     assert_ne!(before.transport, after.transport);

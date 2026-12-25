@@ -342,9 +342,11 @@ impl Online {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         let proof = self.sign.sign(&proof(&self.zone_id, self.ep.id().as_bytes(), conn.remote_id().as_bytes()));
         write_msg(&mut send, &Hello { v: PROTOCOL, device: self.device.clone(), proof, entry: *entry, offset }).await?;
+        let mut asked = false;
         let size = loop {
             match timed(ASK + STEP, "the answer", read_msg_max(&mut recv, MAX_MSG)).await? {
-                Reply::Wait => {}
+                Reply::Wait if !asked => asked = true,
+                Reply::Wait => return Err("the other device keeps this one waiting".into()),
                 Reply::Ready { size } => break size,
                 Reply::Refuse { reason } => return Err(format!("refused: {}", reason.chars().take(200).collect::<String>())),
             }
@@ -423,7 +425,11 @@ impl Online {
         }
         let f = tokio::fs::File::open(&local.path).await.map_err(|_| "the file is gone from the other device")?;
         write_msg(send, &Reply::Ready { size: local.size }).await?;
-        net::send(send, f, hello.offset, local.size, false, &Unwatched).await?;
+        if let Err(e) = net::send(send, f, hello.offset, local.size, false, &Unwatched).await {
+            // Nothing else may follow: the receiver would take a reason for part of the file.
+            let _ = send.reset(1u32.into());
+            return Err(e);
+        }
         let out: Outcome = timed(Duration::from_secs(600), "confirmation", read_msg_max(recv, MAX_MSG)).await?;
         if !out.ok {
             tracing::debug!("the receiver rejected the file: {:?}", out.detail);

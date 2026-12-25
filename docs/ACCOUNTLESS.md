@@ -147,7 +147,7 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - **What the server has** was searched for names, ids, keys, file names and addresses: nothing.
 - **Files:** real transfers over iroh on one machine, directly and through a real relay with direct connections turned off. Also an interrupted download that continues, damaged parts, a restart of the source, a server that is away, and a changed or withdrawn file. Strangers, a removed member, and a stolen or replayed proof are all refused.
 
-Not tested: different networks, phones, large zones, and long absences beyond the 30 days. Devices keep nothing across a restart of the program yet.
+Not tested: different networks, phones, large zones, and long absences beyond the 30 days. Devices keep nothing across a restart of the program yet, neither zones nor which files they share.
 
 ## 11. The way there
 
