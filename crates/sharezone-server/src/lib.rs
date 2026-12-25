@@ -1,153 +1,106 @@
-//! ShareZone server: accounts, devices, zones, encrypted listings, transfer requests,
-//! Web Push wake-ups and a WebSocket event stream. File bytes never pass through here
-//! (transfers use iroh; the iroh relay is a separate process).
+//! ShareZone server: blind mailboxes, through which the devices of a zone leave each other sealed
+//! messages (docs/ACCOUNTLESS.md §3). It has no accounts and no database, and knows neither
+//! people, devices nor zones. Files never pass through here: devices send them directly or
+//! through the iroh relay, a separate process.
 
-pub mod auth;
-pub mod db;
-pub mod error;
-pub mod events;
 pub mod mailbox;
-pub mod presence;
-pub mod push;
-pub mod routes;
-pub mod util;
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
+use std::net::SocketAddr;
+
+use anyhow::Context;
+use axum::{
+    Json, Router,
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::get,
 };
-
-use axum::Router;
-use sharezone_proto::{API_PREFIX, GlobalRole};
+use serde_json::json;
+use sharezone_proto::mailbox::PREFIX;
 use tokio::net::TcpListener;
 
-use crate::{db::Db, events::Hub, presence::Presence};
+use crate::mailbox::{Limits, Server};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
-    pub db_path: PathBuf,
-    /// Prefix rewrites applied to push endpoint URLs before posting, e.g.
-    /// `https://push.flander.dev` -> `http://ntfy:80` (post over the Docker network, not Cloudflare).
-    pub push_rewrites: Vec<(String, String)>,
-    /// How long a source device has to acknowledge a request before it counts as offline.
-    pub ack_timeout: Duration,
-    /// Where to write the first-run setup invite token (in addition to the log).
-    pub setup_invite_file: Option<PathBuf>,
-    /// `false`: only pass on what concerns files (DESIGN.md §14). Lists stay on the devices,
-    /// requests and addresses in memory, and lists stored earlier are erased at the start.
-    pub store_lists: bool,
+    /// If there are any, only who has one of them can use this server. They are part of the
+    /// address that zones are made with (`https://example.org/<code>`), so links carry them along.
+    pub access: Access,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Default)]
+pub struct Access(pub Vec<String>);
+
+/// Not for the log.
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} code(s)", self.0.len())
+    }
+}
+
+impl std::str::FromStr for Access {
+    type Err = anyhow::Error;
+
+    /// Separated by commas: a new one can be added before an old one goes.
+    fn from_str(s: &str) -> anyhow::Result<Access> {
+        let codes: Vec<String> = s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
+        for c in &codes {
+            let ok = (12..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            anyhow::ensure!(ok, "an access code needs 12 to 64 letters, digits, - or _");
+        }
+        Ok(Access(codes))
+    }
 }
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let push_rewrites = env("SZ_PUSH_REWRITE")
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|pair| pair.split_once('=').map(|(a, b)| (a.trim().to_string(), b.trim().to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let store_lists = match env("SZ_LISTS").as_deref() {
-            None | Some("server") => true,
-            Some("devices") => false,
-            Some(other) => anyhow::bail!("SZ_LISTS must be 'server' or 'devices', not {other:?}"),
-        };
+        let mut limits = Limits::default();
+        if let Some(mb) = env("SZ_MEMORY_MB") {
+            limits.total_bytes = mb.parse::<usize>().context("SZ_MEMORY_MB")? << 20;
+        }
         Ok(Config {
-            store_lists,
-            bind: env("SZ_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()).parse()?,
-            db_path: env("SZ_DB").unwrap_or_else(|| "/data/sharezone.db".into()).into(),
-            push_rewrites,
-            ack_timeout: Duration::from_millis(env("SZ_ACK_TIMEOUT_MS").map(|v| v.parse()).transpose()?.unwrap_or(15_000)),
-            setup_invite_file: env("SZ_SETUP_INVITE_FILE").map(PathBuf::from),
+            bind: env("SZ_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()).parse().context("SZ_BIND")?,
+            access: env("SZ_ACCESS_CODE").unwrap_or_default().parse().context("SZ_ACCESS_CODE")?,
+            limits,
         })
     }
 }
 
-#[derive(Clone)]
-pub struct AppState {
-    pub db: Db,
-    pub hub: Hub,
-    pub cfg: Arc<Config>,
-    pub http: reqwest::Client,
-    /// username -> (failures, window start ms) for login throttling.
-    pub login_failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
-    pub presence: Presence,
-    /// For zones without accounts (docs/ACCOUNTLESS.md).
-    pub mailbox: mailbox::Server,
-}
-
-impl AppState {
-    pub fn new(cfg: Config) -> anyhow::Result<Self> {
-        let db = Db::open(&cfg.db_path, cfg.store_lists)?;
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("sharezone-server/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        Ok(AppState { db, hub: Hub::new(), cfg: Arc::new(cfg), http, login_failures: Default::default(), presence: Presence::default(), mailbox: mailbox::Server::new(Default::default()) })
+pub fn app(access: &Access, mailboxes: &Server) -> Router {
+    let closed = !access.0.is_empty();
+    // Nothing here logs requests: which mailboxes belong together is nobody's business.
+    let mut app = Router::new().route("/health", get(async || Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))));
+    if closed {
+        for c in &access.0 {
+            app = app.nest(&format!("/{c}{PREFIX}"), mailboxes.router());
+        }
+    } else {
+        app = app.nest(PREFIX, mailboxes.router());
     }
+    app.fallback(async move |uri: Uri| nothing_here(uri.path(), closed))
 }
 
-pub fn app(state: AppState) -> Router {
-    let mailbox = state.mailbox.router();
-    Router::new()
-        .nest(API_PREFIX, routes::router())
-        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state)
-        // Not traced: which mailboxes belong together is nobody's business.
-        .nest(mailbox::PREFIX, mailbox)
-}
-
-/// Create a one-time admin invite if the server has no users yet. Returns the token if created.
-pub async fn bootstrap(state: &AppState) -> anyhow::Result<Option<String>> {
-    let token = util::random_token();
-    let hash = util::sha256_hex(token.as_bytes());
-    let created = state
-        .db
-        .call(move |c| {
-            let users: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-            if users > 0 {
-                return Ok(false);
-            }
-            let now = util::now_ms();
-            // Replace any earlier unused setup invite so only the newest token works.
-            c.execute("DELETE FROM invites WHERE created_by IS NULL AND used_by IS NULL", [])?;
-            c.execute(
-                "INSERT INTO invites(token_hash, created_by, role, created_at, expires_at) VALUES (?1, NULL, ?2, ?3, ?4)",
-                rusqlite::params![hash, GlobalRole::Admin.as_str(), now, now + 7 * 24 * 3600 * 1000],
-            )?;
-            Ok(true)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if !created {
-        return Ok(None);
+fn nothing_here(path: &str, closed: bool) -> Response {
+    // Apps before 0.7 show the message.
+    if path.starts_with("/api/v1/") {
+        let message = "This server works without accounts now. Please update ShareZone.";
+        return (StatusCode::GONE, Json(json!({ "code": "gone", "message": message }))).into_response();
     }
-    tracing::warn!("no users yet: one-time ADMIN SETUP INVITE (valid 7 days): {token}");
-    if let Some(path) = &state.cfg.setup_invite_file
-        && let Err(e) = std::fs::write(path, format!("{token}\n"))
-    {
-        tracing::warn!("could not write setup invite to {}: {e}", path.display());
-    }
-    Ok(Some(token))
+    if closed && path.contains(PREFIX) { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND }.into_response()
 }
 
-/// Bind, bootstrap, start background tasks and serve until the process ends.
+/// Serve until the process ends.
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(cfg.bind).await?;
-    let state = AppState::new(cfg)?;
-    serve(state, listener).await
+    serve(&cfg, TcpListener::bind(cfg.bind).await?).await
 }
 
-pub async fn serve(state: AppState, listener: TcpListener) -> anyhow::Result<()> {
-    bootstrap(&state).await?;
-    tokio::spawn(routes::janitor(state.clone()));
+pub async fn serve(cfg: &Config, listener: TcpListener) -> anyhow::Result<()> {
     tracing::info!("listening on {}", listener.local_addr()?);
-    axum::serve(listener, app(state)).await?;
+    if cfg.access.0.is_empty() {
+        tracing::info!("no SZ_ACCESS_CODE: whoever knows the address can use this server for their zones");
+    }
+    axum::serve(listener, app(&cfg.access, &Server::new(cfg.limits.clone()))).await?;
     Ok(())
 }

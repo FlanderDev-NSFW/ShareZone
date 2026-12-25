@@ -16,15 +16,14 @@ services:
     image: ghcr.io/flanderdev-nsfw/sharezone-server:${SZ_VERSION:-latest}
     init: true # stops at once when asked to
     environment:
-      SZ_LOG: "info,tower_http=warn"
-      # Post wake-ups over the Docker network instead of out through Cloudflare and back.
-      SZ_PUSH_REWRITE: "https://push.flander.dev=http://ntfy:80"
-      SZ_ACK_TIMEOUT_MS: "15000"
-      # "server": keep the encrypted file lists here. "devices": only pass data on; the devices
-      # keep the lists (all apps must be 0.7 or newer; erases the lists stored here).
-      # Set it in .env next to this file.
-      SZ_LISTS: "${SZ_LISTS:-server}"
-    volumes: ["server-data:/data"]
+      SZ_LOG: "info"
+      # Set these in .env next to this file.
+      # Empty: whoever knows the address can use this server for their zones. Otherwise 12 to 64
+      # letters and digits, and zones are made with https://<address>/<code>. Several codes:
+      # separated by commas. Zones made with a code stop working when it is taken away.
+      SZ_ACCESS_CODE: "${SZ_ACCESS_CODE:-}"
+      # The most that all waiting messages together may take.
+      SZ_MEMORY_MB: "${SZ_MEMORY_MB:-512}"
     restart: unless-stopped
 
   relay:
@@ -54,5 +53,4 @@ services:
     restart: unless-stopped
 
 volumes:
-  server-data:
   ntfy-data:

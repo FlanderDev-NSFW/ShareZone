@@ -7,12 +7,11 @@ use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 use serde::{Deserialize, Serialize};
 use sharezone_core::store::now_ms;
 use sharezone_proto::{DeviceId, b64};
-// Moves to the client's side once the server doesn't send any more.
-use sharezone_server::push;
 
 use crate::{
     Error, Result,
     notes::{Note, Signed},
+    push,
     zone::Zone,
 };
 

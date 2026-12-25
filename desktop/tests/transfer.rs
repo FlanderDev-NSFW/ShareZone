@@ -11,7 +11,7 @@ use sharezone_accountless::{join::Kind, phrase, zone::Shared};
 use sharezone_core::{Conditions, DetectOutcome, DetectedFile, EntryKind, store::now_ms};
 use sharezone_desktop::engine::{Cmd, Engine, Folder, KeySource, Paths, Role, Settings, share_paths};
 use sharezone_proto::{ZoneId, ZoneRole};
-use sharezone_server::{AppState, Config, serve};
+use sharezone_server::{Config, serve};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
@@ -86,17 +86,10 @@ fn desktop_sends_and_receives() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let origin = rt.block_on(async {
-        let cfg = Config {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            db_path: tmp.path().join("sz.db"),
-            push_rewrites: vec![],
-            ack_timeout: Duration::from_secs(3),
-            setup_invite_file: None,
-            store_lists: false,
-        };
-        let listener = tokio::net::TcpListener::bind(cfg.bind).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(AppState::new(cfg).unwrap(), listener));
+        let cfg = Config { bind: addr, access: Default::default(), limits: Default::default() };
+        tokio::spawn(async move { serve(&cfg, listener).await });
         format!("http://{addr}")
     });
 

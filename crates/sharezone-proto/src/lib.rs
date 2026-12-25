@@ -4,6 +4,8 @@
 //! Conventions: JSON over HTTPS under [`API_PREFIX`]; binary fields are base64url (no padding);
 //! timestamps are Unix milliseconds; a device id is the lowercase hex of its Ed25519 public key.
 
+pub mod mailbox;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

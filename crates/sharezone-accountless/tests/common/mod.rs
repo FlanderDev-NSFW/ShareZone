@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use sharezone_accountless::{
     join::{Invite, Join, Kind, Link},
-    server::{Limits, Server},
     zone::{Me, Zone},
 };
 use sharezone_core::{EntryKind, EntryMeta};
 use sharezone_crypto::DeviceKey;
 use sharezone_proto::ZoneRole;
+use sharezone_server::mailbox::{Limits, Server};
 use tokio::task::JoinHandle;
 
 pub const SOON: Duration = Duration::from_secs(20);
@@ -33,7 +33,7 @@ pub async fn host_at(addr: &str, limits: Limits) -> Host {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = axum::Router::new().nest(sharezone_accountless::server::PREFIX, server.router());
+    let app = axum::Router::new().nest(sharezone_proto::mailbox::PREFIX, server.router());
     Host { url, server, task: tokio::spawn(async move { axum::serve(l, app).await.unwrap() }) }
 }
 

@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -20,23 +20,18 @@ use axum::{
     response::Response,
     routing::get,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sharezone_crypto::keys;
-use sharezone_proto::b64;
+use sharezone_proto::{b64, mailbox::{NEWS, Page, SIZES, WATCHING, Watch, now, request_bytes}};
 use tokio::sync::{Notify, watch};
 
-/// Items have one of these sizes, so that their size says little.
-pub const SIZES: [usize; 5] = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 256 << 10];
-/// Next to the API for accounts, so that one server can do both.
-pub const PREFIX: &str = "/api/v2";
-const REQUEST: &[u8] = b"sharezone/v2/box-request\0";
 /// How far apart the clocks may be.
 const CLOCK: u64 = 300;
 /// Answers stay below about this size; the rest comes with the next request.
 const PAGE: usize = 1 << 20;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Limits {
     pub keep: Duration,
     pub box_bytes: usize,
@@ -104,48 +99,19 @@ pub struct Server {
 /// Mailboxes one connection can watch.
 const MAX_WATCHED: usize = 64;
 const PING: Duration = Duration::from_secs(30);
-/// From the server on `/live`: it now watches the mailboxes it was given.
-pub const WATCHING: &str = "watching";
-pub const NEWS: &str = "news";
-
-/// Asks to be told of news in a mailbox.
-#[derive(Serialize, Deserialize)]
-pub struct Watch {
-    pub address: String,
-    pub time: u64,
-    #[serde(with = "b64")]
-    pub signature: Vec<u8>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Page {
-    pub run: String,
-    /// Base64, oldest first.
-    pub items: Vec<String>,
-    /// To be passed as `since` next time.
-    pub next: u64,
-    pub more: bool,
-}
-
-/// What a request signs: it is only good for this box, content and moment.
-pub fn request_bytes(method: &str, address: &str, since: u64, time: u64, body: &[u8]) -> Vec<u8> {
-    [REQUEST, method.as_bytes(), b"\0", address.as_bytes(), &since.to_be_bytes(), &time.to_be_bytes(), &Sha256::digest(body)].concat()
-}
-
-pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
 
 impl Server {
     pub fn new(limits: Limits) -> Server {
         Server { limits, run: hex::encode(rand::random::<[u8; 8]>()), start: Instant::now(), boxes: Default::default(), watched: Default::default(), closed: watch::Sender::new(false) }
     }
 
-    /// To be nested at [`PREFIX`].
+    /// To be nested at [`sharezone_proto::mailbox::PREFIX`].
     pub fn router(&self) -> Router {
         Router::new()
             .route("/box/{address}", get(read).post(put))
             .route("/live", get(live))
+            // For devices, before they make a zone here: this is the right place.
+            .route("/hello", get(async || "ShareZone"))
             .layer(DefaultBodyLimit::max(SIZES[SIZES.len() - 1]))
             .with_state(self.clone())
     }

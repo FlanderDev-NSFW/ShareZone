@@ -33,6 +33,7 @@ A mailbox's address is an Ed25519 public key. The private key and the encryption
 - Items are encrypted with XChaCha20-Poly1305 and padded to 1, 4, 16, 64 or 256 KiB. Other sizes are refused.
 - **In memory only**, 30 days at most. Each start of the server has a random number; if it changed, devices put back what's missing. Nothing is lost as long as one device that has it comes online.
 - A full mailbox refuses new items; it doesn't push out old ones.
+- **Access code:** a server can ask for one (`SZ_ACCESS_CODE`). It's part of the address, `https://example.org/<code>`, so zones and links carry it along. It keeps strangers from using the server, nothing more: everyone in a zone can see it.
 - **News at once:** on the WebSocket `/live`, a device names the mailboxes it wants to watch, each request signed like the others. The server then only says "news", and the device reads as usual. An idle zone causes no requests. There's one connection per zone, so that the server isn't told that two zones belong to the same device (§8 says what it can guess). If the connection breaks, devices come back after a pause that grows and is partly random.
 
 The current key's mailbox holds the whole log. The mailboxes of earlier keys only get a pointer to a later key: the key op, sealed to the devices that are still in. A device that was away follows from one to the next; a pointer has to fit everyone who had the earlier key and is still in, or another one is added. Someone who was removed sees that there was a change and how many devices there are, but no names and nothing further.
@@ -87,7 +88,7 @@ The link holds the server's address, the zone's id, a secret, and a commitment t
 
 The link names the zone's first op through the commitment, so the joiner ends up in this very zone and can check its log from the start. When the QR code is scanned from screen to screen, comparing the code adds little, and the app may leave it out. For a link sent through a messenger it matters.
 
-Only owners invite people. Any device can link another one of the same person, and one link brings all zones that the first device is in at that moment. A zone joined later on one device has to be linked to the others again. *Design only:* an optional access code for a server, included in the link.
+Only owners invite people. Any device can link another one of the same person, and one link brings all zones that the first device is in at that moment. A zone joined later on one device has to be linked to the others again.
 
 The names that a person and a device have in a zone are set when joining. Changing them later only counts for zones joined after that.
 
@@ -128,7 +129,7 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
 
-The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't know who belongs to the server. *Design only:* asking for the server's access code.
+The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't know who belongs to the server.
 
 ### Several zones on one device
 
@@ -145,7 +146,7 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 ## 9. Open points
 
 - **A member can block a mailbox** by filling it up, or lead a single absent device astray with a key that doesn't fit. It's signed, so everyone sees who it was, and an owner can remove them; but devices that were away then need a direct connection to someone, or a new link. A mailbox per pair of devices as a fallback would solve it.
-- **Abuse of open servers.** Anyone can create mailboxes. There is a limit per mailbox and in total; limits per IP address and the access code are still to do.
+- **Abuse of open servers.** Anyone can create mailboxes. There is a limit per mailbox and in total; a server can ask for an access code; limits per IP address are still to do, and the relay is open to everyone.
 - **The log only grows.** 300 changes are about 140 KB and take well under a second to check. Summaries for old zones can come later. A key op names every device, and with the size limit for ops there's room for roughly 200.
 - **Rule 3 costs honest work** if an owner is removed while they were adding people offline. The app should show what was dropped.
 - **Names are free to choose.** Two people can use the same. The app should show the short key next to equal names.
@@ -178,6 +179,6 @@ Not tested: a real push service, different networks, phones, large zones, and lo
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
 3. ~~Keeping zones on disk; live updates; waking phones by push; previews~~
 4. The apps: first start with a name only, zones by link or QR code, recovery phrase. ~~Desktop~~ (the old zones stay in `state.db`, which the new version neither reads nor deletes), Android, command line.
-5. Take out accounts, sessions, admin pages and the server's database.
+5. ~~Take out accounts, sessions, admin pages and the server's database~~
 
 **Related work:** [Keyhive](https://inkandswitch.com/keyhive/notebook/02) (group keys without a server), [local-first/auth](https://github.com/local-first-web/auth), [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0), and [SimpleX](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/SIMPLEX.md) (messaging without user ids).

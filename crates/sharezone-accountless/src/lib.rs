@@ -2,7 +2,6 @@
 //!
 //! - [`log`]: who is in a zone, agreed on by its devices without a server that orders changes.
 //! - [`phrase`]: the recovery phrase.
-//! - [`server`]: the blind mailbox, part of sharezone-server. Knows neither people, devices nor zones.
 //! - [`mailbox`]: the devices' side of it: encrypted, padded, signed for.
 //! - [`notes`]: files that are shared, and how devices can be reached.
 //! - [`transfer`]: files directly between devices that the zone log admits.
@@ -19,8 +18,7 @@ pub mod log;
 pub mod mailbox;
 pub mod notes;
 pub mod phrase;
-/// The blind mailbox server.
-pub use sharezone_server::mailbox as server;
+pub mod push;
 pub mod transfer;
 pub mod wake;
 pub mod zone;
@@ -45,6 +43,9 @@ pub enum Error {
     Disk(String),
     #[error("server: {0}")]
     Server(String),
+    /// It answers, but can't be used.
+    #[error("{0}")]
+    WrongServer(&'static str),
     #[error(transparent)]
     Crypto(#[from] sharezone_crypto::CryptoError),
 }

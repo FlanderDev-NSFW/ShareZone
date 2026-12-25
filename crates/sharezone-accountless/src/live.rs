@@ -11,12 +11,12 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use iroh::Watcher;
+use sharezone_proto::mailbox::{NEWS, PREFIX, WATCHING};
 use tokio::{net::TcpStream, task::JoinHandle, time::Instant};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message};
 
 use crate::{
     mailbox::Mailbox,
-    server::{NEWS, PREFIX, WATCHING},
     transfer::Online,
 };
 

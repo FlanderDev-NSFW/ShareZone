@@ -15,13 +15,13 @@ use sharezone_accountless::{
     join::{Join, Kind},
     live::Live,
     mailbox::Mailbox,
-    server::{Limits, NEWS, Server, WATCHING, Watch},
     transfer::{by_policy, Config, Online},
     zone::Zone,
 };
 use sharezone_core::RequestPolicy::AlwaysAuto;
 use sharezone_crypto::DeviceKey;
-use sharezone_proto::ZoneRole::Member;
+use sharezone_proto::{ZoneRole::Member, mailbox::{NEWS, WATCHING, Watch}};
+use sharezone_server::mailbox::{Limits, Server};
 use tempfile::TempDir;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -149,7 +149,7 @@ async fn silence() {
     let server = Server::new(Limits::default());
     let count = Arc::new(AtomicUsize::new(0));
     let c = count.clone();
-    let app = axum::Router::new().nest(sharezone_accountless::server::PREFIX, server.router()).layer(axum::middleware::from_fn(move |r: axum::extract::Request, next: axum::middleware::Next| {
+    let app = axum::Router::new().nest(sharezone_proto::mailbox::PREFIX, server.router()).layer(axum::middleware::from_fn(move |r: axum::extract::Request, next: axum::middleware::Next| {
         c.fetch_add(1, Ordering::SeqCst);
         next.run(r)
     }));

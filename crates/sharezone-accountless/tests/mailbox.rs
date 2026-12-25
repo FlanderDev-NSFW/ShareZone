@@ -8,7 +8,6 @@ use sharezone_accountless::{
     join::{Hello, Invite, Join, Kind, Link},
     log::{Action, Body, Card, Op},
     mailbox::Mailbox,
-    server::{Limits, SIZES, now, request_bytes},
     zone::Zone,
 };
 use sharezone_core::store::now_ms;
@@ -16,7 +15,9 @@ use sharezone_crypto::DeviceKey;
 use sharezone_proto::{
     ZoneRole::{Member, Owner, Viewer},
     b64,
+    mailbox::{SIZES, now, request_bytes},
 };
+use sharezone_server::mailbox::Limits;
 
 mod common;
 use common::*;

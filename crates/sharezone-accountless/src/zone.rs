@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sharezone_core::{EntryMeta, store::now_ms};
 use sharezone_crypto::{DeviceKey, hash::Hash, sealed};
-use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, ZoneRole, b64};
+use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, ZoneRole, b64, mailbox::Watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -17,7 +17,6 @@ use crate::{
     log::{Action, Card, Log, Op, OpId, Settings},
     mailbox::{MAX_MESSAGE, Mailbox},
     notes::{Listing, MAX_LISTED_MS, Presence, Signed},
-    server::Watch,
     wake::{Own, Push},
 };
 

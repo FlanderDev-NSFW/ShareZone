@@ -5,7 +5,9 @@
 }
 
 :80 {
-	handle /api/* {
+	# With SZ_ACCESS_CODE the code comes before /api.
+	@server path_regexp ^/([A-Za-z0-9_-]+/)?api/
+	handle @server {
 		reverse_proxy server:8080
 	}
 	handle {

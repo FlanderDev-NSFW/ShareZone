@@ -234,10 +234,12 @@ pub fn explain(e: &Error) -> String {
 }
 
 /// Everything through a relay on this very computer makes no sense, and a test server has none.
+/// The relay needs no access code, and whoever runs it doesn't have to see it.
 fn relay_of(server: &str) -> Option<String> {
-    let host = server.split("://").nth(1).unwrap_or(server);
+    let (scheme, rest) = server.split_once("://").unwrap_or(("https", server));
+    let host = rest.split('/').next().unwrap_or(rest);
     let local = ["localhost", "127.", "[::1]"].iter().any(|l| host.starts_with(l));
-    (!local).then(|| server.to_string())
+    (!local).then(|| format!("{scheme}://{host}"))
 }
 
 /// As the user typed it.
@@ -431,7 +433,10 @@ impl Hub {
 
     pub async fn create(self: &Arc<Self>, server: &str, zone: &str) -> Result<ZoneId> {
         let me = self.me().ok_or(Error::Invalid("a name is missing"))?;
-        self.add(Zone::create(&server_url(server), &name(zone)?, &me)?).await
+        let (server, zone) = (server_url(server), name(zone)?);
+        // Better now than a zone that nobody can ever be invited to.
+        crate::mailbox::check_server(&server).await?;
+        self.add(Zone::create(&server, &zone, &me)?).await
     }
 
     async fn add(self: &Arc<Self>, z: Zone) -> Result<ZoneId> {
@@ -1041,5 +1046,17 @@ async fn pull(hub: Weak<Hub>, o: Weak<Open>) {
         let Some(o) = o.upgrade() else { return };
         // Now and then without a reason: some failed, or the battery is charged again.
         let _ = tokio::time::timeout(Duration::from_secs(600), o.pull.notified()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_of;
+
+    #[test]
+    fn the_relay_is_at_the_servers_name() {
+        assert_eq!(relay_of("https://example.org/some-code-123").as_deref(), Some("https://example.org"));
+        assert_eq!(relay_of("https://example.org:8443").as_deref(), Some("https://example.org:8443"));
+        assert_eq!((relay_of("http://127.0.0.1:8080/x"), relay_of("http://localhost:1")), (None, None));
     }
 }

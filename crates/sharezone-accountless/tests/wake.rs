@@ -71,7 +71,7 @@ async fn pushed(State(p): State<Arc<Phone>>, body: Bytes) -> StatusCode {
     }
     p.knocks.lock().unwrap().push(body.clone());
     tokio::spawn(async move {
-        let plain = sharezone_server::push::decrypt(&p.secret, &p.auth, &body);
+        let plain = sharezone_accountless::push::decrypt(&p.secret, &p.auth, &body);
         // Only looks who it is; the zone isn't in use for that.
         let wanted = p.running.lock().unwrap().is_none() && p.config().0.load(&p.zone).unwrap().knocked(&plain);
         if wanted {

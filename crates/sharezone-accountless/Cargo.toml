@@ -11,13 +11,12 @@ publish.workspace = true
 sharezone-proto = { path = "../sharezone-proto" }
 sharezone-crypto = { path = "../sharezone-crypto" }
 sharezone-core = { path = "../sharezone-core" }
-# For the Web Push encryption only.
-sharezone-server = { path = "../sharezone-server" }
-axum = { version = "0.8.9", features = ["ws"] }
+aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 hex = "0.4"
 hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh"] }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "portmapper"] }
 rand = "0.8"
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -34,6 +33,7 @@ zeroize = "1"
 bip39 = { version = "2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-p256 = "0.13"
+sharezone-server = { path = "../sharezone-server" }
+axum = { version = "0.8.9", features = ["ws"] }
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "tls-ring"] }
 tempfile = "3"

@@ -9,12 +9,12 @@ use sharezone_accountless::{
     hub::{DEVICE_VALID, Event, Hub, PERSON_VALID, Pairing, Phase, Prefs, Stage},
     join::Kind,
     phrase as words,
-    server::Limits,
     zone::Shared,
 };
 use sharezone_core::{Conditions, DetectOutcome, DetectedFile, EntryKind, RequestPolicy};
 use sharezone_crypto::hash::blake3 as hash;
 use sharezone_proto::{ZoneId, ZoneRole};
+use sharezone_server::mailbox::Limits;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 struct Device {

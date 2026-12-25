@@ -38,7 +38,7 @@ use sharezone_core::{
     store::now_ms,
 };
 use sharezone_crypto::{DeviceKey, hash, keys};
-use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, b64};
+use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, b64, mailbox::Watch};
 use tokio::{
     sync::{OnceCell, mpsc, oneshot, watch},
     time::Instant,
@@ -50,7 +50,6 @@ use crate::{
     join::{Extra, Invite, Kind},
     log::{OpId, Settings, State},
     notes::Presence,
-    server::Watch,
     wake::{self, Push},
     zone::{Person, Shared, Zone},
 };

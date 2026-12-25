@@ -11,13 +11,10 @@ use hkdf::Hkdf;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use sharezone_crypto::DeviceKey;
-use sharezone_proto::b64;
+use sharezone_proto::{b64, mailbox::{PREFIX, Page, SIZES, Watch, now, request_bytes}};
 use zeroize::Zeroizing;
 
-use crate::{
-    Error, Result,
-    server::{PREFIX, Page, SIZES, Watch, now, request_bytes},
-};
+use crate::{Error, Result};
 
 const OVERHEAD: usize = 24 + 16 + 4;
 /// The most one message can hold.
@@ -32,6 +29,22 @@ pub struct Mailbox {
     since: u64,
 }
 
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::api::tls_config()).timeout(Duration::from_secs(20)).build().expect("plain client")
+}
+
+/// Whether zones can be made on this server.
+pub async fn check_server(server: &str) -> Result<()> {
+    use reqwest::StatusCode;
+    let r = client().get(format!("{}{PREFIX}/hello", server.trim_end_matches('/'))).send().await?;
+    match r.status() {
+        StatusCode::OK if r.text().await? == "ShareZone" => Ok(()),
+        StatusCode::FORBIDDEN => Err(Error::WrongServer("This server needs an access code: https://its.address/code")),
+        s if s.is_server_error() => Err(Error::Server(s.to_string())),
+        _ => Err(Error::WrongServer("There's no ShareZone server at this address, or one that is too old.")),
+    }
+}
+
 fn derive(secret: &[u8], what: &str) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(Some(b"sharezone/v2/mailbox"), secret).expand(what.as_bytes(), out.as_mut()).expect("32 bytes is a valid HKDF length");
@@ -40,8 +53,7 @@ fn derive(secret: &[u8], what: &str) -> Zeroizing<[u8; 32]> {
 
 impl Mailbox {
     pub fn new(server: &str, secret: &[u8]) -> Mailbox {
-        let http = reqwest::Client::builder().tls_backend_preconfigured(sharezone_core::api::tls_config()).timeout(Duration::from_secs(20)).build().expect("plain client");
-        Mailbox { server: format!("{}{PREFIX}", server.trim_end_matches('/')), http, sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
+        Mailbox { server: format!("{}{PREFIX}", server.trim_end_matches('/')), http: client(), sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
     }
 
     /// How far it was read, to go on from there with [`Mailbox::resume`].

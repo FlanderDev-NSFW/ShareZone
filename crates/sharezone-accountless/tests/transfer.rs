@@ -14,7 +14,6 @@ use iroh::SecretKey;
 use sharezone_accountless::{
     join::Kind,
     mailbox::Mailbox,
-    server::Limits,
     transfer::{by_policy, Ask, Config, Online},
     wake::Push,
     zone::Zone,
@@ -30,6 +29,7 @@ use sharezone_proto::{
     ZoneRole::{Member, Viewer},
     b64,
 };
+use sharezone_server::mailbox::Limits;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 
