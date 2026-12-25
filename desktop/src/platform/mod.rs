@@ -54,6 +54,19 @@ impl Request {
     }
 }
 
+/// This program's file. After an update while it runs, Linux names the old one, "… (deleted)";
+/// the new one is in the same place.
+pub fn exe() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe().map(in_place)
+}
+
+fn in_place(p: std::path::PathBuf) -> std::path::PathBuf {
+    match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) if !p.exists() => s.into(),
+        _ => p,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +98,16 @@ mod tests {
         assert_eq!(being_written(&p), cfg!(windows));
         drop(f);
         assert!(!being_written(&p));
+    }
+
+    #[test]
+    fn own_file_after_an_update() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sharezone");
+        assert_eq!(in_place(p.clone()), p);
+        let gone = d.path().join("sharezone (deleted)");
+        assert_eq!(in_place(gone.clone()), p);
+        std::fs::write(&gone, "").unwrap();
+        assert_eq!(in_place(gone.clone()), gone, "really called that");
     }
 }

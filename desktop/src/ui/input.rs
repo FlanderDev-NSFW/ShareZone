@@ -14,8 +14,6 @@ use super::theme::{ACCENT, FIELD, FIELD_BORDER, PLACEHOLDER, rgb};
 
 actions!(text_input, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Submit]);
 
-const MASK: char = '•';
-
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("TextInput");
     cx.bind_keys([
@@ -40,7 +38,6 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
-    masked: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -57,7 +54,6 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: initial.to_string().into(),
             placeholder: placeholder.to_string().into(),
-            masked: false,
             selected_range: initial.len()..initial.len(),
             selection_reversed: false,
             marked_range: None,
@@ -66,11 +62,6 @@ impl TextInput {
             scroll: px(0.),
             is_selecting: false,
         }
-    }
-
-    pub fn masked(mut self) -> Self {
-        self.masked = true;
-        self
     }
 
     pub fn text(&self) -> String {
@@ -170,13 +161,13 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.masked {
+        if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.masked {
+        if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -192,20 +183,6 @@ impl TextInput {
         if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
     }
 
-    /// Content offset → offset in the displayed (possibly masked) text.
-    fn to_display(&self, offset: usize) -> usize {
-        if self.masked { self.content[..offset].chars().count() * MASK.len_utf8() } else { offset }
-    }
-
-    fn from_display(&self, offset: usize) -> usize {
-        if self.masked {
-            let n = offset / MASK.len_utf8();
-            self.content.char_indices().nth(n).map_or(self.content.len(), |(i, _)| i)
-        } else {
-            offset
-        }
-    }
-
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
         if self.content.is_empty() {
             return 0;
@@ -217,7 +194,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        self.from_display(line.closest_index_for_x(position.x - bounds.left()))
+        line.closest_index_for_x(position.x - bounds.left())
     }
 
     fn select_to(&mut self, offset: usize, _window: &Window, cx: &mut Context<Self>) {
@@ -345,8 +322,8 @@ impl EntityInputHandler for TextInput {
         let layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() + layout.x_for_index(self.to_display(range.start)), bounds.top()),
-            point(bounds.left() + layout.x_for_index(self.to_display(range.end)), bounds.bottom()),
+            point(bounds.left() + layout.x_for_index(range.start), bounds.top()),
+            point(bounds.left() + layout.x_for_index(range.end), bounds.bottom()),
         ))
     }
 
@@ -357,7 +334,7 @@ impl EntityInputHandler for TextInput {
     fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         let local = self.last_bounds?.localize(&point)?;
         let layout = self.last_layout.as_ref()?;
-        Some(self.offset_to_utf16(self.from_display(layout.closest_index_for_x(local.x))))
+        Some(self.offset_to_utf16(layout.closest_index_for_x(local.x)))
     }
 }
 
@@ -402,10 +379,10 @@ impl Element for TextElement {
     ) -> PrepaintState {
         let input = self.input.read(cx);
         let style = window.text_style();
-        let shown: SharedString = if input.masked { MASK.to_string().repeat(input.content.chars().count()).into() } else { input.content.clone() };
+        let shown = input.content.clone();
         let (display_text, color) = if input.content.is_empty() { (input.placeholder.clone(), rgb(PLACEHOLDER).into()) } else { (shown, style.color) };
         let run = TextRun { len: display_text.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
-        let runs = match input.marked_range.as_ref().filter(|_| !input.masked && !input.content.is_empty()) {
+        let runs = match input.marked_range.as_ref().filter(|_| !input.content.is_empty()) {
             Some(m) => vec![
                 TextRun { len: m.start, ..run.clone() },
                 TextRun { len: m.end - m.start, underline: Some(UnderlineStyle { color: Some(run.color), thickness: px(1.0), wavy: false }), ..run.clone() },
@@ -418,8 +395,8 @@ impl Element for TextElement {
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(display_text, font_size, &runs, None);
-        let sel = input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end);
-        let cursor = input.to_display(input.cursor_offset());
+        let sel = input.selected_range.start..input.selected_range.end;
+        let cursor = input.cursor_offset();
         // Longer than the field: show the part around the cursor.
         let cursor_x = if input.content.is_empty() { px(0.) } else { line.x_for_index(cursor) };
         let visible = bounds.size.width - px(2.);

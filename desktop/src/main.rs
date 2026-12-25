@@ -5,7 +5,7 @@
 //!     sharezone --background    start in the tray (autostart)
 //!     sharezone --share FILE…   share files (asks which zone); bare FILE arguments too
 //!     sharezone --quit          ask the running one to exit
-//!     sharezone --no-keyring    keep the device key without the keyring / Credential Manager
+//!     sharezone --no-keyring    keep the keys without the keyring / Credential Manager
 //!
 //! `SHAREZONE_HOME=<dir>` keeps all state under one folder (a second profile, tests).
 
@@ -16,9 +16,8 @@ mod ui;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use gpui::{App, AppContext, QuitMode};
+use gpui::{App, AppContext, Entity, QuitMode};
 use gpui_platform::application;
 use sharezone_desktop::engine::{Engine, KeySource, Paths};
 use sharezone_desktop::platform::{self, Request};
@@ -33,7 +32,7 @@ struct Args {
     quit: bool,
     update: bool,
     update_check: bool,
-    /// Restarted after signing out: the process to wait for.
+    /// Started again by one that deleted its data: the process to wait for.
     after: Option<u32>,
     share: Vec<PathBuf>,
 }
@@ -121,32 +120,19 @@ fn main() -> anyhow::Result<()> {
     tracing::info!("starting (version {})", env!("CARGO_PKG_VERSION"));
 
     let keys = if args.no_keyring { KeySource::Plain } else { KeySource::Keyring };
-    let wiped = Engine::finish_wipe(&paths);
-    // Without a database there is nothing to open yet: the keyring is first used at sign-in.
-    let saved = Engine::saved_server(&paths).filter(|_| Engine::has_state(&paths) && wiped.is_ok());
-    let (engine, startup_error): (Option<Arc<Engine>>, Option<String>) = match saved {
-        None => (None, wiped.err().map(|e| e.to_string())),
-        Some(server) => match Engine::open(paths.clone(), &server, keys) {
-            Ok(e) => (Some(e), None),
-            Err(e) => {
-                tracing::error!("opening the device state failed: {e}");
-                (None, Some(format!("Couldn't open this computer's ShareZone data: {e}. If {} is locked, unlock it and start ShareZone again.", platform::KEY_STORE)))
-            }
-        },
+    let (engine, startup_error) = match Engine::open(paths.clone(), keys) {
+        Ok(e) => (Some(e), None),
+        Err(e) => {
+            tracing::error!("opening this computer's data failed: {e}");
+            (None, Some(format!("{e}. If {} is locked, unlock it and try again.", platform::KEY_STORE)))
+        }
     };
-    let signed_in = engine.as_ref().is_some_and(|e| e.core.is_signed_in());
-    if let Some(e) = &engine
-        && paths.media_root.is_none()
-    {
-        // Keep the autostart entry in line with the setting (and the binary's current path).
-        // Only for the real profile: a SHAREZONE_HOME profile must not touch it.
-        let _ = platform::set_autostart(e.settings().autostart);
-    }
+    let known = engine.as_ref().is_some_and(|e| e.hub.me().is_some());
 
     platform::register_app();
     let (tray_tx, tray_rx) = watch::channel(tray::TrayState::default());
     let tray_ok = tray::spawn(ui_tx.clone(), tray_rx);
-    let background = args.background && signed_in && tray_ok;
+    let background = args.background && known && tray_ok;
     let initial_share = (!args.share.is_empty()).then_some(args.share);
     let socket = paths.socket();
 
@@ -164,9 +150,10 @@ fn main() -> anyhow::Result<()> {
         if !background {
             ui::show_window(&root, cx);
         }
+        let r = root.clone();
         cx.on_window_closed(move |cx, _| {
             if !tray_ok {
-                cx.quit();
+                quit(&r, cx);
             }
         })
         .detach();
@@ -178,7 +165,7 @@ fn main() -> anyhow::Result<()> {
                     UiMsg::Quit => {
                         platform::release_instance(&socket);
                         tray::remove();
-                        cx.quit();
+                        quit(&r, cx);
                     }
                     m @ UiMsg::Share(_) => {
                         r.update(cx, |r, cx| r.handle(m, cx));
@@ -191,4 +178,15 @@ fn main() -> anyhow::Result<()> {
         .detach();
     });
     Ok(())
+}
+
+/// Tell the others that this computer is off now, then end.
+fn quit(root: &Entity<Root>, cx: &mut App) {
+    let Some(e) = root.read(cx).engine.clone() else { return cx.quit() };
+    let bye = cx.background_executor().spawn(async move { e.shut_down() });
+    cx.spawn(async move |cx| {
+        bye.await;
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
 }

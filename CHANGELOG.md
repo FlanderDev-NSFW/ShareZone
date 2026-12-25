@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Desktop: no more accounts.** You start with a name and twelve recovery words instead of an invite and a password. You add people and your own devices with a link or QR code and compare a number; the server learns neither names nor zones nor who is in them. New: people who can only look, "Stop sharing" for a single file, sharing while the server is away (the others hear of it later), an option to hide your IP address from others, and getting back in with the recovery words after losing all devices.
+  - **Existing zones don't carry over.** Set them up again and invite people and devices anew. The old data stays on the disk (`state.db`), but this version doesn't use it.
+  - It can't share with Android and `sharezone-cli` yet, which still use accounts.
+  - The server has to be updated first; older ones don't have what this needs.
 - **Desktop and Android:** the files of a zone are a list now: preview, name, size, where it is from, how long it stays, and a button to download or open it.
 - **Desktop and Android:** clicking a file opens a gallery: turn with a swipe or the arrow keys, zoom, details, download and open from there. Files that are on the device show in full, others as their small preview.
 - **Desktop and Android:** light and dark colors, following the system unless you choose one in the settings.

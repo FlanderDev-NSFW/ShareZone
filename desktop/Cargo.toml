@@ -20,6 +20,7 @@ path = "src/main.rs"
 sharezone-core = { path = "../crates/sharezone-core" }
 sharezone-proto = { path = "../crates/sharezone-proto" }
 sharezone-crypto = { path = "../crates/sharezone-crypto" }
+sharezone-accountless = { path = "../crates/sharezone-accountless" }
 
 # GPUI breaks its API between releases (DESIGN.md §12.1): pinned exactly. Only main.rs and
 # ui/ use it; the engine (the lib) does not.
@@ -80,4 +81,3 @@ embed-resource = "3"
 [dev-dependencies]
 tempfile = "3"
 sharezone-server = { path = "../crates/sharezone-server" }
-sharezone-crypto = { path = "../crates/sharezone-crypto" }

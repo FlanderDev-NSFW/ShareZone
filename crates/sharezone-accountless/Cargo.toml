@@ -1,6 +1,6 @@
 [package]
 name = "sharezone-accountless"
-description = "Prototype: zones without accounts (docs/ACCOUNTLESS.md). Not used by the apps or the server."
+description = "Zones without accounts (docs/ACCOUNTLESS.md): what the apps are built on."
 version.workspace = true
 license.workspace = true
 repository.workspace = true

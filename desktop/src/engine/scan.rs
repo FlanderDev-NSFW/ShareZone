@@ -136,20 +136,20 @@ mod tests {
         assert_eq!(reconcile(&store, &folder), 1);
     }
 
-    #[test]
-    fn moved_before_it_was_hashed() {
+    #[tokio::test]
+    async fn moved_before_it_was_hashed() {
         let d = tempfile::tempdir().unwrap();
-        let core = sharezone_core::Core::open_with(None, "http://127.0.0.1:9", None).unwrap();
+        let (hub, _) = sharezone_accountless::hub::Hub::open(None, None, d.path().join("in"), std::sync::Arc::new(|| Box::pin(crate::engine::xfer::conditions()))).await.unwrap();
         let folder = Folder::new(d.path().to_path_buf(), Role::Media).unwrap();
         let (a, b) = (d.path().join("a.jpg"), d.path().join("b.jpg"));
         std::fs::write(&a, b"a").unwrap();
-        assert!(record_one(core.store(), &folder, &a));
+        assert!(record_one(&hub.store, &folder, &a));
         std::fs::rename(&a, &b).unwrap();
-        let p = crate::engine::prepare_files(&core);
+        let p = crate::engine::prepare_files(&hub);
         assert_eq!((p.done, p.later), (0, 1), "kept for another try");
-        assert!(!record_one(core.store(), &folder, &b), "still the same file");
-        assert_eq!(crate::engine::prepare_files(&core).done, 1);
-        assert_eq!(reconcile(core.store(), &folder), 0);
+        assert!(!record_one(&hub.store, &folder, &b), "still the same file");
+        assert_eq!(crate::engine::prepare_files(&hub).done, 1);
+        assert_eq!(reconcile(&hub.store, &folder), 0);
     }
 
     #[test]

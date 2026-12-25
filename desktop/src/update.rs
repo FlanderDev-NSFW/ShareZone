@@ -37,7 +37,7 @@ pub fn headless(install: bool, data: &Path) -> Result<()> {
 
 #[cfg(unix)]
 async fn install_now(http: &up::reqwest::Client, data: &Path) -> Result<Option<String>> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::platform::exe()?;
     up::install_release(http, &api(), up::REPO, up::CURRENT, linux_archive, "sharezone", &exe, &data.join("updates")).await
 }
 

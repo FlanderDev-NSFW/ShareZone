@@ -132,6 +132,8 @@ pub struct Pairing {
     pub purpose: Purpose,
     pub link: String,
     pub until: i64,
+    /// Who opened an invitation from here, once someone has.
+    pub who: Option<String>,
     pub stage: Stage,
 }
 
@@ -559,6 +561,27 @@ impl Hub {
         }
     }
 
+    /// Take this device out of all zones: with its user, where it's their only one. An error means
+    /// that others may not know; calling it again tells them.
+    pub async fn leave_all(&self) -> Result<()> {
+        let mut r = Ok(());
+        for o in self.all() {
+            let last = o.on.people().first().is_none_or(|p| p.devices.len() < 2);
+            let done = match o.on.is_in() {
+                true if last => o.on.change(|z| z.leave()).await,
+                true => o.on.change(|z| z.remove_device(&z.key.id()).map(|_| ())).await,
+                false => o.on.sync().await,
+            };
+            // A zone that this device was removed from before has nothing to be told.
+            if let Err(e) = done
+                && self.view(&o).problem.is_some()
+            {
+                r = Err(e);
+            }
+        }
+        r
+    }
+
     /// Remove a zone from this device only. The files stay where they are.
     pub async fn forget(self: &Arc<Self>, zone: &ZoneId) -> Result<()> {
         let o = {
@@ -674,10 +697,11 @@ impl Hub {
 
     /// Get a file. Failing is also reported by [`Hub::transfers`]. Runs on when this is dropped.
     pub fn download(self: &Arc<Self>, zone: ZoneId, entry: EntryId) -> impl Future<Output = Result<PathBuf>> + Send + 'static {
-        let (tx, rx) = oneshot::channel();
-        let r = self.begin(zone, entry, tx);
+        let hub = self.clone();
         async move {
-            r?;
+            let (tx, rx) = oneshot::channel();
+            hub.begin(zone, entry, tx)?;
+            drop(hub);
             rx.await.unwrap_or(Err(Error::Transfer("stopped".into())))
         }
     }
@@ -761,7 +785,7 @@ impl Hub {
 
     fn pairing(&self, zone: Option<ZoneId>, purpose: Purpose, link: String, valid: Duration) -> u64 {
         let id = self.id();
-        let p = Pairing { id, zone, purpose, link, until: now_ms() + valid.as_millis() as i64, stage: Stage::Waiting };
+        let p = Pairing { id, zone, purpose, link, until: now_ms() + valid.as_millis() as i64, who: None, stage: Stage::Waiting };
         lock(&self.pairings).insert(id, (p, None, None));
         id
     }
@@ -818,6 +842,7 @@ impl Hub {
             let who = if hello.who.is_empty() { hello.name.clone() } else { hello.who.clone() };
             let (tx, rx) = oneshot::channel();
             if let Some((p, a, _)) = lock(&hub.pairings).get_mut(&id) {
+                p.who = Some(who.clone());
                 p.stage = Stage::Compare { who: who.clone(), device: hello.name, code };
                 *a = Some(tx);
             }

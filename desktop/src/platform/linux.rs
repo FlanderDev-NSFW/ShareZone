@@ -67,7 +67,7 @@ pub fn set_autostart(on: bool) -> std::io::Result<()> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe()?;
+    let exe = super::exe()?;
     std::fs::create_dir_all(f.parent().expect("has parent"))?;
     std::fs::write(
         &f,

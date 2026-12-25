@@ -286,7 +286,9 @@ impl Invite {
         let mut pace = Pace::new();
         while self.hello.is_none() {
             self.poll().await?;
-            pace.wait(&self.mailbox, self.until).await;
+            if self.hello.is_none() {
+                pace.wait(&self.mailbox, self.until).await;
+            }
         }
         // Not before: with this number, one could look for a key that gives a wanted code.
         self.mailbox.put(&Message::Reveal(self.reveal.clone())).await?;
@@ -304,7 +306,9 @@ impl Invite {
         let mut pace = Pace::new();
         while self.card.is_none() && self.recovered.is_none() {
             self.poll().await?;
-            pace.wait(&self.mailbox, self.until).await;
+            if self.card.is_none() && self.recovered.is_none() {
+                pace.wait(&self.mailbox, self.until).await;
+            }
         }
         Ok(())
     }
@@ -431,7 +435,9 @@ impl Join {
         let mut pace = Pace::new();
         while self.reveal.is_none() {
             self.poll().await?;
-            pace.wait(&self.mailbox, self.until).await;
+            if self.reveal.is_none() {
+                pace.wait(&self.mailbox, self.until).await;
+            }
         }
         let reveal = self.reveal.as_ref().expect("waited");
         let zone = &self.link.zone;

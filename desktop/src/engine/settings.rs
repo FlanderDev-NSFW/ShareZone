@@ -1,4 +1,4 @@
-//! Desktop settings, kept in the core's kv table (DESIGN.md §12.1), and where the app's
+//! Desktop settings, kept next to the file index (DESIGN.md §12.1), and where the app's
 //! files go.
 
 use std::path::{Path, PathBuf};
@@ -153,11 +153,13 @@ impl Paths {
         Self { data: root.join("data"), config: root.join("config"), state: root.join("state"), runtime: root.join("run"), media_root: Some(root.join("home")) }
     }
 
-    pub fn db(&self) -> PathBuf {
-        self.data.join("state.db")
+    /// The zones, and the index of this computer's files. (`state.db` was that of ShareZone with
+    /// accounts, until 0.6.)
+    pub fn dbs(&self) -> [PathBuf; 2] {
+        [self.data.join("zones.db"), self.data.join("index.db")]
     }
 
-    /// The server URL lives outside the database: the database belongs to one server.
+    /// The server for new zones.
     pub fn server_file(&self) -> PathBuf {
         self.config.join("server")
     }

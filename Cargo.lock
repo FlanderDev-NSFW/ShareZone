@@ -7941,6 +7941,7 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
+ "sharezone-accountless",
  "sharezone-core",
  "sharezone-crypto",
  "sharezone-proto",

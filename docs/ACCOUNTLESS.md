@@ -1,6 +1,6 @@
 # ShareZone without accounts
 
-**Status: design and prototype (2026-12-25).** The apps and the server still use accounts as in [DESIGN.md](DESIGN.md). The prototype is `crates/sharezone-accountless`; nothing depends on it. Sections marked *design only* have no code yet.
+**Status (2026-12-25): the desktop app works this way; Android, the command-line version and the admin pages still use accounts** as in [DESIGN.md](DESIGN.md). The two can't share zones with each other. The code is `crates/sharezone-accountless`; the server has both sides next to each other. Parts marked *design only* have no code yet.
 
 ## 1. Goal
 
@@ -29,7 +29,7 @@ File transfers stay as they are: directly between devices, or through the relay 
 
 A mailbox's address is an Ed25519 public key. The private key and the encryption key are derived (HKDF) from one secret: the zone key, or the secret in a link. So whoever has the secret finds the mailbox, may read and write it, and the server needs no list of who may.
 
-- `POST /box/{address}` puts an item in, `GET /box/{address}?since=n` reads what's new. Each request is signed over method, address, position, time and body. Clocks may differ by five minutes. Sending something again is harmless: the same item is kept once.
+- The server has them under `/api/v2`, separate from everything that needs an account. `POST /box/{address}` puts an item in, `GET /box/{address}?since=n` reads what's new. Each request is signed over method, address, position, time and body. Clocks may differ by five minutes. Sending something again is harmless: the same item is kept once.
 - Items are encrypted with XChaCha20-Poly1305 and padded to 1, 4, 16, 64 or 256 KiB. Other sizes are refused.
 - **In memory only**, 30 days at most. Each start of the server has a random number; if it changed, devices put back what's missing. Nothing is lost as long as one device that has it comes online.
 - A full mailbox refuses new items; it doesn't push out old ones.
@@ -51,6 +51,7 @@ Every change is an op, signed by a device, that names the latest ops its author 
 | `add_device`, `remove_device` | the person's devices or recovery key | |
 | `undo` | the recovery key | takes back removals of devices |
 | `key` | any device in the zone | the new zone key |
+| `settings` | an owner | the zone's name, how long files stay listed, whether location data is taken out of photos |
 
 **The rules**
 
@@ -86,13 +87,15 @@ The link holds the server's address, the zone's id, a secret, and a commitment t
 
 The link names the zone's first op through the commitment, so the joiner ends up in this very zone and can check its log from the start. When the QR code is scanned from screen to screen, comparing the code adds little, and the app may leave it out. For a link sent through a messenger it matters.
 
-Only owners invite people. Any device can link another one of the same person. *Design only:* doing that for all of a person's zones in one go, and an optional access code for a server, included in the link.
+Only owners invite people. Any device can link another one of the same person, and one link brings all zones that the first device is in at that moment. A zone joined later on one device has to be linked to the others again. *Design only:* an optional access code for a server, included in the link.
+
+The names that a person and a device have in a zone are set when joining. Changing them later only counts for zones joined after that.
 
 ### Recovery
 
 Each person has a *recovery phrase*, made on the first start and shown once. Devices keep only its public key. For each zone they make a recovery key, use it to vouch for the first device, seal it to the phrase, put that into the log and forget it. So a stolen device can't take over, and any member's copy of the log can give the recovery key back.
 
-After losing all devices: enter the phrase on a new one, and let any member send a link. The phrase opens the recovery key, which signs in the new device and removes the old ones; membership and role stay. *The keys and ops for this work in the prototype; the link for it is design only.* Without a phrase, one is simply invited again as a new person. The creator of a zone should have it, since nobody else can restore their place.
+After losing all devices: enter the phrase on a new one, and let any member send a link. The phrase opens the recovery key, which signs in the new device and removes the old ones; membership and role stay. This takes one link per zone. Without a phrase, one is simply invited again as a new person. The creator of a zone should have it, since nobody else can restore their place.
 
 ## 7. Files
 
@@ -125,7 +128,11 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
 
-*Design only:* the relay has to let everyone in, or ask for the server's access code, because it can't know who belongs to the server any more.
+The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't know who belongs to the server. *Design only:* asking for the server's access code.
+
+### Several zones on one device
+
+`hub.rs` is what an app talks to. It keeps all zones of a device open, each with its own keys and connections, and does what concerns them together: sharing a new file in the zones that want it, downloads and questions, invitations that are under way, linking a further device, and leaving. Someone who leaves while the server is away is out on their own device at once; the zone is forgotten there only after the others were told.
 
 ## 8. What this doesn't hide
 
@@ -144,9 +151,10 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - **Names are free to choose.** Two people can use the same. The app should show the short key next to equal names.
 - **A copied zone file** (a restored backup, say) makes two devices with the same keys. Each takes the other's news for its own, and only one of them can be reached. The app should notice and link the copy as a new device.
 - **It breaks compatibility.** Zones, people and devices have to be set up again. So this should happen before a public release or not at all.
-- The protocol is our own combination of known parts and hasn't been reviewed by anyone else.
+- **A lost phrase can't be replaced** in zones one is already in. Someone who has lost only the phrase should be able to set a new one from their device; that needs a rule for what a thief with that device could do.
+- **The protocol** is our own combination of known parts and hasn't been reviewed by anyone else.
 
-## 10. What the prototype showed
+## 10. What the tests show
 
 `cargo test -p sharezone-accountless`.
 
@@ -159,6 +167,8 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - **News:** one shared file costs three devices nine requests together, and an idle zone none. After a restart of the server, four devices put everything back with nine items.
 - **Waking:** a phone that was stopped or killed is woken over a stand-in for a push service and hands over the file, within about four seconds. Strangers, removed members, old knocks and knocks for others don't wake it.
 - **Previews** arrive from another member while the source is away; a swapped picture is refused.
+- **Invitations at leisure:** both sides hear of each other within seconds, even if the link is opened or confirmed much later.
+- **The desktop app** (`desktop/tests/transfer.rs`, and by hand with two copies on Linux): first start, inviting, roles, sharing, questions, stopping to share, removing, a second device with one link, recovery with the phrase, the server being away, leaving everything and starting over.
 
 Not tested: a real push service, different networks, phones, large zones, and long absences beyond the 30 days.
 
@@ -167,7 +177,7 @@ Not tested: a real push service, different networks, phones, large zones, and lo
 1. ~~Zone log, mailboxes and joining as a prototype~~
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
 3. ~~Keeping zones on disk; live updates; waking phones by push; previews~~
-4. The apps: first start with a name only, zones by link or QR code, recovery phrase.
+4. The apps: first start with a name only, zones by link or QR code, recovery phrase. ~~Desktop~~ (the old zones stay in `state.db`, which the new version neither reads nor deletes), Android, command line.
 5. Take out accounts, sessions, admin pages and the server's database.
 
 **Related work:** [Keyhive](https://inkandswitch.com/keyhive/notebook/02) (group keys without a server), [local-first/auth](https://github.com/local-first-web/auth), [p2panda](https://docs.rs/crate/p2panda-auth/0.4.0), and [SimpleX](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/SIMPLEX.md) (messaging without user ids).

@@ -347,3 +347,52 @@ async fn after_a_restart_and_without_the_server() {
     until("no problem", || anna.hub.zone(&home)?.problem.is_none().then_some(())).await;
     assert_eq!(read(&bob.hub.download(home, f.entry).await.unwrap()), b"b");
 }
+
+#[tokio::test]
+async fn taking_ones_time() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    let i = anna.hub.invite(home, Kind::Person(ZoneRole::Member), PERSON_VALID).await.unwrap();
+    // Long enough for both sides to stop asking the server all the time.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let j = bob.hub.join(&pairing(&anna.hub, i).link, None, None).await.unwrap();
+    let at = std::time::Instant::now();
+    tokio::join!(code(&anna.hub, i), code(&bob.hub, j));
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let at = std::time::Instant::now();
+    anna.hub.confirm_pairing(i);
+    done(&bob.hub, j).await;
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+}
+
+#[tokio::test]
+async fn out_of_all_zones() {
+    let h = host().await;
+    let (anna, _) = device("Anna").await;
+    let (bob, _) = device("Bob").await;
+    let home = anna.hub.create(&h.url, "Home").await.unwrap();
+    bring(&anna.hub, home, Kind::Person(ZoneRole::Member), &bob.hub, None).await;
+    let laptop = open(tempfile::tempdir().unwrap()).await;
+    bring(&bob.hub, home, Kind::Device, &laptop.hub, Some("Laptop")).await;
+    let bobs = |h: &Hub| h.zone(&home).unwrap().people.iter().find(|p| p.name == "Bob").map(|p| p.devices.len());
+    until("both devices", || (bobs(&anna.hub) == Some(2)).then_some(())).await;
+    // One of two devices: Bob stays.
+    laptop.hub.leave_all().await.unwrap();
+    until("one device less", || (bobs(&anna.hub) == Some(1)).then_some(())).await;
+    until("Bob knowing it", || (bobs(&bob.hub) == Some(1)).then_some(())).await;
+    assert!(bob.hub.zone(&home).unwrap().is_in);
+    // Their last one, while the server is away: it says that nobody knows, and can be repeated.
+    let addr = h.url.strip_prefix("http://").unwrap().to_string();
+    h.server.close();
+    h.task.abort();
+    let _ = h.task.await;
+    assert!(bob.hub.leave_all().await.is_err());
+    assert!(bob.hub.leave_all().await.is_err());
+    let _h = host_at(&addr, Limits::default()).await;
+    bob.hub.leave_all().await.unwrap();
+    until("Bob being gone", || bobs(&anna.hub).is_none().then_some(())).await;
+    bob.hub.leave_all().await.unwrap();
+}

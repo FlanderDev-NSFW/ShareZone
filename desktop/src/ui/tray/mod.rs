@@ -14,7 +14,8 @@ pub use windows::{remove, spawn};
 pub struct TrayState {
     pub active: bool,
     pub paused: bool,
-    pub pending_devices: usize,
+    /// Questions and codes that need the user.
+    pub waiting: usize,
     pub problem: Option<String>,
 }
 
@@ -25,12 +26,13 @@ impl TrayState {
     }
 
     fn description(&self) -> String {
-        match (&self.problem, self.paused, self.pending_devices) {
+        match (&self.problem, self.paused, self.waiting) {
             (Some(p), _, _) => p.clone(),
             (_, true, _) => "Sharing paused".into(),
-            (_, _, n) if n > 0 => format!("{n} device(s) waiting for approval"),
+            (_, _, 1) => "A question is waiting for you".to_string(),
+            (_, _, n) if n > 0 => format!("{n} questions are waiting for you"),
             _ if self.active => "Sharing new files".into(),
-            _ => "Not signed in".into(),
+            _ => "Not set up yet".into(),
         }
     }
 }

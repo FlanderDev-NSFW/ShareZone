@@ -396,7 +396,7 @@ GitHub Actions, only with GitHub's own actions, each pinned to a commit; downloa
 
 ## 12. Desktop app (Linux, M6; Windows, M7)
 
-Planned 2026-12-13; **M6a implemented 2026-12-13** (results and what's left in §12.5). Same core, same server, same zones as Android; only detection, key storage, background model and UI differ. Not part of the MVP (§2). It is split so the half without transfers can start before M4.
+Planned 2026-12-13; **M6a implemented 2026-12-13** (results and what's left in §12.5). Same core, same server, same zones as Android; only detection, key storage, background model and UI differ. **Since 2026-12-25 the desktop app works without accounts** (§15): what this section says about signing in, approving devices, the roster and `state.db` describes the version before. Not part of the MVP (§2). It is split so the half without transfers can start before M4.
 
 ### 12.1 Decisions
 
@@ -580,4 +580,4 @@ File contents never touch the server's disk. The lists of shared files did, encr
 
 ## 15. Without accounts
 
-A design for zones without accounts, where the server only keeps blind mailboxes, is in [ACCOUNTLESS.md](ACCOUNTLESS.md), with a prototype in `crates/sharezone-accountless`. The apps and the server don't use it yet.
+A design for zones without accounts, where the server only keeps blind mailboxes, is in [ACCOUNTLESS.md](ACCOUNTLESS.md); the code is `crates/sharezone-accountless`. The server supports it next to accounts, and the desktop app has changed over. Android and the command-line version haven't yet.

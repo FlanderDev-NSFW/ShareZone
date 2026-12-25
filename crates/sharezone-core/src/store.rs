@@ -629,6 +629,28 @@ impl Store {
         )
     }
 
+    /// This device's publications of live files with these bytes, and their states.
+    pub fn publications_of(&self, zone: &ZoneId, hash: &[u8; 32]) -> StoreResult<Vec<(EntryId, String)>> {
+        let c = self.c();
+        let mut q = c.prepare(
+            "SELECT p.entry_id, p.state FROM publications p JOIN local_files f ON f.id = p.local_id
+             WHERE p.zone_id = ?1 AND f.hash = ?2 AND f.deleted = 0",
+        )?;
+        q.query_map(params![zone.to_string(), hash.as_slice()], |r| Ok((uuid(r.get(0)?)?, r.get(1)?)))?.collect()
+    }
+
+    /// [`Store::queue_publication`], also if it was published before: as a new entry.
+    pub fn publish_anew(&self, id: i64, zone: &ZoneId) -> StoreResult<()> {
+        self.ensure_zone(zone)?;
+        self.c()
+            .execute(
+                "INSERT INTO publications(local_id, zone_id, entry_id, state) VALUES (?1, ?2, ?3, 'pending')
+                 ON CONFLICT(local_id, zone_id) DO UPDATE SET entry_id = ?3, state = 'pending' WHERE state != 'pending'",
+                params![id, zone.to_string(), Uuid::now_v7().to_string()],
+            )
+            .map(|_| ())
+    }
+
     /// Encrypted later per zone; WebP, ~8–20 KB recommended (the server caps the ciphertext at 64 KB).
     pub fn set_thumbnail(&self, id: i64, thumb: &[u8]) -> StoreResult<()> {
         self.c().execute("UPDATE local_files SET thumb = ?2 WHERE id = ?1", params![id, thumb]).map(|_| ())

@@ -1,5 +1,5 @@
 //! Device key protection: a random key in the system's key store (Secret Service, Windows
-//! Credential Manager) wraps the device seed in the database (DESIGN.md §12.1), like the
+//! Credential Manager) wraps the key of the zones' database (DESIGN.md §12.1), like the
 //! Android Keystore does on the phone.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -29,21 +29,15 @@ impl SecretWrapper {
         Self { key: Zeroizing::new(key) }
     }
 
-    /// The wrapping key for `server_host` from the system's key store, created at first use.
-    pub async fn from_keyring(server_host: &str) -> Result<Self, String> {
-        platform::stored_key(server_host).await.map(|key| Self { key })
+    /// The wrapping key called `name` from the system's key store, created at first use.
+    pub async fn from_keyring(name: &str) -> Result<Self, String> {
+        platform::stored_key(name).await.map(|key| Self { key })
     }
 }
 
-/// Delete the wrapping key for `server_host` (after signing out: the seed it wrapped is gone).
-/// Returns how many items were removed.
-pub async fn forget(server_host: &str) -> Result<usize, String> {
-    platform::forget_key(server_host).await
-}
-
-/// What the key store files the key under, for a server URL.
-pub fn host_of(server: &str) -> String {
-    server.split("://").nth(1).unwrap_or(server).trim_end_matches('/').to_string()
+/// Delete a wrapping key. Returns how many items were removed.
+pub async fn forget(name: &str) -> Result<usize, String> {
+    platform::forget_key(name).await
 }
 
 impl KeyWrapper for SecretWrapper {

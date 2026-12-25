@@ -1,7 +1,5 @@
 //! The files of a zone (DESIGN.md §12.3): the list, and the gallery that opens over it.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,14 +7,15 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, Pixels,
     Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Stateful, Window, div, img, point, prelude::*, px, relative,
 };
+use sharezone_accountless::hub::{Phase, ZoneView};
+use sharezone_accountless::zone::Shared;
 use sharezone_core::meta::{EntryKind, EntryMeta};
-use sharezone_core::transfer::{Direction, Phase};
-use sharezone_core::CachedEntry;
 use sharezone_desktop::engine::thumbs;
 use sharezone_proto::EntryId;
 
 use super::theme::{self, *};
-use super::{Root, ago, button, label};
+use super::widgets::{ago, button, click, label};
+use super::{Root, Screen};
 
 /// Rows shown at first, and added by "Show more".
 pub const PAGE: usize = 100;
@@ -82,7 +81,7 @@ fn left_text(expires_at: i64) -> String {
     match h {
         0 => "expires within the hour".into(),
         1..48 => format!("expires in {h} h"),
-        _ => format!("expires in {} days", h / 24),
+        _ => format!("expires in {} days", (h + 12) / 24),
     }
 }
 
@@ -104,68 +103,77 @@ fn clamp_pan(pan: Point<Pixels>, size: (f32, f32), stage: (f32, f32)) -> Point<P
 }
 
 impl Root {
-    fn visible(&self) -> impl Iterator<Item = &CachedEntry> {
-        self.entries.iter().filter(|e| e.problem.is_none() && e.meta.is_some())
-    }
-
-    fn from_text(&self, e: &CachedEntry) -> String {
-        if self.engine.as_ref().is_some_and(|x| x.core.device_id() == e.source_device) {
-            return "this computer".into();
+    fn view_of_zone(&self) -> Option<&ZoneView> {
+        match &self.screen {
+            Screen::Zone(z) => self.zone(z),
+            _ => None,
         }
-        self.device_names.get(&e.source_device).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| "another device".into())
     }
 
-    fn mine(&self, e: &CachedEntry) -> bool {
-        self.engine.as_ref().is_some_and(|x| x.core.device_id() == e.source_device)
+    fn source_text(&self, f: &Shared) -> String {
+        match self.view_of_zone() {
+            Some(z) if z.device == f.device => "this computer".into(),
+            // It may be reachable all the same, for example a phone that can be woken.
+            Some(z) if !z.here.contains(&f.device) => format!("{}, not active right now", z.whose(&f.device)),
+            Some(z) => z.whose(&f.device),
+            None => String::new(),
+        }
+    }
+
+    fn mine(&self, f: &Shared) -> bool {
+        self.view_of_zone().is_some_and(|z| z.device == f.device)
     }
 
     /// What can be done with a file right now: download, stop, open, try again.
-    fn entry_buttons(&self, place: &str, e: &CachedEntry, cx: &mut Context<Self>) -> Div {
-        let (zone, entry) = (e.zone_id, e.entry_id);
+    fn entry_buttons(&self, place: &str, e: &Shared, cx: &mut Context<Self>) -> Div {
+        let entry = e.entry;
         let row = div().flex().items_center().gap_2().flex_shrink_0();
         let id = |what: &str| SharedString::from(format!("{place}-{what}-{entry}"));
         if let Some(path) = self.local.get(&entry) {
             let (open, show) = (path.clone(), path.clone());
             return row
+                .when(self.mine(e) && place == "gallery", |d| {
+                    d.child(button(id("unshare"), "Stop sharing", false).on_click(click(cx, move |this, cx| {
+                        this.ask(cx, |hub| async move { hub.unshare(&entry).await }, |this, _, _| this.info("No longer shared. The file itself stays where it is."))
+                    })))
+                })
                 .child(button(id("open"), "Open", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_with_system(&open))))
                 .child(button(id("show"), "Show in folder", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.reveal_path(&show))));
         }
         if self.mine(e) {
             return row.child(label("no longer on this computer"));
         }
-        let t = self.transfers.iter().filter(|t| t.entry_id == entry && t.direction == Direction::Receive).max_by_key(|t| t.updated_at);
+        let t = self.transfers.iter().find(|t| t.entry == entry && t.phase != Phase::Question);
         match t.map(|t| (&t.phase, t)) {
-            Some((phase @ (Phase::Requesting | Phase::Waiting(_) | Phase::Transferring), t)) => {
+            Some((phase @ (Phase::Asking | Phase::Moving), t)) => {
                 let (text, part) = match phase {
-                    Phase::Waiting(w) => (w.clone(), None),
-                    Phase::Transferring if t.total > 0 => (format!("{} of {}", size_text(t.done), size_text(t.total)), Some(t.done as f32 / t.total as f32)),
+                    Phase::Moving if t.total > 0 => (format!("{} of {}", size_text(t.done), size_text(t.total)), Some(t.done as f32 / t.total as f32)),
                     _ => ("Asking the other device…".into(), None),
                 };
-                let request = t.request_id;
+                let transfer = t.id;
                 row.child(
                     div().w(px(150.)).flex().flex_col().gap_1().child(label(text)).when_some(part, |d, p| {
                         d.child(div().h(px(4.)).w_full().rounded(px(2.)).bg(rgb(BORDER)).child(div().h_full().w(relative(p.clamp(0., 1.))).rounded(px(2.)).bg(rgb(ACCENT_FILL))))
                     }),
                 )
-                .child(button(id("stop"), "Stop", false).on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
-                    if let Some(e) = &this.engine {
-                        e.cancel_transfer(request);
+                .child(button(id("stop"), "Stop", false).on_click(click(cx, move |this, _| {
+                    if let Some(h) = this.hub() {
+                        h.stop(transfer);
                     }
                 })))
             }
-            Some((Phase::Failed(why), _)) if why != "cancelled" => row
+            Some((Phase::Failed(_), _)) => row
                 .child(div().text_xs().text_color(rgb(ERROR)).child("Failed"))
-                .child(button(id("get"), "Try again", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(zone, entry, cx)))),
-            _ => row.child(button(id("get"), "Download", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.download(zone, entry, cx)))),
+                .child(button(id("get"), "Try again", true).on_click(click(cx, move |this, cx| this.download(entry, cx)))),
+            _ => row.child(button(id("get"), "Download", true).on_click(click(cx, move |this, cx| this.download(entry, cx)))),
         }
     }
 
     pub(super) fn render_files(&self, cx: &mut Context<Self>) -> Div {
         let mut list = div().flex().flex_col().gap_2();
-        let total = self.visible().count();
-        for e in self.visible().take(self.shown) {
-            let meta = e.meta.as_ref().expect("filtered");
-            let entry = e.entry_id;
+        let total = self.files.len();
+        for e in self.files.iter().take(self.shown) {
+            let (meta, entry) = (&e.meta, e.entry);
             let picture = div().size(px(72.)).flex_shrink_0().rounded_md().overflow_hidden().map(|d| match self.thumbs.get(&entry) {
                 Some(i) => d.child(img(i.clone()).size_full().aspect_square().rounded_md().object_fit(ObjectFit::Cover)),
                 None => d.bg(rgb(BLANK)).flex().items_center().justify_center().text_xs().text_color(rgb(MUTED)).child(kind_text(meta)),
@@ -200,8 +208,8 @@ impl Root {
                                     .flex_col()
                                     .gap_1()
                                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).overflow_hidden().text_ellipsis().whitespace_nowrap().child(meta.name.clone()))
-                                    .child(label(format!("{} · {} · {}", kind_text(meta), size_text(meta.size), date_text(meta.taken_at.unwrap_or(e.created_at)))))
-                                    .child(label(format!("From {} · {} · {}", self.from_text(e), ago(e.created_at), left_text(e.expires_at)))),
+                                    .child(label(format!("{} · {} · {}", kind_text(meta), size_text(meta.size), date_text(meta.taken_at.unwrap_or(e.at)))))
+                                    .child(label(format!("From {} · {} · {}", self.source_text(e), ago(e.at), left_text(e.until)))),
                             ),
                     )
                     .child(self.entry_buttons("row", e, cx)),
@@ -218,7 +226,7 @@ impl Root {
     // ------------------------------------------------------------------------- gallery
 
     fn open_gallery(&mut self, entry: EntryId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.visible().position(|e| e.entry_id == entry) else { return };
+        let Some(index) = self.files.iter().position(|e| e.entry == entry) else { return };
         let info = self.gallery.as_ref().is_some_and(|g| g.info);
         self.gallery = Some(Gallery { entry, index, info, zoom: 1., pan: Point::default(), drag: None, swipe: 0., turned: None });
         window.focus(&self.gallery_focus, cx);
@@ -236,7 +244,7 @@ impl Root {
     }
 
     fn turn(&mut self, by: isize, cx: &mut Context<Self>) {
-        let ids: Vec<EntryId> = self.visible().map(|e| e.entry_id).collect();
+        let ids: Vec<EntryId> = self.files.iter().map(|e| e.entry).collect();
         let Some(g) = &mut self.gallery else { return };
         let i = step(g.index, by, ids.len());
         g.pan = Point::default();
@@ -259,7 +267,7 @@ impl Root {
 
     /// Follow the list: an entry can expire or be withdrawn while it's open.
     fn follow_list(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<EntryId> = self.visible().map(|e| e.entry_id).collect();
+        let ids: Vec<EntryId> = self.files.iter().map(|e| e.entry).collect();
         let Some(g) = &mut self.gallery else { return };
         match ids.iter().position(|i| *i == g.entry) {
             Some(i) => g.index = i,
@@ -276,10 +284,11 @@ impl Root {
     fn load_views(&mut self, cx: &mut Context<Self>) {
         let Some(index) = self.gallery.as_ref().map(|g| g.index) else { return };
         let near: Vec<(EntryId, String)> = self
-            .visible()
+            .files
+            .iter()
             .enumerate()
             .filter(|(i, _)| i.abs_diff(index) <= 1)
-            .map(|(_, e)| (e.entry_id, e.meta.as_ref().map(|m| m.mime.clone()).unwrap_or_default()))
+            .map(|(_, e)| (e.entry, e.meta.mime.clone()))
             .collect();
         let far: Vec<EntryId> = self.views.keys().filter(|k| !near.iter().any(|(n, _)| n == *k)).copied().collect();
         for k in far {
@@ -333,10 +342,10 @@ impl Root {
             "0" => self.zoom(1., cx),
             "i" => self.toggle_info(cx),
             "enter" | "d" if !k.is_held => {
-                let e = self.visible().find(|e| e.entry_id == entry).cloned();
+                let e = self.files.iter().find(|e| e.entry == entry).cloned();
                 match (self.local.get(&entry), e) {
                     (Some(p), _) if k.keystroke.key == "enter" => cx.open_with_system(p),
-                    (None, Some(e)) if !self.mine(&e) && !self.receiving(&entry) => self.download(e.zone_id, entry, cx),
+                    (None, Some(e)) if !self.mine(&e) && !self.receiving(&entry) => self.download(entry, cx),
                     _ => {}
                 }
             }
@@ -346,9 +355,7 @@ impl Root {
     }
 
     fn receiving(&self, entry: &EntryId) -> bool {
-        self.transfers.iter().any(|t| {
-            t.entry_id == *entry && t.direction == Direction::Receive && matches!(t.phase, Phase::Requesting | Phase::Waiting(_) | Phase::Transferring)
-        })
+        self.transfers.iter().any(|t| t.entry == *entry && matches!(t.phase, Phase::Asking | Phase::Moving))
     }
 
     fn toggle_info(&mut self, cx: &mut Context<Self>) {
@@ -469,9 +476,9 @@ impl Root {
         }
         let pan = g.pan;
 
-        let e = self.visible().nth(index)?.clone();
-        let meta = e.meta.clone()?;
-        let total = self.visible().count();
+        let e = self.files.get(index)?.clone();
+        let meta = e.meta.clone();
+        let total = self.files.len();
         let is_video = meta.mime.starts_with("video/");
         let hint = match (self.views.get(&entry), self.local.contains_key(&entry)) {
             (Some(View::Loading), _) => Some("Loading…"),
@@ -560,8 +567,8 @@ impl Root {
         // The files around this one.
         let fits = ((stage.0 / 60.) as usize).clamp(3, 21);
         let first = index.saturating_sub(fits / 2).min(total.saturating_sub(fits));
-        let strip = div().flex().justify_center().gap_1().children(self.visible().skip(first).take(fits).map(|e| {
-            let id = e.entry_id;
+        let strip = div().flex().justify_center().gap_1().children(self.files.iter().skip(first).take(fits).map(|e| {
+            let id = e.entry;
             div()
                 .id(SharedString::from(format!("strip-{id}")))
                 .size(px(52.))
@@ -574,7 +581,7 @@ impl Root {
                 .bg(rgb(BLANK))
                 .map(|d| match self.thumbs.get(&id) {
                     Some(i) => d.child(img(i.clone()).size_full().aspect_square().object_fit(ObjectFit::Cover)),
-                    None => d.flex().items_center().justify_center().text_center().text_xs().text_color(rgb(MUTED)).children(e.meta.as_ref().map(kind_text)),
+                    None => d.flex().items_center().justify_center().text_center().text_xs().text_color(rgb(MUTED)).child(kind_text(&e.meta)),
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_gallery(id, window, cx)))
         }));
@@ -606,8 +613,8 @@ impl Root {
                 .child(line("Kind", format!("{} · {}", kind_text(&meta), meta.mime)))
                 .child(line("Size", size_text(meta.size)))
                 .when_some(meta.taken_at, |d, t| d.child(line("Taken", date_text(t))))
-                .child(line("Shared", format!("{} ({}) from {}", date_text(e.created_at), ago(e.created_at), self.from_text(&e))))
-                .child(line("Expires", date_text(e.expires_at)))
+                .child(line("Shared", format!("{} ({}) from {}", date_text(e.at), ago(e.at), self.source_text(&e))))
+                .child(line("Expires", date_text(e.until)))
                 .when_some(self.local.get(&entry), |d, p| d.child(line("On this computer", p.display().to_string())))
                 .child(div().mt_2().child(label("Keys: ← → turn · + − 0 zoom · Enter open · D download · I info · Esc close")))
         });
@@ -631,23 +638,6 @@ impl Root {
                 .into_any_element(),
         )
     }
-}
-
-/// Where entries' files are on this computer: downloaded ones, and this computer's own.
-pub fn local_paths(core: &sharezone_core::Core, entries: &[CachedEntry]) -> HashMap<EntryId, PathBuf> {
-    let me = core.device_id();
-    entries
-        .iter()
-        .filter_map(|e| {
-            let found = if e.source_device == me { core.store().own_file(&e.entry_id) } else { core.store().download_path(&e.entry_id) };
-            Some((e.entry_id, PathBuf::from(found.ok().flatten()?)))
-        })
-        .filter(|(_, p)| p.exists())
-        .collect()
-}
-
-pub fn device_names(devices: Vec<sharezone_proto::ZoneDevice>) -> HashMap<String, String> {
-    devices.into_iter().map(|d| (d.device.id, d.device.name)).collect()
 }
 
 #[cfg(test)]

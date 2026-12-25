@@ -1,9 +1,10 @@
 //! The desktop's background half (DESIGN.md §12): no GPUI in here.
 //!
-//! One tokio runtime runs everything: the core's HTTPS calls, the folder watcher's event loop,
+//! One tokio runtime runs everything: the zones ([`Hub`]), the folder watcher's event loop,
 //! catch-up walks, hashing and thumbnails (on blocking threads), and the sync schedule. The UI
-//! reads [`Status`] from a watch channel and sends [`Cmd`]s; for one-off core calls it uses
-//! [`Engine::spawn`]. Logs never contain file names, only counts and error kinds.
+//! reads [`Status`] from a watch channel and sends [`Cmd`]s; what it wants from the zones it
+//! asks the hub, on this runtime ([`Engine::spawn`]). Logs never contain file names, only
+//! counts and error kinds.
 
 pub mod files;
 pub mod keys;
@@ -21,8 +22,9 @@ use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sharezone_core::store::{SHARED_VOLUME, now_ms};
-use sharezone_core::{Core, DetectedFile, EntryKind, PathOpener, TransferConfig, Transfers};
-use sharezone_proto::{DeviceState, EntryId, RequestId, ZoneId};
+use sharezone_accountless::hub::{Event, Hub, explain};
+use sharezone_core::{DetectedFile, EntryKind, KeyWrapper, gps};
+use sharezone_proto::{EntryId, ZoneId};
 use tokio::sync::{mpsc, watch};
 
 pub use keys::KeyStorage;
@@ -63,18 +65,13 @@ pub struct Status {
     pub key_storage: Option<KeyStorage>,
     pub background: bool,
     pub folders: Vec<FolderStatus>,
-    /// Last sync result: `Err` holds a short reason.
-    pub server: Option<Result<(), String>>,
     pub syncing: bool,
-    pub last_sync: Option<i64>,
     /// Sharing paused until this time (ms); `i64::MAX` = until resumed.
     pub paused_until: Option<i64>,
     /// Bumped whenever zones or entries may have changed: the UI reloads its lists.
     pub generation: u64,
-    /// Own devices waiting for approval (names), for the tray and notifications.
-    pub pending_devices: Vec<String>,
-    /// The server's event stream is connected (requests reach this computer right away).
-    pub live: bool,
+    /// Bumped whenever a transfer or an invitation moved on.
+    pub progress: u64,
 }
 
 #[derive(Debug)]
@@ -85,8 +82,6 @@ pub enum Cmd {
     Share { zone: ZoneId, paths: Vec<PathBuf> },
     Pause(Option<Duration>),
     Resume,
-    /// Something changed on the server: sync in a moment (events come in bursts).
-    SyncSoon,
     /// Back from suspend: catch up on the folders and sync.
     Resumed,
 }
@@ -110,71 +105,71 @@ pub enum KeySource {
     Plain,
 }
 
+/// What the key store files this computer's key under.
+const KEY_NAME: &str = "this computer";
+
 pub struct Engine {
-    pub core: Arc<Core>,
-    /// Serving and receiving files (§12.4); received files go to [`Paths::received`].
-    pub transfers: Arc<Transfers>,
+    /// The zones; received files go to [`Paths::received`].
+    pub hub: Arc<Hub>,
     pub paths: Paths,
-    pub server: String,
     keys: KeySource,
     rt: tokio::runtime::Runtime,
     status: watch::Sender<Status>,
     cmd: mpsc::UnboundedSender<Cmd>,
-    cmd_rx: Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
+    rx: Mutex<Option<(mpsc::UnboundedReceiver<Cmd>, mpsc::UnboundedReceiver<Event>)>>,
     settings: Mutex<Settings>,
 }
 
 impl Engine {
-    /// Open the device state for `server`. With [`KeySource::Keyring`] the Secret Service
-    /// provides the key that wraps the device seed; without one the seed is stored plain (and
-    /// the health strip says so). A seed that is already wrapped can't be opened without the
-    /// keyring: that is an error to retry.
-    pub fn open(paths: Paths, server: &str, keys: KeySource) -> anyhow::Result<Arc<Self>> {
+    /// Open this computer's zones. With [`KeySource::Keyring`] the system's key store provides
+    /// the key that protects them; without one they are stored plain (and the health strip says
+    /// so). What is protected already can't be opened without: that is an error to retry.
+    pub fn open(paths: Paths, keys: KeySource) -> anyhow::Result<Arc<Self>> {
         paths.create()?;
         Self::finish_wipe(&paths)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("sharezone").build()?;
-        let host = keys::host_of(server);
         let wrapper = match keys {
             KeySource::Keyring => rt
-                .block_on(async { tokio::time::timeout(Duration::from_secs(120), keys::SecretWrapper::from_keyring(&host)).await })
+                .block_on(async { tokio::time::timeout(Duration::from_secs(120), keys::SecretWrapper::from_keyring(KEY_NAME)).await })
                 .unwrap_or_else(|_| Err("the keyring didn't answer".into())),
             KeySource::Fixed(k) => Ok(keys::SecretWrapper::from_key(k)),
             KeySource::Plain => Err("keyring disabled".into()),
         };
-        let (core, storage) = match &wrapper {
-            Ok(w) => (Core::open_with(Some(&paths.db()), server, Some(w))?, KeyStorage::Keyring),
-            Err(reason) => match Core::open_with(Some(&paths.db()), server, None) {
-                Ok(c) => (c, KeyStorage::Plain(reason.clone())),
+        let received = paths.received();
+        settings::set_received_dir(received.clone());
+        let open = |w: Option<&dyn KeyWrapper>| rt.block_on(Hub::open(Some(&paths.data), w, received.clone(), Arc::new(|| Box::pin(xfer::conditions()))));
+        let ((hub, events), storage) = match &wrapper {
+            Ok(w) => (open(Some(w))?, KeyStorage::Keyring),
+            Err(reason) => match open(None) {
+                Ok(h) => (h, KeyStorage::Plain(reason.clone())),
                 Err(e) => anyhow::bail!("{e} ({reason})"),
             },
         };
-        std::fs::write(paths.server_file(), server)?;
-        let settings = Settings::load(core.store(), &paths);
+        let settings = Settings::load(&hub.store, &paths);
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let status = watch::Sender::new(Status { key_storage: Some(storage), ..Default::default() });
-        let core = Arc::new(core);
-        let received = paths.received();
-        settings::set_received_dir(received.clone());
-        let transfers = {
-            let _rt = rt.enter();
-            Transfers::new(core.clone(), TransferConfig { relay_url: Some(server.trim_end_matches('/').to_string()), download_dir: received }, Arc::new(PathOpener))
-        };
-        Ok(Arc::new(Self { core, transfers, paths, server: server.to_string(), keys, rt, status, cmd, cmd_rx: Mutex::new(Some(cmd_rx)), settings: Mutex::new(settings) }))
+        Ok(Arc::new(Self { hub, paths, keys, rt, status, cmd, rx: Mutex::new(Some((cmd_rx, events))), settings: Mutex::new(settings) }))
     }
 
-    /// Server URL saved by the last [`Engine::open`].
+    /// The server new zones were last made on.
     pub fn saved_server(paths: &Paths) -> Option<String> {
         std::fs::read_to_string(paths.server_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 
-    /// Forget the device state (signing out, or switching servers): a new database gets a
-    /// new device key. The saved server stays, to pre-fill the setup screen; so does the
-    /// keyring entry, which only wraps whatever seed the next database holds.
+    pub fn save_server(paths: &Paths, server: &str) {
+        if let Err(e) = std::fs::write(paths.server_file(), server) {
+            tracing::warn!("remembering the server: {e}");
+        }
+    }
+
+    /// Forget everything about this computer's zones. The key store's entry stays, which only
+    /// protects whatever there is next.
     pub fn wipe(paths: &Paths) {
-        let db = paths.db();
         let mut left = false;
-        for p in [db.clone(), db.with_extension("db-wal"), db.with_extension("db-shm")] {
-            left |= std::fs::remove_file(&p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        for db in paths.dbs() {
+            for p in [db.clone(), db.with_extension("db-wal"), db.with_extension("db-shm")] {
+                left |= std::fs::remove_file(&p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+            }
         }
         // Windows doesn't delete open files: the next start does it (`finish_wipe`).
         let marker = Self::wipe_marker(paths);
@@ -189,20 +184,26 @@ impl Engine {
         paths.data.join("wipe-pending")
     }
 
-    /// Finish a [`Engine::wipe`] that couldn't delete the open database. Call before opening.
+    /// Finish a [`Engine::wipe`] that couldn't delete open files. Call before opening.
     pub fn finish_wipe(paths: &Paths) -> std::io::Result<()> {
         if Self::wipe_marker(paths).exists() {
             Self::wipe(paths);
             if Self::wipe_marker(paths).exists() {
-                return Err(std::io::Error::other("the signed-out state couldn't be deleted: another program has it open"));
+                return Err(std::io::Error::other("the old data couldn't be deleted: another program has it open"));
             }
         }
         Ok(())
     }
 
-    /// Whether this profile has device state (a database) at all.
+    /// Whether this profile has any data.
     pub fn has_state(paths: &Paths) -> bool {
-        paths.db().exists()
+        paths.dbs().iter().any(|p| p.exists())
+    }
+
+    /// Tell the others that this computer is off now. Before the program ends.
+    pub fn shut_down(&self) {
+        let hub = self.hub.clone();
+        let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), hub.shut_down()).await });
     }
 
     pub fn key_source(&self) -> KeySource {
@@ -218,7 +219,7 @@ impl Engine {
     }
 
     pub fn set_settings(&self, s: Settings) {
-        s.save(self.core.store());
+        s.save(&self.hub.store);
         *self.settings.lock().unwrap() = s;
         self.send(Cmd::Reload);
     }
@@ -242,30 +243,17 @@ impl Engine {
 
     /// Start watching and syncing. Call once the device is active; calling again is a no-op.
     pub fn start_background(self: &Arc<Self>) {
-        let Some(rx) = self.cmd_rx.lock().unwrap().take() else { return };
+        let Some((rx, events)) = self.rx.lock().unwrap().take() else { return };
         self.status.send_modify(|s| s.background = true);
         let me = self.clone();
         self.rt.spawn(async move { Background::new(me, rx).run().await });
-        self.rt.spawn(xfer::run(self.clone()));
+        self.rt.spawn(xfer::run(self.clone(), events));
     }
 
-    /// Download an entry to the received folder; resolves with the saved path.
+    /// Download a file to the received folder; resolves with the saved path.
     pub fn download(self: &Arc<Self>, zone: ZoneId, entry: EntryId) -> tokio::task::JoinHandle<Result<PathBuf, String>> {
-        let t = self.transfers.clone();
-        self.rt.spawn(async move { t.download(&zone, &entry).await.map(|p| p.to_path_buf()).map_err(short) })
-    }
-
-    /// Answer an "ask" request (also offered by its notification).
-    pub fn decide(self: &Arc<Self>, id: RequestId, yes: bool) -> tokio::task::JoinHandle<Result<(), String>> {
-        let me = self.clone();
-        self.rt.spawn(async move { xfer::decide(&me, id, yes).await })
-    }
-
-    pub fn cancel_transfer(self: &Arc<Self>, id: RequestId) {
-        let t = self.transfers.clone();
-        self.rt.spawn(async move {
-            let _ = t.cancel(&id).await;
-        });
+        let hub = self.hub.clone();
+        self.rt.spawn(async move { hub.download(zone, entry).await.map_err(|e| short(explain(&e))) })
     }
 
     fn bump(&self) {
@@ -292,13 +280,14 @@ struct Background {
     pending: HashMap<PathBuf, Pending>,
     reconcile_due: HashMap<String, Instant>,
     sync_due: Option<Instant>,
+    /// Look for news, too, not only tell about own files (others' news come by themselves).
+    look: bool,
     next_sync: Instant,
     next_walk: Instant,
     next_poll: Instant,
     /// Files that couldn't be hashed (locked by another program, or just moved): try again.
     prepare_due: Option<Instant>,
     prepare_retry: Duration,
-    notified_devices: HashSet<String>,
 }
 
 impl Background {
@@ -316,12 +305,12 @@ impl Background {
             pending: HashMap::new(),
             reconcile_due: HashMap::new(),
             sync_due: Some(now),
+            look: true,
             next_sync: now + SYNC_EVERY,
             next_walk: now + WALK_EVERY,
             next_poll: now + POLL_EVERY,
             prepare_due: None,
             prepare_retry: HASH_RETRY,
-            notified_devices: HashSet::new(),
         }
     }
 
@@ -341,7 +330,7 @@ impl Background {
                     if wall_gap > mono.duration_since(clocks.1) + Duration::from_secs(30) {
                         tracing::info!("resumed after suspend: catching up");
                         self.catch_up().await;
-                        self.sync_due = Some(Instant::now());
+                        self.sync_now();
                     }
                     clocks = (wall, mono);
                     self.on_tick().await;
@@ -350,25 +339,25 @@ impl Background {
         }
     }
 
+    fn sync_now(&mut self) {
+        (self.sync_due, self.look) = (Some(Instant::now()), true);
+    }
+
     async fn command(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::SyncNow => self.sync_due = Some(Instant::now()),
+            Cmd::SyncNow => self.sync_now(),
             Cmd::Reload => self.reload().await,
             Cmd::Share { zone, paths } => {
                 let e = self.e.clone();
-                let n = tokio::task::spawn_blocking(move || share_paths(&e.core, &zone, &paths)).await.unwrap_or(0);
+                let n = tokio::task::spawn_blocking(move || share_paths(&e.hub, &zone, &paths)).await.unwrap_or(0);
                 tracing::info!("shared {n} file(s) by hand");
                 self.sync_due = Some(Instant::now());
             }
-            Cmd::Pause(d) => self.pause(d).await,
+            Cmd::Pause(d) => self.pause(d),
             Cmd::Resume => self.resume(),
-            Cmd::SyncSoon => {
-                let soon = Instant::now() + Duration::from_secs(1);
-                self.sync_due = Some(self.sync_due.map_or(soon, |t| t.min(soon)));
-            }
             Cmd::Resumed => {
                 self.catch_up().await;
-                self.sync_due = Some(Instant::now());
+                self.sync_now();
             }
         }
     }
@@ -414,7 +403,7 @@ impl Background {
         tracing::info!("watching {watching} of {} folder(s)", states.len());
         self.e.status.send_modify(|s| {
             s.folders = states;
-            s.paused_until = self.e.core.store().get(PAUSED_KEY).ok().flatten().and_then(|b| serde_json::from_slice::<Paused>(&b).ok()).map(|p| p.until);
+            s.paused_until = self.e.hub.store.get(PAUSED_KEY).ok().flatten().and_then(|b| serde_json::from_slice::<Paused>(&b).ok()).map(|p| p.until);
         });
         self.catch_up().await;
     }
@@ -424,7 +413,7 @@ impl Background {
         let e = self.e.clone();
         let folders = self.folders.clone();
         let (new, gone) = tokio::task::spawn_blocking(move || {
-            let store = e.core.store();
+            let store = &e.hub.store;
             let (mut new, mut gone) = (0, 0);
             for f in &folders {
                 if !f.available() {
@@ -557,7 +546,7 @@ impl Background {
         if !ready.is_empty() {
             let jobs: Vec<(Folder, PathBuf)> = ready.into_iter().filter_map(|p| self.folder_of(&p).cloned().map(|f| (f, p))).collect();
             let e = self.e.clone();
-            let new = tokio::task::spawn_blocking(move || jobs.iter().filter(|(f, p)| scan::record_one(e.core.store(), f, p)).count()).await.unwrap_or(0);
+            let new = tokio::task::spawn_blocking(move || jobs.iter().filter(|(f, p)| scan::record_one(&e.hub.store, f, p)).count()).await.unwrap_or(0);
             if new > 0 {
                 tracing::info!("detected {new} new file(s)");
                 self.prepare_retry = HASH_RETRY;
@@ -571,7 +560,7 @@ impl Background {
             self.reconcile_due.retain(|id, _| !due.contains(id));
             let folders: Vec<Folder> = self.folders.iter().filter(|f| due.contains(&f.id)).cloned().collect();
             let e = self.e.clone();
-            let gone = tokio::task::spawn_blocking(move || folders.iter().map(|f| scan::reconcile(e.core.store(), f)).sum::<usize>()).await.unwrap_or(0);
+            let gone = tokio::task::spawn_blocking(move || folders.iter().map(|f| scan::reconcile(&e.hub.store, f)).sum::<usize>()).await.unwrap_or(0);
             if gone > 0 {
                 tracing::info!("{gone} indexed file(s) deleted");
                 self.sync_due.get_or_insert(Instant::now() + SYNC_DELAY);
@@ -594,7 +583,7 @@ impl Background {
             self.resume();
         }
         if now >= self.next_sync {
-            self.sync_due = Some(now);
+            self.sync_now();
         }
         if self.sync_due.is_some_and(|t| t <= now) {
             self.sync_due = None;
@@ -606,7 +595,7 @@ impl Background {
     /// Hash and thumbnail new files (blocking threads).
     async fn prepare(&mut self) {
         let e = self.e.clone();
-        let p = tokio::task::spawn_blocking(move || prepare_files(&e.core)).await.unwrap_or_default();
+        let p = tokio::task::spawn_blocking(move || prepare_files(&e.hub)).await.unwrap_or_default();
         if p.later == 0 {
             (self.prepare_due, self.prepare_retry) = (None, HASH_RETRY);
         } else {
@@ -619,68 +608,32 @@ impl Background {
     }
 
     async fn sync(&mut self) {
-        let core = self.e.core.clone();
         self.e.status.send_modify(|s| s.syncing = true);
-        let result: Result<bool, String> = async {
-            if core.device_state().await.map_err(short)? != DeviceState::Active {
-                return Err("this computer isn't approved (any more)".into());
-            }
-            let reports = core.sync_all().await.map_err(short)?;
-            let mut changed = false;
-            let mut failed = 0;
-            for r in reports.values() {
-                match r {
-                    Ok(r) => changed |= r.published + r.deleted + r.entries_fetched + r.keys_received > 0,
-                    Err(_) => failed += 1,
-                }
-            }
-            let published: usize = reports.values().flatten().map(|r| r.published).sum();
-            tracing::info!("sync: {} zone(s), published {published}, failed {failed}", reports.len());
-            Ok(changed)
+        match self.e.hub.publish().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("told the others about {n} new file(s)"),
+            Err(e) => tracing::warn!("sharing: {}", short(e)),
         }
-        .await;
-        // Own devices waiting for approval (names of devices are fine to show; never file names).
-        let pending: Vec<(String, String)> = core
-            .own_devices()
-            .await
-            .map(|d| d.into_iter().filter(|d| d.info.state == DeviceState::Pending).map(|d| (d.info.id, d.info.name)).collect())
-            .unwrap_or_default();
-        let notify = self.e.settings().notifications;
-        for (id, name) in &pending {
-            if self.notified_devices.insert(id.clone()) && notify {
-                crate::platform::notify("New device waiting for approval", &format!("“{name}” wants to join your devices. Open ShareZone to compare its code."));
-            }
+        if std::mem::take(&mut self.look)
+            && let Err(e) = self.e.hub.sync().await
+        {
+            tracing::info!("sync: {}", short(e));
         }
-        self.e.status.send_modify(|s| {
-            s.syncing = false;
-            s.pending_devices = pending.into_iter().map(|(_, n)| n).collect();
-            match &result {
-                Ok(_) => {
-                    s.server = Some(Ok(()));
-                    s.last_sync = Some(now_ms());
-                }
-                Err(err) => s.server = Some(Err(err.clone())),
-            }
-        });
-        if result.is_ok() {
-            self.e.bump();
-            xfer::auto_pull(&self.e);
-        }
+        self.e.status.send_modify(|s| s.syncing = false);
+        self.e.bump();
     }
 
     /// Stop publishing new files for a while: zones that publish are switched off and
     /// remembered; resuming switches them back on from that moment (files from the pause are
     /// not flooded in, as on Android).
-    async fn pause(&mut self, d: Option<Duration>) {
-        let store = self.e.core.store();
+    fn pause(&mut self, d: Option<Duration>) {
+        let store = &self.e.hub.store;
         let until = d.map_or(i64::MAX, |d| now_ms() + d.as_millis() as i64);
         let mut p: Paused = store.get(PAUSED_KEY).ok().flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        if let Ok(zones) = self.e.core.zones().await {
-            for z in zones {
-                if store.zone_publish(&z.id).unwrap_or(false) && !p.zones.contains(&z.id) {
-                    let _ = store.set_zone_publish(&z.id, false);
-                    p.zones.push(z.id);
-                }
+        for z in self.e.hub.zones() {
+            if store.zone_publish(&z.id).unwrap_or(false) && !p.zones.contains(&z.id) {
+                let _ = store.set_zone_publish(&z.id, false);
+                p.zones.push(z.id);
             }
         }
         p.until = until;
@@ -690,7 +643,7 @@ impl Background {
     }
 
     fn resume(&mut self) {
-        let store = self.e.core.store();
+        let store = &self.e.hub.store;
         if let Some(p) = store.get(PAUSED_KEY).ok().flatten().and_then(|b| serde_json::from_slice::<Paused>(&b).ok()) {
             for z in &p.zones {
                 let _ = store.set_zone_publish(z, true);
@@ -714,9 +667,17 @@ pub struct Prepared {
     pub later: usize,
 }
 
+/// Hash a file the way it will be shared: `(blake3, size, without location)`.
+fn hash(strip: bool, mime: &str, file: std::fs::File) -> std::io::Result<([u8; 32], u64, bool)> {
+    let r = std::io::BufReader::new(file);
+    let strip = strip && gps::applies_to(mime);
+    let (h, n) = if strip { gps::hash_stripped(r)? } else { sharezone_crypto::hash::blake3_reader(r)? };
+    Ok((h, n, strip))
+}
+
 /// Hash (and thumbnail) every indexed file that has no hash yet; hashing queues publications.
-pub fn prepare_files(core: &Core) -> Prepared {
-    let store = core.store();
+pub fn prepare_files(hub: &Hub) -> Prepared {
+    let store = &hub.store;
     let mut r = Prepared::default();
     let mut tried = HashSet::new();
     loop {
@@ -732,7 +693,7 @@ pub fn prepare_files(core: &Core) -> Prepared {
             let path = Path::new(&uri);
             let mime = store.local_file(id).ok().flatten().map(|f| f.file.mime).unwrap_or_default();
             // Hashed as it will be published: without GPS data when that is asked for.
-            let hashed = std::fs::File::open(path).and_then(|f| core.hash_local(&mime, f));
+            let hashed = std::fs::File::open(path).and_then(|f| hash(hub.strip_gps(), &mime, f));
             match hashed {
                 Ok((h, _, stripped)) => {
                     if let Some(t) = thumbs::make(path, &mime) {
@@ -757,10 +718,10 @@ pub fn prepare_files(core: &Core) -> Prepared {
 }
 
 /// Publish files to one zone by hand (drag and drop, "Add files…", `--share`). By path, not
-/// copied; skipped when this device already publishes the same bytes there. Returns how many
-/// were queued.
-pub fn share_paths(core: &Core, zone: &ZoneId, paths: &[PathBuf]) -> usize {
-    let store = core.store();
+/// copied; skipped while this computer lists the same bytes there. Returns how many were queued.
+pub fn share_paths(hub: &Hub, zone: &ZoneId, paths: &[PathBuf]) -> usize {
+    let store = &hub.store;
+    let listed: HashSet<EntryId> = hub.files(zone).into_iter().map(|f| f.entry).collect();
     let mut n = 0;
     for p in paths {
         let Ok(m) = std::fs::metadata(p) else { continue };
@@ -768,8 +729,9 @@ pub fn share_paths(core: &Core, zone: &ZoneId, paths: &[PathBuf]) -> usize {
             continue;
         }
         let mime = files::mime_of(p);
-        let Ok((h, size, stripped)) = std::fs::File::open(p).and_then(|f| core.hash_local(&mime, f)) else { continue };
-        if store.publishes_hash(zone, &h).unwrap_or(false) {
+        let Ok((h, size, stripped)) = std::fs::File::open(p).and_then(|f| hash(hub.strip_gps(), &mime, f)) else { continue };
+        let before = store.publications_of(zone, &h).unwrap_or_default();
+        if before.iter().any(|(e, state)| state == "pending" || (state == "published" && listed.contains(e))) {
             continue;
         }
         let kind = if mime.starts_with("image/") {
@@ -796,7 +758,7 @@ pub fn share_paths(core: &Core, zone: &ZoneId, paths: &[PathBuf]) -> usize {
         if let Some(t) = thumbs::make(p, &mime) {
             let _ = store.set_thumbnail(id, &t);
         }
-        if store.set_hash_variant(id, &h, stripped).is_ok() && store.queue_publication(id, zone).is_ok() {
+        if store.set_hash_variant(id, &h, stripped).is_ok() && store.publish_anew(id, zone).is_ok() {
             n += 1;
         }
     }

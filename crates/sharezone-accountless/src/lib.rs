@@ -1,5 +1,4 @@
-//! Prototype: zones without accounts. The design is docs/ACCOUNTLESS.md; the apps and the server
-//! don't use this yet.
+//! Zones without accounts. The design is docs/ACCOUNTLESS.md. Apps use [`hub`].
 //!
 //! - [`log`]: who is in a zone, agreed on by its devices without a server that orders changes.
 //! - [`phrase`]: the recovery phrase.

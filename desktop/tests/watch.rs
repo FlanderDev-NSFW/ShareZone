@@ -1,6 +1,6 @@
 //! The folder watcher end to end on temporary folders (DESIGN.md §12.2): new files, files
-//! still being written, renames, moves out, deletes, an unmounted folder. No server is needed
-//! for detection; sync attempts fail against a closed port and are retried later.
+//! still being written, renames, moves out, deletes, an unmounted folder. No zone is needed for
+//! detection.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use sharezone_desktop::engine::{Engine, Folder, KeySource, Paths, Role, Settings};
 
 fn live(e: &Engine, f: &Folder) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = e.core.store().live_files(&f.volume()).unwrap().into_iter().map(|(_, u)| PathBuf::from(u)).collect();
+    let mut v: Vec<PathBuf> = e.hub.store.live_files(&f.volume()).unwrap().into_iter().map(|(_, u)| PathBuf::from(u)).collect();
     v.sort();
     v
 }
@@ -26,7 +26,7 @@ fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
 }
 
 fn engine(root: &Path, folders: &[(&Path, Role)]) -> (Arc<Engine>, Vec<Folder>) {
-    let e = Engine::open(Paths::under(&root.join("app")), "http://127.0.0.1:9", KeySource::Fixed([3; 32])).unwrap();
+    let e = Engine::open(Paths::under(&root.join("app")), KeySource::Fixed([3; 32])).unwrap();
     let folders: Vec<Folder> = folders.iter().map(|(p, r)| Folder::new(p.to_path_buf(), *r).unwrap()).collect();
     e.set_settings(Settings { folders: folders.clone(), autostart: false, notifications: false, theme: Default::default() });
     e.start_background();
@@ -84,7 +84,7 @@ fn watcher_follows_the_folder() {
     wait_for("moves out and deletes reconciled", 15, || live(&e, f).is_empty());
 
     // Files hashed (and thumbnails tried) along the way; nothing waits for hashing.
-    assert!(e.core.store().files_needing_hash(10).unwrap().is_empty());
+    assert!(e.hub.store.files_needing_hash(10).unwrap().is_empty());
 }
 
 #[test]
@@ -105,22 +105,22 @@ fn unmounted_folder_keeps_its_files() {
 }
 
 #[test]
-fn signing_out_leaves_no_state() {
+fn starting_over_leaves_no_state() {
     let d = tempfile::tempdir().unwrap();
     let paths = Paths::under(d.path());
-    let open = || Engine::open(paths.clone(), "http://127.0.0.1:9", KeySource::Fixed([3; 32]));
+    let open = || Engine::open(paths.clone(), KeySource::Fixed([3; 32]));
     let e = open().unwrap();
-    let device = e.core.device_id();
-    // As on sign-out: the database is still open, which keeps Windows from deleting it.
+    e.hub.introduce("Anna", "Laptop", &sharezone_accountless::phrase::new()).unwrap();
+    // The files are still open, which keeps Windows from deleting them.
     Engine::wipe(&paths);
     if cfg!(windows) {
-        assert!(open().is_err(), "the signed-out state is never opened again");
+        assert!(open().is_err(), "what was given up is never opened again");
     }
     drop(e);
     // As the next start does.
     Engine::finish_wipe(&paths).unwrap();
     assert!(!Engine::has_state(&paths));
-    assert_ne!(open().unwrap().core.device_id(), device, "a new device");
+    assert!(open().unwrap().hub.me().is_none(), "someone new");
     Engine::finish_wipe(&paths).unwrap();
     assert!(Engine::has_state(&paths), "only wiped once");
 }
