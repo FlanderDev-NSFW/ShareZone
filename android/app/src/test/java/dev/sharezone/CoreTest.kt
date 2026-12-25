@@ -95,7 +95,7 @@ class CoreTest {
         val port = ServerSocket(0).use { it.localPort }
         url = "http://127.0.0.1:$port"
         val b = ProcessBuilder(program).redirectErrorStream(true).redirectOutput(File(temp, "server.log"))
-        b.environment() += mapOf("SZ_BIND" to "127.0.0.1:$port", "SZ_DB" to File(temp, "server.db").path)
+        b.environment() += mapOf("SZ_BIND" to "127.0.0.1:$port")
         server = b.start()
         until("the server") { runCatching { Socket("127.0.0.1", port).close() }.isSuccess }
     }
