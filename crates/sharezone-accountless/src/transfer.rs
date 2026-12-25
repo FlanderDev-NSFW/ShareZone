@@ -38,6 +38,8 @@ use tokio::{
 
 use crate::{
     Error, Result,
+    disk::{Disk, Local},
+    join::{Invite, Kind},
     log::{OpId, State},
     notes::Presence,
     zone::{Shared, Zone},
@@ -65,6 +67,8 @@ pub struct Config {
     pub download_dir: PathBuf,
     /// Who gets files without asking.
     pub policy: RequestPolicy,
+    /// Where the zone is kept; `None`: gone when the program ends.
+    pub disk: Option<Arc<Disk>>,
 }
 
 /// Someone wants a file; answer with `answer`.
@@ -104,12 +108,6 @@ struct Outcome {
 /// it's of no use to anyone who sees it.
 fn proof(zone: &ZoneId, from: &[u8; 32], to: &[u8; 32]) -> Vec<u8> {
     [PROOF, zone.as_bytes(), from, to].concat()
-}
-
-struct Local {
-    path: PathBuf,
-    size: u64,
-    hash: hash::Hash,
 }
 
 /// What requests are checked against; a copy, so that a slow server doesn't hold them up.
@@ -174,6 +172,16 @@ impl Online {
         if cfg.relay_only && cfg.relay_url.is_none() {
             return Err(Error::Invalid("relay only without a relay"));
         }
+        let mut local = HashMap::new();
+        if let Some(d) = &cfg.disk {
+            d.save(&zone)?;
+            local = d.files(&zone.log.zone)?.into_iter().map(|(e, l)| (e, Arc::new(l))).collect();
+            // Left over from a moment when the listing couldn't be kept any more, or expired.
+            let listed: HashSet<EntryId> = zone.files().into_iter().filter(|f| f.device == zone.key.id()).map(|f| f.entry).collect();
+            for e in local.extract_if(|e, _| !listed.contains(e)) {
+                d.remove_file(&zone.log.zone, &e.0)?;
+            }
+        }
         let ep = net::bind(SecretKey::from_bytes(&rand::random()), cfg.relay_url.as_deref(), !cfg.relay_only, &[ALPN]).await.map_err(Error::Transfer)?;
         let (asks, rx) = mpsc::unbounded_channel();
         let this = Arc::new(Online {
@@ -185,7 +193,7 @@ impl Online {
             zone: tokio::sync::Mutex::new(zone),
             cfg,
             ep: ep.clone(),
-            local: Default::default(),
+            local: Mutex::new(local),
             receiving: Default::default(),
             asks,
         });
@@ -214,10 +222,16 @@ impl Online {
         }
         let r = z.sync().await;
         *self.known.write().unwrap() = Known::of(&z);
+        // Also if it failed half way: what did arrive won't come again.
+        self.save(&z)?;
         if r.is_ok() {
             *self.looked.lock().unwrap() = Some(Instant::now());
         }
         r
+    }
+
+    fn save(&self, z: &Zone) -> Result<()> {
+        self.cfg.disk.as_ref().map_or(Ok(()), |d| d.save(z))
     }
 
     /// Up to date, or as good as it gets right now.
@@ -241,10 +255,30 @@ impl Online {
             let mut z = self.zone.lock().await;
             let r = f(&mut z)?;
             *self.known.write().unwrap() = Known::of(&z);
+            self.save(&z)?;
             r
         };
         self.sync().await?;
         Ok(r)
+    }
+
+    pub async fn invite(&self, kind: Kind, valid: Duration) -> Result<Invite> {
+        Invite::new(&*self.zone.lock().await, kind, valid)
+    }
+
+    /// The user says that the codes are the same.
+    pub async fn confirm(&self, mut invite: Invite) -> Result<OpId> {
+        // Before taking the zone: if they don't answer, it isn't held up.
+        invite.ready().await?;
+        let r = {
+            let mut z = self.zone.lock().await;
+            let r = invite.confirm(&mut z).await;
+            *self.known.write().unwrap() = Known::of(&z);
+            self.save(&z)?;
+            r
+        };
+        self.sync().await?;
+        r
     }
 
     /// What is shared in the zone, newest first, as of the last sync.
@@ -261,17 +295,24 @@ impl Online {
         let meta = EntryMeta { name, size, mime: "application/octet-stream".into(), kind: EntryKind::Other, blake3: hex::encode(hash), taken_at: None };
         // As with the server's limits: a name that's too long is shortened.
         let meta = EntryMeta::from_bytes(&meta.to_bytes()).expect("just made");
-        let entry = self.zone.lock().await.share(meta, now_ms() + valid.as_millis() as i64)?;
-        self.local.lock().unwrap().insert(entry, Arc::new(Local { path, size, hash }));
-        self.sync().await?;
-        Ok(entry)
+        self.change(|z| {
+            let entry = z.share(meta, now_ms() + valid.as_millis() as i64)?;
+            let local = Local { path, size, hash };
+            // Before the listing: one without its file would promise too much.
+            if let Some(d) = &self.cfg.disk {
+                d.add_file(&self.zone_id, &entry, &local)?;
+            }
+            self.local.lock().unwrap().insert(entry, Arc::new(local));
+            Ok(entry)
+        })
+        .await
     }
 
     pub async fn withdraw(&self, entry: &EntryId) -> Result<()> {
         self.local.lock().unwrap().remove(entry);
         self.change(|z| {
             z.unshare(entry);
-            Ok(())
+            self.cfg.disk.as_ref().map_or(Ok(()), |d| d.remove_file(&self.zone_id, entry))
         })
         .await
     }
@@ -282,6 +323,9 @@ impl Online {
             let mut z = self.zone.lock().await;
             z.set_presence(None);
             let _ = tokio::time::timeout(LOOK, z.sync()).await;
+            if let Err(e) = self.save(&z) {
+                tracing::warn!("{e}");
+            }
         }
         self.ep.close().await;
         // The last connections may still hold it for a moment.

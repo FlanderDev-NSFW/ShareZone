@@ -44,6 +44,15 @@ impl Mailbox {
         Mailbox { server: server.trim_end_matches('/').into(), http, sign: DeviceKey::from_seed(&derive(secret, "address")), seal: derive(secret, "contents"), run: String::new(), since: 0 }
     }
 
+    /// How far it was read, to go on from there with [`Mailbox::resume`].
+    pub(crate) fn position(&self) -> (String, u64) {
+        (self.run.clone(), self.since)
+    }
+
+    pub(crate) fn resume(&mut self, run: String, since: u64) {
+        (self.run, self.since) = (run, since);
+    }
+
     pub fn address(&self) -> String {
         self.sign.id()
     }

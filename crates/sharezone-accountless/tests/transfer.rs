@@ -42,7 +42,7 @@ type Sign<'a> = &'a dyn Fn(&[u8], &[u8]) -> Vec<u8>;
 fn quiet(_: u64) {}
 
 fn config(dir: &Path, policy: RequestPolicy) -> Config {
-    Config { relay_url: None, relay_only: false, download_dir: dir.into(), policy }
+    Config { relay_url: None, relay_only: false, download_dir: dir.into(), policy, disk: None }
 }
 
 struct Dev {
@@ -448,7 +448,7 @@ async fn through_a_relay() {
     let mut anna = Zone::create(&h.url, "Home", "Anna", &phrase().id()).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let dir = tempfile::tempdir().unwrap();
-    let cfg = |d: &str| Config { relay_url: Some(url.clone()), relay_only: true, download_dir: dir.path().join(d), policy: AlwaysAuto };
+    let cfg = |d: &str| Config { relay_url: Some(url.clone()), relay_only: true, download_dir: dir.path().join(d), policy: AlwaysAuto, disk: None };
     let annas = anna.key.id();
     let ((anna, _a), (bob, _b)) = (Online::start(anna, cfg("a")).await.unwrap(), Online::start(bob, cfg("b")).await.unwrap());
     let big = content(5_000_000);

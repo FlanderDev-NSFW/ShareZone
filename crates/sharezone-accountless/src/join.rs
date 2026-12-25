@@ -174,12 +174,18 @@ impl Invite {
         Ok((hello.name.clone(), code(&self.link.zone, hello, &self.reveal)))
     }
 
-    /// The user says the codes are the same: let them in.
-    pub async fn confirm(mut self, zone: &mut Zone) -> Result<OpId> {
+    /// Waits until the joiner has sent everything, which takes a moment longer than the code.
+    pub async fn ready(&mut self) -> Result<()> {
         while self.card.is_none() {
             self.poll().await?;
             tokio::time::sleep(POLL).await;
         }
+        Ok(())
+    }
+
+    /// The user says the codes are the same: let them in.
+    pub async fn confirm(mut self, zone: &mut Zone) -> Result<OpId> {
+        self.ready().await?;
         self.poll().await?;
         let (card, vouched) = self.card.take().expect("waited");
         let hello = self.hello.as_ref().expect("waited");

@@ -7,8 +7,10 @@
 //! - [`notes`]: files that are shared, and how devices can be reached.
 //! - [`transfer`]: files directly between devices that the zone log admits.
 //! - [`zone`]: a device's copy of a zone, kept up to date through mailboxes.
+//! - [`disk`]: zones on disk.
 //! - [`join`]: adding a person or a device with a link or QR code.
 
+pub mod disk;
 pub mod join;
 pub mod log;
 pub mod mailbox;
@@ -29,6 +31,8 @@ pub enum Error {
     TimedOut,
     #[error("{0}")]
     Transfer(String),
+    #[error("storage: {0}")]
+    Disk(String),
     #[error("server: {0}")]
     Server(String),
     #[error(transparent)]
@@ -38,6 +42,12 @@ pub enum Error {
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
         Error::Server(e.without_url().to_string())
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Disk(e.to_string())
     }
 }
 

@@ -92,7 +92,7 @@ async fn run(z: Zone, folder: &Path, mut lines: UnboundedReceiver<String>) -> Re
         println!("  {:?}: {}", m.role, m.devices.values().cloned().collect::<Vec<_>>().join(", "));
     }
     let me = z.key.id();
-    let cfg = Config { relay_url: None, relay_only: false, download_dir: folder.join("received"), policy: RequestPolicy::OwnAuto };
+    let cfg = Config { relay_url: None, relay_only: false, download_dir: folder.join("received"), policy: RequestPolicy::OwnAuto, disk: None };
     let (on, mut asks) = Online::start(z, cfg).await?;
     for f in std::fs::read_dir(folder)?.filter_map(Result::ok).filter(|f| f.path().is_file()) {
         on.offer(&f.path(), Duration::from_secs(86400)).await?;

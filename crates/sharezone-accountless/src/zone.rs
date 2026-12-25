@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Error, Result,
+    disk::ChannelState,
     log::{Action, Card, Log, Op, OpId},
     mailbox::{MAX_MESSAGE, Mailbox},
     notes::{Listing, MAX_LISTED_MS, Presence, Signed},
@@ -37,6 +38,14 @@ enum Message {
         #[serde(default)]
         here: Vec<Signed<Presence>>,
     },
+}
+
+/// A note on disk.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kept {
+    File(Signed<Listing>),
+    Here(Signed<Presence>),
 }
 
 /// A file that someone in the zone shares.
@@ -95,6 +104,49 @@ impl Zone {
 
     pub(crate) fn new(server: &str, key: DeviceKey, log: Log) -> Zone {
         Zone { server: server.into(), key, log, channels: BTreeMap::new(), last: None, files: BTreeMap::new(), here: BTreeMap::new() }
+    }
+
+    // For [`crate::disk`].
+
+    pub(crate) fn last_key(&self) -> Option<String> {
+        self.last.clone()
+    }
+
+    pub(crate) fn channel_states(&self) -> BTreeMap<String, ChannelState> {
+        let state = |c: &Channel| {
+            let (run, since) = c.mailbox.position();
+            ChannelState { nr: c.nr, key: c.key.to_vec(), run, since, there: c.there.clone(), reads: c.reads, mine: c.mine }
+        };
+        self.channels.iter().map(|(id, c)| (id.clone(), state(c))).collect()
+    }
+
+    /// What each note is about, its id, and how to get its text.
+    pub(crate) fn notes(&self) -> BTreeMap<String, (String, impl Fn() -> String + '_)> {
+        let text = |n: Kept| serde_json::to_string(&n).expect("plain data");
+        let files = self.files.iter().map(|((d, e), (s, _))| (format!("file {d} {e}"), (s.id(), Kept::File(s.clone()))));
+        let here = self.here.iter().map(|(d, (s, _))| (format!("here {d}"), (s.id(), Kept::Here(s.clone()))));
+        files.chain(here).map(|(about, (id, n))| (about, (id, move || text(n.clone())))).collect()
+    }
+
+    pub(crate) fn restore(server: &str, key: DeviceKey, log: Log, last: Option<String>, channels: BTreeMap<String, ChannelState>, notes: Vec<String>) -> Result<Zone> {
+        let mut z = Self::new(server, key, log);
+        for (id, s) in channels {
+            let key: [u8; 32] = s.key.try_into().map_err(|_| Error::Invalid("stored zone key"))?;
+            if z.learn(key) != id {
+                return Err(Error::Invalid("stored zone key"));
+            }
+            let c = z.channels.get_mut(&id).expect("just learnt");
+            c.mailbox.resume(s.run, s.since);
+            (c.nr, c.there, c.reads, c.mine) = (s.nr, s.there, s.reads, s.mine);
+        }
+        z.last = last.filter(|l| z.channels.contains_key(l));
+        for n in notes {
+            match serde_json::from_str(&n).map_err(|_| Error::Invalid("stored note"))? {
+                Kept::File(s) => z.hear_file(s),
+                Kept::Here(s) => z.hear_presence(s),
+            }
+        }
+        Ok(z)
     }
 
     /// The zone key in use, if this device has it.

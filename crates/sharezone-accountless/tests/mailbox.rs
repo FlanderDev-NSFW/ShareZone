@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use sharezone_accountless::{
     Error,
+    disk::Disk,
     join::{Hello, Invite, Join, Kind, Link},
     log::{Action, Body, Card, Op},
     mailbox::Mailbox,
@@ -370,10 +371,16 @@ async fn random_run(seed: u64) -> (usize, usize, usize, usize) {
     let mut h = host().await;
     let addr = h.url.trim_start_matches("http://").to_string();
     let mut zones = vec![Zone::create(&h.url, "Home", "creator", &phrase().id()).unwrap()];
+    let kept = |z: &Zone| {
+        let d = Disk::open(None, None).unwrap();
+        d.save(z).unwrap();
+        d
+    };
+    let mut disks = vec![kept(&zones[0])];
     for _ in 0..30 {
         let i = r.gen_range(0..zones.len());
         let Some((mine, m)) = zones[i].log.member_of(&zones[i].key.id()) else { continue };
-        match r.gen_range(0..10) {
+        match r.gen_range(0..12) {
             0..=2 if zones.len() < 9 => {
                 let kind = match r.gen_range(0..3) {
                     _ if m.role != Owner => Kind::Device,
@@ -386,6 +393,7 @@ async fn random_run(seed: u64) -> (usize, usize, usize, usize) {
                 z.sync().await.unwrap();
                 if z.log.member_of(&z.key.id()).is_some() && z.current().is_some() && Invite::new(z, kind, SOON).is_ok() {
                     let new = join(z, kind, "someone", &phrase()).await;
+                    disks.push(kept(&new));
                     zones.push(new);
                 }
             }
@@ -411,6 +419,9 @@ async fn random_run(seed: u64) -> (usize, usize, usize, usize) {
                     zones[i].unshare(e);
                 }
             }
+            // The program crashes, maybe before it could keep what it had already told others.
+            10 => zones[i] = disks[i].load(&zones[i].log.zone).unwrap(),
+            11 => disks[i].save(&zones[i]).unwrap(),
             _ => zones[i].sync().await.unwrap(),
         }
     }

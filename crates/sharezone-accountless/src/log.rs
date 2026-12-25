@@ -296,6 +296,11 @@ impl Log {
         self.nodes.iter().map(|n| (&n.id, &n.op))
     }
 
+    /// Those that build on ops which aren't here yet.
+    pub fn waiting(&self) -> impl Iterator<Item = &Op> {
+        self.waiting.values().map(|(op, _)| op)
+    }
+
     pub fn add(&mut self, op: Op) -> Result<Added> {
         let id = op.id();
         if self.index.contains_key(&id) || self.waiting.contains_key(&id) {

@@ -114,6 +114,8 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 
 **Relay only.** A device can send everything through the relay and leave its addresses out of its presence. Then other members don't learn its IP address.
 
+**On disk** (`disk.rs`). One SQLite file holds all zones of a device. Device keys and zone keys in it are encrypted with a storage key, which the platform protects as it does the device key today (keyring, Android Keystore). Names and lists aren't: whoever can read the file can usually read the shared files, too. How far a mailbox was read is written in one step with what was read, since the server won't be asked for it again. A crash therefore costs nothing but what hadn't been told to anyone yet. Only one program at a time can open the file.
+
 **Design only**
 - *Waking phones.* Members know each other's push address and send the encrypted wake-up straight there. The address is changed after a removal. The push service sees the sender's IP address. Until then, the source has to be running.
 - *Live updates:* a WebSocket for several mailboxes instead of asking again and again.
@@ -145,15 +147,16 @@ Interrupted downloads continue where they stopped, and the whole file is checked
 - **Removed owners:** random attacks by removed owners, on their own old state and on the full one, change nothing for the others. These runs found holes that the design on paper had: rules 5 and 6 come from them. So did three in the prototype: made-up changes that kept putting the current key out of use, viewers who couldn't add a second device, and someone who was removed and promoted at the same time, and then waited for a key in the wrong mailbox.
 - **Over a real server** (HTTP, on one machine): random zones with joining, removals, absences and restarts of the server. Everyone who is in agrees after at most two rounds, and nobody who is out has the current key.
 - **What the server has** was searched for names, ids, keys, file names and addresses: nothing.
+- **Restarts:** in the random zones, programs also crash at any moment and go on from what they had last written. Files stay shared after a crash.
 - **Files:** real transfers over iroh on one machine, directly and through a real relay with direct connections turned off. Also an interrupted download that continues, damaged parts, a restart of the source, a server that is away, and a changed or withdrawn file. Strangers, a removed member, and a stolen or replayed proof are all refused.
 
-Not tested: different networks, phones, large zones, and long absences beyond the 30 days. Devices keep nothing across a restart of the program yet, neither zones nor which files they share.
+Not tested: different networks, phones, large zones, and long absences beyond the 30 days.
 
 ## 11. The way there
 
 1. ~~Zone log, mailboxes and joining as a prototype~~
 2. ~~Presence, lists through mailboxes, and transfers admitted by the zone log~~
-3. Keeping zones on disk; waking phones by push; live updates; previews.
+3. ~~Keeping zones on disk~~; live updates; waking phones by push; previews.
 4. The apps: first start with a name only, zones by link or QR code, recovery phrase.
 5. Take out accounts, sessions, admin pages and the server's database.
 
