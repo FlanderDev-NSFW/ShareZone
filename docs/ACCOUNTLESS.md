@@ -174,7 +174,9 @@ The relay lets everyone in (`deploy/relay.toml` sets no limits), since it can't 
 - **The command-line version** (`crates/sharezone-cli/tests/processes.rs`, real processes on a real server; the terminal UI by hand in a terminal, and its screens in tests): setting up, inviting and comparing numbers with and without the service, another device with one link, recovery, roles, watched folders, questions, a server that is away, the change from the version with accounts, and a service of another version.
 - **The Android app**, without a phone: `crates/sharezone-ffi/tests/phones.rs` has two phones share a photo through the interface that Kotlin uses. `CoreTest.kt` runs the app itself on the JVM, with the real core and a real server: an update from the version with accounts, first start, inviting, comparing the number, files in both directions, a question answered from the notification, going to sleep and back, leaving everything, and beginning anew as someone's second device.
 
-Not tested: a real push service, different networks, phones, large zones, and long absences beyond the 30 days.
+- **Different networks:** release 0.7.0 on a PC and a Raspberry Pi in two networks, over a public server with an access code behind a Cloudflare tunnel: joining by link, a 20 MB file, and a 5 MB file with both sides set to go through the relay only.
+
+Not tested: a real push service, a real phone, large zones, and long absences beyond the 30 days.
 
 ## 11. The way there
 
