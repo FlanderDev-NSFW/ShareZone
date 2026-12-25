@@ -40,10 +40,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import android.text.format.DateUtils
 import uniffi.sharezone_ffi.MeRecord
 import uniffi.sharezone_ffi.PairingRecord
 import uniffi.sharezone_ffi.Policy
@@ -233,7 +233,7 @@ fun status(zones: List<ZoneRecord>, ago: (Long) -> String): Pair<Boolean, String
 @Composable
 private fun Status(zones: List<ZoneRecord>, broken: List<String>) = Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
     broken.forEach { Text("A zone can't be opened: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-    status(zones) { DateUtils.getRelativeTimeSpanString(it).toString() }?.let { (fine, text) ->
+    status(zones, ::agoText)?.let { (fine, text) ->
         Text(text, color = if (fine) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -249,7 +249,7 @@ fun SettingsPage(prefs: PrefsRecord?, push: String, me: MeRecord?, zones: List<Z
     Group("You") {
         me?.let { Text("${it.name}, on “${it.device}”") }
         Text("There is no account: your zones exist only on the devices in them. Your recovery phrase isn't stored anywhere, so keep what you wrote down.", style = MaterialTheme.typography.bodyMedium)
-        OutlinedButton({ does.askStartOver(true) }, Modifier.fillMaxWidth()) { Text("Remove ShareZone's data from this phone…") }
+        OutlinedButton({ does.askStartOver(true) }, Modifier.fillMaxWidth()) { Text("Remove ShareZone's data from this phone…", textAlign = TextAlign.Center) }
     }
     Text("ShareZone ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)
     val away = "The server can't be reached, so the others go on seeing this phone in your zones until you or they remove it. Better try again later."
@@ -273,8 +273,7 @@ fun ThemeCard(theme: Theme, onChoose: (Theme) -> Unit) = Group("Colors") { Choic
 @Composable
 fun SendingCard(p: PrefsRecord, push: String, does: Actions) = Group("Sending and receiving") {
     Text("When another device asks for a file:")
-    Choice(listOf(Policy.OWN_AUTO to "Ask for others", Policy.ALWAYS_ASK to "Always ask", Policy.ALWAYS_AUTO to "Never ask"), p.policy) { does.setPrefs(p.copy(policy = it)) }
-    if (p.policy == Policy.OWN_AUTO) Text("Your own devices get files without asking, other people don't.", style = MaterialTheme.typography.bodySmall)
+    OneOf(listOf(Policy.OWN_AUTO to "Ask only for other people", Policy.ALWAYS_ASK to "Always ask", Policy.ALWAYS_AUTO to "Never ask"), p.policy) { does.setPrefs(p.copy(policy = it)) }
     Toggle("Don't send files on a metered connection", p.wifiOnly) { does.setPrefs(p.copy(wifiOnly = it)) }
     Toggle("Don't send files when the battery is low", p.pauseOnLowBattery) { does.setPrefs(p.copy(pauseOnLowBattery = it)) }
     Toggle("Remove location data from JPEG photos shared from now on", p.stripGps) { does.setPrefs(p.copy(stripGps = it)) }

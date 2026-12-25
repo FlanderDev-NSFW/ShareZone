@@ -52,6 +52,14 @@ impl From<Error> for SzError {
     }
 }
 
+/// Something in Kotlin that nobody expected. Without this it would be a panic.
+impl From<uniffi::UnexpectedUniFFICallbackError> for SzError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        // Only what kind of exception: the rest may contain names of files.
+        other(format!("the app failed ({})", e.reason.split([':', '\n']).next().unwrap_or_default()))
+    }
+}
+
 fn other(m: impl std::fmt::Display) -> SzError {
     SzError::Other { msg: m.to_string() }
 }
@@ -167,7 +175,7 @@ impl ShareZone {
     }
 
     /// The end, before the data is removed or the process ends.
-    pub async fn close(&self) {
+    pub async fn shut_down(&self) {
         self.hub.shut_down().await;
     }
 

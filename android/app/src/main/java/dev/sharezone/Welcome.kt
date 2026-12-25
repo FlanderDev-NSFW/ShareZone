@@ -70,15 +70,7 @@ fun WelcomeScreen(s: Start, busy: Boolean, pairings: List<PairingRecord>, zones:
 private fun Ways(s: Start, busy: Boolean, does: Actions) {
     Text("Welcome to ShareZone", style = MaterialTheme.typography.headlineSmall)
     Text("Share new photos, screenshots and downloads with the people in your zones, end-to-end encrypted and without an account.")
-    Column {
-        listOf(Way.New to "I'm new here", Way.OtherDevice to "I use it on another device", Way.LostDevices to "I lost my devices").forEach { (way, text) ->
-            Row(Modifier.fillMaxWidth().selectable(s.way == way, role = Role.RadioButton) { does.edit(s.copy(way = way)) }.padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                RadioButton(s.way == way, null)
-                Text(text)
-            }
-        }
-    }
+    OneOf(listOf(Way.New to "I'm new here", Way.OtherDevice to "I use it on another device", Way.LostDevices to "I lost my devices"), s.way) { does.edit(s.copy(way = it)) }
     when (s.way) {
         Way.New -> if (s.link.isNotEmpty()) Text("The link you opened comes right after this.", color = MaterialTheme.colorScheme.primary)
         Way.OtherDevice -> Text("On your other device, open any zone, choose “Invite”, then “A device of mine”. All your zones come along.")
@@ -122,6 +114,18 @@ private fun PhrasePage(s: Start, phrase: String, busy: Boolean, does: Actions) {
 }
 
 // ---------------------------------------------------------------- fields
+
+/** A choice whose texts are too long for [Choice]. */
+@Composable
+fun <T> OneOf(options: List<Pair<T, String>>, chosen: T, onChoose: (T) -> Unit) = Column {
+    options.forEach { (value, text) ->
+        Row(Modifier.fillMaxWidth().selectable(value == chosen, role = Role.RadioButton) { onChoose(value) }.padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            RadioButton(value == chosen, null)
+            Text(text)
+        }
+    }
+}
 
 @Composable
 fun Field(label: String, value: String, words: Boolean = false, uri: Boolean = false, onChange: (String) -> Unit) = OutlinedTextField(

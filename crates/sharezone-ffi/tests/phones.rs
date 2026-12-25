@@ -168,7 +168,7 @@ async fn from_the_first_start_to_a_photo() {
 
     // The process ends without a goodbye, and everything is there the next time.
     let Device { sz, dir, .. } = bob;
-    sz.close().await;
+    sz.shut_down().await;
     drop(sz);
     let bob = start(dir).await;
     assert_eq!(bob.sz.me().unwrap().name, "Bob");

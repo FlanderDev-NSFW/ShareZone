@@ -138,6 +138,8 @@ fun leftText(expiresAt: Long, now: Long = System.currentTimeMillis()): String {
 private fun dateText(ctx: Context, ms: Long) =
     DateUtils.formatDateTime(ctx, ms, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR or DateUtils.FORMAT_ABBREV_ALL)
 
+fun agoText(at: Long): String = if (System.currentTimeMillis() - at < 60_000) "just now" else DateUtils.getRelativeTimeSpanString(at).toString()
+
 private fun fromText(e: FileRecord) = if (e.mine) "this phone" else e.from + if (e.here) "" else ", not active right now"
 
 /** The files of a zone, below what there is to say about it. */
@@ -166,9 +168,9 @@ fun FileRow(e: FileRecord, t: TransferRecord?, actions: FileActions, onView: () 
                 Text("${kindText(e)} · ${Formatter.formatShortFileSize(ctx, e.size.toLong())}", maxLines = 1, style = MaterialTheme.typography.bodySmall)
                 if (t != null && !t.failed) TransferProgress(t)
                 else {
-                    Text("${fromText(e)} · ${DateUtils.getRelativeTimeSpanString(e.sharedAt)}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    Text(fromText(e), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     if (t?.failed == true && e.local == null) Text("Download failed", maxLines = 1, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    else Text(leftText(e.expiresAt), maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                    else Text("${agoText(e.sharedAt)} · ${leftText(e.expiresAt)}", maxLines = 1, style = MaterialTheme.typography.bodySmall)
                 }
             }
             when {

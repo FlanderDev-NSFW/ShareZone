@@ -189,11 +189,11 @@ object Core {
             Work.disarm(app)
             Push.forgetAll(app)
             listening?.cancel()
-            sz.close()
+            sz.shutDown()
             state.value = State.Opening
+            // Someone may still hold on to the old one: then that has nowhere to write to.
             folder(app).deleteRecursively()
             app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
-            sz.destroy()
             me.value = null
             zones.value = emptyList()
             transfers.value = emptyList()
