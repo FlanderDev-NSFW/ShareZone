@@ -2,10 +2,17 @@
 //! source; one connection per file:
 //!
 //! ```text
-//! R → S  Hello {v, device, proof, entry, offset}
-//! S → R  Wait*                      the source's user is being asked
+//! R → S  Hello {v, device, proof, want: File {entry, offset}}
+//! S → R  Wait                       the source's user is being asked
 //! S → R  Ready {size} | Refuse {reason}, then the raw bytes from `offset`
 //! R → S  Outcome {ok, detail}
+//! ```
+//!
+//! Previews, from any device that has them, many at once and without asking anyone:
+//!
+//! ```text
+//! R → S  Hello {v, device, proof, want: Previews {hashes}}
+//! S → R  Preview {hash, data}*, End | Refuse {reason}
 //! ```
 //!
 //! No server takes part. The transport keys are random, so they say nothing about who that is:
@@ -50,6 +57,11 @@ use crate::{
 const ALPN: &[u8] = b"sharezone/file/2";
 const PROTOCOL: u32 = 2;
 const MAX_MSG: u32 = 16 * 1024;
+/// A preview, a small WebP picture.
+pub const MAX_PREVIEW: usize = 64 * 1024;
+const MAX_PREVIEW_MSG: u32 = 96 * 1024;
+/// Previews to ask for at once.
+const PREVIEWS: usize = 100;
 const PROOF: &[u8] = b"sharezone/v2/connect\0";
 const STEP: Duration = Duration::from_secs(20);
 /// How long the source's user may take to answer.
@@ -73,7 +85,7 @@ pub struct Config {
     pub download_dir: PathBuf,
     /// Who gets files without asking.
     pub policy: RequestPolicy,
-    /// Where the zone is kept; `None`: gone when the program ends.
+    /// Where the zone is kept; `None`: in memory, gone when the program ends.
     pub disk: Option<Arc<Disk>>,
 }
 
@@ -92,14 +104,26 @@ struct Hello {
     device: DeviceId,
     #[serde(with = "b64")]
     proof: Vec<u8>,
-    entry: EntryId,
-    offset: u64,
+    want: Want,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Want {
+    File { entry: EntryId, offset: u64 },
+    Previews { hashes: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Reply {
     Wait,
+    Preview {
+        hash: String,
+        #[serde(with = "b64")]
+        data: Vec<u8>,
+    },
+    End,
     Ready { size: u64 },
     Refuse { reason: String },
 }
@@ -150,6 +174,7 @@ pub struct Online {
     changes: watch::Sender<()>,
     looked: Mutex<Option<Instant>>,
     ep: Endpoint,
+    disk: Arc<Disk>,
     local: Mutex<HashMap<EntryId, Arc<Local>>>,
     receiving: Mutex<HashSet<EntryId>>,
     asks: mpsc::UnboundedSender<Ask>,
@@ -183,15 +208,13 @@ impl Online {
         if cfg.relay_only && cfg.relay_url.is_none() {
             return Err(Error::Invalid("relay only without a relay"));
         }
-        let mut local = HashMap::new();
-        if let Some(d) = &cfg.disk {
-            d.save(&zone)?;
-            local = d.files(&zone.log.zone)?.into_iter().map(|(e, l)| (e, Arc::new(l))).collect();
-            // Left over from a moment when the listing couldn't be kept any more, or expired.
-            let listed: HashSet<EntryId> = zone.files().into_iter().filter(|f| f.device == zone.key.id()).map(|f| f.entry).collect();
-            for e in local.extract_if(|e, _| !listed.contains(e)) {
-                d.remove_file(&zone.log.zone, &e.0)?;
-            }
+        let disk = cfg.disk.clone().map_or_else(|| Disk::open(None, None).map(Arc::new), Ok)?;
+        disk.save(&zone)?;
+        let mut local: HashMap<_, _> = disk.files(&zone.log.zone)?.into_iter().map(|(e, l)| (e, Arc::new(l))).collect();
+        // Left over from a moment when the listing couldn't be kept any more, or expired.
+        let listed: HashSet<EntryId> = zone.files().into_iter().filter(|f| f.device == zone.key.id()).map(|f| f.entry).collect();
+        for e in local.extract_if(|e, _| !listed.contains(e)) {
+            disk.remove_file(&zone.log.zone, &e.0)?;
         }
         let ep = net::bind(SecretKey::from_bytes(&rand::random()), cfg.relay_url.as_deref(), !cfg.relay_only, &[ALPN]).await.map_err(Error::Transfer)?;
         let (asks, rx) = mpsc::unbounded_channel();
@@ -205,6 +228,7 @@ impl Online {
             zone: tokio::sync::Mutex::new(zone),
             cfg,
             ep: ep.clone(),
+            disk,
             local: Mutex::new(local),
             receiving: Default::default(),
             asks,
@@ -236,7 +260,7 @@ impl Online {
         let r = z.sync().await;
         self.learn(&z);
         // Also if it failed half way: what did arrive won't come again.
-        self.save(&z)?;
+        self.disk.save(&z)?;
         if r.is_ok() {
             *self.looked.lock().unwrap() = Some(Instant::now());
         }
@@ -272,10 +296,6 @@ impl Online {
         (z.addresses(), z.watch())
     }
 
-    fn save(&self, z: &Zone) -> Result<()> {
-        self.cfg.disk.as_ref().map_or(Ok(()), |d| d.save(z))
-    }
-
     /// Up to date, or as good as it gets right now.
     async fn look(&self) -> Arc<Known> {
         if self.looked.lock().unwrap().is_none_or(|t| t.elapsed() > FRESH) {
@@ -297,7 +317,7 @@ impl Online {
             let mut z = self.zone.lock().await;
             let r = f(&mut z)?;
             self.learn(&z);
-            self.save(&z)?;
+            self.disk.save(&z)?;
             r
         };
         self.sync().await?;
@@ -316,7 +336,7 @@ impl Online {
             let mut z = self.zone.lock().await;
             let r = invite.confirm(&mut z).await;
             self.learn(&z);
-            self.save(&z)?;
+            self.disk.save(&z)?;
             r
         };
         self.sync().await?;
@@ -330,6 +350,12 @@ impl Online {
 
     /// Share a file of this device for some time.
     pub async fn offer(&self, path: &Path, valid: Duration) -> Result<EntryId> {
+        self.offer_with_preview(path, valid, None).await
+    }
+
+    /// `preview` is a small WebP picture. One that's too large is left out.
+    pub async fn offer_with_preview(&self, path: &Path, valid: Duration, preview: Option<Vec<u8>>) -> Result<EntryId> {
+        let preview = preview.filter(|p| p.len() <= MAX_PREVIEW).map(|p| (hash::blake3(&p), p));
         let io = |e: std::io::Error| Error::Transfer(format!("reading the file: {}", e.kind()));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(Error::Invalid("file name"))?;
         let path = tokio::fs::canonicalize(path).await.map_err(io)?;
@@ -338,11 +364,12 @@ impl Online {
         // As with the server's limits: a name that's too long is shortened.
         let meta = EntryMeta::from_bytes(&meta.to_bytes()).expect("just made");
         self.change(|z| {
-            let entry = z.share(meta, now_ms() + valid.as_millis() as i64)?;
+            let entry = z.share_with_preview(meta, now_ms() + valid.as_millis() as i64, preview.as_ref().map(|p| p.0))?;
             let local = Local { path, size, hash };
             // Before the listing: one without its file would promise too much.
-            if let Some(d) = &self.cfg.disk {
-                d.add_file(&self.zone_id, &entry, &local)?;
+            self.disk.add_file(&self.zone_id, &entry, &local)?;
+            if let Some((hash, data)) = &preview {
+                self.disk.add_preview(&self.zone_id, &hex::encode(hash), data, true)?;
             }
             self.local.lock().unwrap().insert(entry, Arc::new(local));
             Ok(entry)
@@ -354,7 +381,7 @@ impl Online {
         self.local.lock().unwrap().remove(entry);
         self.change(|z| {
             z.unshare(entry);
-            self.cfg.disk.as_ref().map_or(Ok(()), |d| d.remove_file(&self.zone_id, entry))
+            self.disk.remove_file(&self.zone_id, entry)
         })
         .await
     }
@@ -365,7 +392,7 @@ impl Online {
             let mut z = self.zone.lock().await;
             z.set_presence(None);
             let _ = tokio::time::timeout(LOOK, z.sync()).await;
-            if let Err(e) = self.save(&z) {
+            if let Err(e) = self.disk.save(&z) {
                 tracing::warn!("{e}");
             }
         }
@@ -478,15 +505,15 @@ impl Online {
         let partial = self.cfg.download_dir.join(".sharezone-partial").join(format!("{entry}-{}.part", &blake3[..16]));
         let offset = net::resume_at(&partial, meta.size).await;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-        let proof = self.sign.sign(&proof(&self.zone_id, self.ep.id().as_bytes(), conn.remote_id().as_bytes()));
-        write_msg(&mut send, &Hello { v: PROTOCOL, device: self.device.clone(), proof, entry: *entry, offset }).await?;
+        self.hello(conn, &mut send, Want::File { entry: *entry, offset }).await?;
         let mut asked = false;
         let size = loop {
             match timed(ASK + STEP, "the answer", read_msg_max(&mut recv, MAX_MSG)).await? {
                 Reply::Wait if !asked => asked = true,
                 Reply::Wait => return Err("the other device keeps this one waiting".into()),
                 Reply::Ready { size } => break size,
-                Reply::Refuse { reason } => return Err(format!("refused: {}", reason.chars().take(200).collect::<String>())),
+                Reply::Refuse { reason } => return Err(refused(&reason)),
+                Reply::Preview { .. } | Reply::End => return Err("unexpected answer".into()),
             }
         };
         if size != meta.size {
@@ -504,20 +531,78 @@ impl Online {
         r
     }
 
+    /// A preview this device has.
+    pub fn preview(&self, hash: &str) -> Option<Vec<u8>> {
+        self.disk.preview(&self.zone_id, hash).ok().flatten()
+    }
+
+    /// Get previews that this device doesn't have yet, as far as there's someone online who does.
+    /// Nobody is woken for it. Returns those that came; get them with [`Online::preview`].
+    pub async fn fetch_previews(&self, hashes: &[String]) -> Vec<String> {
+        let known = self.known();
+        let mut missing: HashSet<String> = hashes.iter().filter(|h| self.preview(h).is_none()).cloned().collect();
+        let sources: HashSet<&String> = known.files.iter().filter(|f| f.preview.as_ref().is_some_and(|p| missing.contains(p))).map(|f| &f.device).collect();
+        let mut devices: Vec<&String> = known.presence.keys().filter(|d| **d != self.device).collect();
+        // Whoever shares the files has all of theirs; the others maybe.
+        devices.sort_by_key(|d| !sources.contains(d));
+        let mut got = vec![];
+        for d in devices {
+            if missing.is_empty() {
+                break;
+            }
+            let Ok(Ok(conn)) = tokio::time::timeout(PATIENCE, self.connect(known.presence.get(d).cloned())).await else { continue };
+            let r = self.previews_from(&conn, &mut missing, &mut got).await;
+            conn.close(0u32.into(), b"bye");
+            if let Err(e) = r {
+                tracing::debug!("previews: {e}");
+            }
+        }
+        got
+    }
+
+    async fn previews_from(&self, conn: &Connection, missing: &mut HashSet<String>, got: &mut Vec<String>) -> std::result::Result<(), String> {
+        let ask: Vec<String> = missing.iter().cloned().collect();
+        for hashes in ask.chunks(PREVIEWS) {
+            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            self.hello(conn, &mut send, Want::Previews { hashes: hashes.to_vec() }).await?;
+            loop {
+                match timed(STEP, "a preview", read_msg_max(&mut recv, MAX_PREVIEW_MSG)).await? {
+                    // Whoever hands it on can't change it.
+                    Reply::Preview { hash, data } if data.len() <= MAX_PREVIEW && hex::encode(hash::blake3(&data)) == hash && missing.remove(&hash) => {
+                        self.disk.add_preview(&self.zone_id, &hash, &data, false).map_err(|e| e.to_string())?;
+                        got.push(hash);
+                    }
+                    Reply::End => break,
+                    Reply::Refuse { reason } => return Err(refused(&reason)),
+                    _ => return Err("unexpected answer".into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn hello(&self, conn: &Connection, send: &mut SendStream, want: Want) -> std::result::Result<(), String> {
+        let proof = self.sign.sign(&proof(&self.zone_id, self.ep.id().as_bytes(), conn.remote_id().as_bytes()));
+        write_msg(send, &Hello { v: PROTOCOL, device: self.device.clone(), proof, want }).await
+    }
+
     // ------------------------------------------------------------ giving files
 
     async fn handle(self: Arc<Self>, incoming: Incoming) -> std::result::Result<(), String> {
         let conn = incoming.await.map_err(|e| e.to_string())?;
-        let (mut send, mut recv) = timed(STEP, "stream", async { conn.accept_bi().await.map_err(|e| e.to_string()) }).await?;
-        let r = self.serve(&conn, &mut send, &mut recv).await;
-        if let Err(reason) = &r {
-            let _ = write_msg(&mut send, &Reply::Refuse { reason: reason.clone() }).await;
-            let _ = send.finish();
-            // The receiver closes once it has read that.
-            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        // One after the other; only previews need more than one. The receiver closes when it has all.
+        while let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(STEP, conn.accept_bi()).await {
+            if let Err(reason) = self.serve(&conn, &mut send, &mut recv).await {
+                let _ = write_msg(&mut send, &Reply::Refuse { reason: reason.clone() }).await;
+                let _ = send.finish();
+                // The receiver closes once it has read that.
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                conn.close(0u32.into(), b"bye");
+                return Err(reason);
+            }
         }
         conn.close(0u32.into(), b"bye");
-        r
+        Ok(())
     }
 
     async fn serve(&self, conn: &Connection, send: &mut SendStream, recv: &mut RecvStream) -> std::result::Result<(), String> {
@@ -530,8 +615,12 @@ impl Online {
         if hello.v != PROTOCOL {
             return Err("unsupported protocol version".into());
         }
-        let (local, name) = self.shared(&known, &hello.entry).ok_or("the file is no longer shared")?;
-        if hello.offset > local.size {
+        let (entry, offset) = match hello.want {
+            Want::File { entry, offset } => (entry, offset),
+            Want::Previews { hashes } => return self.give_previews(&known, &hashes, send).await,
+        };
+        let (local, name) = self.shared(&known, &entry).ok_or("the file is no longer shared")?;
+        if offset > local.size {
             return Err("bad resume offset".into());
         }
         let ask = match self.cfg.policy {
@@ -554,7 +643,7 @@ impl Online {
             // That may have taken a while.
             let known = self.look().await;
             known.person(&hello.device).ok_or(OUTSIDE)?;
-            self.shared(&known, &hello.entry).ok_or("the file is no longer shared")?;
+            self.shared(&known, &entry).ok_or("the file is no longer shared")?;
         }
         // Edited since: what's in there now was never shared.
         let is = hashed(local.path.clone()).await.map_err(|_| "the file is gone from the other device")?;
@@ -563,7 +652,7 @@ impl Online {
         }
         let f = tokio::fs::File::open(&local.path).await.map_err(|_| "the file is gone from the other device")?;
         write_msg(send, &Reply::Ready { size: local.size }).await?;
-        if let Err(e) = net::send(send, f, hello.offset, local.size, false, &Unwatched).await {
+        if let Err(e) = net::send(send, f, offset, local.size, false, &Unwatched).await {
             // Nothing else may follow: the receiver would take a reason for part of the file.
             let _ = send.reset(1u32.into());
             return Err(e);
@@ -575,10 +664,27 @@ impl Online {
         Ok(())
     }
 
+    async fn give_previews(&self, known: &Known, hashes: &[String], send: &mut SendStream) -> std::result::Result<(), String> {
+        // Only what belongs to a file that is shared here and now.
+        let listed: HashSet<&String> = known.files.iter().filter(|f| f.until > now_ms()).filter_map(|f| f.preview.as_ref()).collect();
+        for hash in hashes.iter().take(PREVIEWS).filter(|h| listed.contains(h)) {
+            if let Some(data) = self.preview(hash) {
+                timed(STEP, "sending a preview", write_msg(send, &Reply::Preview { hash: hash.clone(), data })).await?;
+            }
+        }
+        write_msg(send, &Reply::End).await?;
+        send.finish().map_err(|e| e.to_string())
+    }
+
     fn shared(&self, known: &Known, entry: &EntryId) -> Option<(Arc<Local>, String)> {
         let f = known.files.iter().find(|f| f.device == self.device && f.entry == *entry && f.until > now_ms())?;
         Some((self.local.lock().unwrap().get(entry)?.clone(), f.meta.name.clone()))
     }
+}
+
+/// The reason comes from the other side.
+fn refused(reason: &str) -> String {
+    format!("refused: {}", reason.chars().take(200).collect::<String>())
 }
 
 async fn hashed(path: PathBuf) -> std::io::Result<(hash::Hash, u64)> {

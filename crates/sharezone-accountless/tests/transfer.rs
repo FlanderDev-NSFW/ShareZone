@@ -223,15 +223,22 @@ async fn outsiders_and_pretenders() {
     // Everything an insider could have told them: where Anna is, the zone, the file.
     let (to, zone, bobs_key) = bob.on.change(|z| Ok((z.presence(&anna.id).unwrap().clone(), z.log.zone, DeviceKey::from_seed(&z.key.seed())))).await.unwrap();
     let proof = |zone: &uuid::Uuid, from: &[u8], to: &[u8]| [b"sharezone/v2/connect\0".as_slice(), zone.as_bytes(), from, to].concat();
-    let ask = async |device: &str, sign: Sign<'_>, v: u32| -> serde_json::Value {
+    let ask = async |device: &str, sign: Sign<'_>, v: u32, want: serde_json::Value| -> serde_json::Value {
         let ep = net::bind(SecretKey::from_bytes(&rand::random()), None, true, &[]).await.unwrap();
         let conn = ep.connect(endpoint_addr(&to.transport, &to.addr).unwrap(), b"sharezone/file/2").await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let proof = b64::encode(&sign(ep.id().as_bytes(), conn.remote_id().as_bytes()));
-        write_msg(&mut send, &serde_json::json!({ "v": v, "device": device, "proof": proof, "entry": e, "offset": 0 })).await.unwrap();
+        write_msg(&mut send, &serde_json::json!({ "v": v, "device": device, "proof": proof, "want": want })).await.unwrap();
         let r = read_msg_max(&mut recv, 9999).await.unwrap();
         ep.close().await;
         r
+    };
+    // Previews are no less closed to them than files.
+    let ask = async |device: &str, sign: Sign<'_>, v: u32| {
+        let file = ask(device, sign, v, serde_json::json!({ "t": "file", "entry": e, "offset": 0 })).await;
+        let previews = ask(device, sign, v, serde_json::json!({ "t": "previews", "hashes": [] })).await;
+        assert_eq!(if file["t"] == "ready" { serde_json::json!({ "t": "end" }) } else { file.clone() }, previews);
+        file
     };
     let no = serde_json::json!({ "t": "refuse", "reason": "not in this zone" });
     let own = DeviceKey::generate();

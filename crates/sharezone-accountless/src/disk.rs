@@ -6,7 +6,7 @@
 //! together with what was read, or it would be lost.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -40,7 +40,11 @@ const MIGRATIONS: &[&str] = &["
     CREATE TABLE notes(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, about TEXT NOT NULL, id TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(zone, about));
     -- Files of this device that it shares.
     CREATE TABLE files(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, entry TEXT NOT NULL, path BLOB NOT NULL, size INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(zone, entry));
+    CREATE TABLE previews(zone TEXT NOT NULL REFERENCES zones(zone) ON DELETE CASCADE, hash TEXT NOT NULL, mine INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(zone, hash));
 "];
+
+/// Bytes of other devices' previews to keep, per zone.
+const MAX_PREVIEWS: i64 = 64 << 20;
 
 /// A file of this device, as it was when it was listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +203,8 @@ impl Disk {
             }
         }
         prune(&tx, "notes", "about", &zone, |a| notes.contains_key(a))?;
+        let listed: HashSet<String> = z.files().into_iter().filter_map(|f| f.preview).collect();
+        prune(&tx, "previews", "hash", &zone, |h| listed.contains(h))?;
         tx.commit()?;
         // Not before: if it failed, nothing of it is there.
         written.retain(|(z, _), _| *z != id);
@@ -261,6 +267,27 @@ impl Disk {
         let values = params![zone.to_string(), entry.to_string(), path_bytes(&l.path), l.size as i64, l.hash];
         self.c().execute("INSERT OR REPLACE INTO files(zone, entry, path, size, hash) VALUES (?1, ?2, ?3, ?4, ?5)", values)?;
         Ok(())
+    }
+
+    /// Previews go by themselves once no file has them any more. `mine`: of a file of this device.
+    pub fn add_preview(&self, zone: &ZoneId, hash: &str, data: &[u8], mine: bool) -> Result<()> {
+        let zone = zone.to_string();
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO previews(zone, hash, mine, data) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(zone, hash) DO UPDATE SET mine = max(mine, ?3)",
+            params![zone, hash, mine, data],
+        )?;
+        // Others decide how many there are; the oldest make room.
+        while tx.query_row("SELECT coalesce(sum(length(data)), 0) > ?2 FROM previews WHERE zone = ?1 AND NOT mine", params![zone, MAX_PREVIEWS], |r| r.get(0))? {
+            tx.execute("DELETE FROM previews WHERE rowid IN (SELECT rowid FROM previews WHERE zone = ?1 AND NOT mine ORDER BY rowid LIMIT 100)", [&zone])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn preview(&self, zone: &ZoneId, hash: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.c().query_row("SELECT data FROM previews WHERE zone = ?1 AND hash = ?2", [&zone.to_string(), hash], |r| r.get(0)).optional()?)
     }
 
     pub fn remove_file(&self, zone: &ZoneId, entry: &EntryId) -> Result<()> {

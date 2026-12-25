@@ -30,6 +30,9 @@ pub struct Listing {
     pub at: i64,
     pub until: i64,
     pub file: Option<EntryMeta>,
+    /// BLAKE3 of the preview. The devices that have it hand it out, not only the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 impl Note for Listing {

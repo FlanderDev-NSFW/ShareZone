@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sharezone_core::{EntryMeta, store::now_ms};
-use sharezone_crypto::{DeviceKey, sealed};
+use sharezone_crypto::{DeviceKey, hash::Hash, sealed};
 use sharezone_proto::{DeviceAddr, DeviceId, EntryId, ZoneId, ZoneRole, b64};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -57,6 +57,7 @@ pub struct Shared {
     pub member: OpId,
     pub entry: EntryId,
     pub meta: EntryMeta,
+    pub preview: Option<String>,
     pub at: i64,
     pub until: i64,
 }
@@ -354,7 +355,8 @@ impl Zone {
             .filter(|(_, (_, l))| l.until > now)
             .filter_map(|((device, entry), (_, l))| {
                 let (member, meta) = (sharers.get(device)?.clone(), l.file.clone()?);
-                Some(Shared { device: device.clone(), member, entry: *entry, meta, at: l.at, until: l.until })
+                let preview = l.preview.clone().filter(|p| p.len() == 64);
+                Some(Shared { device: device.clone(), member, entry: *entry, meta, preview, at: l.at, until: l.until })
             })
             .collect();
         v.sort_by(|a, b| (b.at, &b.entry).cmp(&(a.at, &a.entry)));
@@ -369,17 +371,22 @@ impl Zone {
 
     /// List a file. The others hear of it with the next [`Zone::sync`].
     pub fn share(&mut self, meta: EntryMeta, until: i64) -> Result<EntryId> {
+        self.share_with_preview(meta, until, None)
+    }
+
+    /// `preview`: its BLAKE3 hash.
+    pub fn share_with_preview(&mut self, meta: EntryMeta, until: i64, preview: Option<Hash>) -> Result<EntryId> {
         if !self.sharers().contains_key(&self.key.id()) {
             return Err(Error::NotAllowed);
         }
         let entry = Uuid::from_bytes(rand::random());
-        self.list(Listing { entry, seq: self.next_seq(), at: now_ms(), until, file: Some(meta) });
+        self.list(Listing { entry, seq: self.next_seq(), at: now_ms(), until, file: Some(meta), preview: preview.map(hex::encode) });
         if self.files.contains_key(&(self.key.id(), entry)) { Ok(entry) } else { Err(Error::Invalid("listing")) }
     }
 
     pub fn unshare(&mut self, entry: &EntryId) {
         if let Some((_, l)) = self.files.get(&(self.key.id(), *entry)) {
-            let l = Listing { seq: self.next_seq(), file: None, ..l.clone() };
+            let l = Listing { seq: self.next_seq(), file: None, preview: None, ..l.clone() };
             self.list(l);
         }
     }
