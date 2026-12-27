@@ -9,6 +9,11 @@ Every device notices new files by itself and lists them in your **zones**. Anyon
 - Direct connections at home and on the road; a relay on your server only when nothing else works
 - No accounts, no tracking, no cloud storage: you start with a name, and nobody but the people in your zones ever sees it
 
+<p align="center">
+  <img src="docs/images/desktop.png" alt="The desktop app: the files of the zone “Family”, each with a preview, its name, size and the device it is from" width="66%">
+  <img src="docs/images/android.png" alt="The Android app with the same kind of list" width="25%">
+</p>
+
 > **Early days.** One person builds and uses this. Nobody has audited the cryptography, and the Windows app has only been tested under Wine. Don't make it the only copy of anything.
 
 ## Install
@@ -20,9 +25,26 @@ Everything is on the [releases page](https://github.com/FlanderDev-NSFW/ShareZon
 | Android | `ShareZone-<version>.apk` | Open it on the phone (64-bit ARM). For requests while the app is closed, also install [ntfy](https://ntfy.sh). |
 | Linux | `ShareZone-<version>-linux-x86_64.tar.gz` | Unpack, run `tools/install-desktop.sh` (no root needed). |
 | Windows | `ShareZone-Setup-<version>.exe` | Run it. It isn't signed, so Windows warns first. |
+| No screen (Linux) | `sharezone-cli-<version>-linux-x86_64.tar.gz` or `…-linux-aarch64.tar.gz` | Unpack, put `sharezone-cli` in your `PATH`. See [below](#without-a-screen). |
 | Server | `sharezone-server-<version>.tar.gz`, or the image `ghcr.io/flanderdev-nsfw/sharezone-server` | See below. |
 
 Someone has to run a server: you, or someone you know. The apps ask for its address when you make a zone; whoever you invite gets it with the link.
+
+## Without a screen
+
+`sharezone-cli` is ShareZone for a home server, a Raspberry Pi or anything else you reach over ssh. It shares what appears in the folders you choose and can fetch files from your zones. (It has nothing to do with the server below; both can run on the same machine.)
+
+![The terminal UI of sharezone-cli with the files of a zone](docs/images/cli.png)
+
+To add a machine to your zones, choose "Invite" in one of the apps, then "A device of mine", and open the link there:
+
+```bash
+sharezone-cli join '<link>'                  # shows a number; compare it with the other device
+sharezone-cli folders add ~/Pictures Family  # new files in there are shared with the zone "Family"
+sharezone-cli service install                # goes on in the background, also after a restart
+```
+
+Without arguments it opens the terminal UI above. Everything works as a command, too: `files`, `get`, `share`, `invite`, `status` and [more](crates/sharezone-cli/README.md).
 
 ## Your own server
 
