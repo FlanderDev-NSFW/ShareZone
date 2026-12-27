@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 - **Android:** ShareZone has its own icon, also for notifications and for icons in the colors of the wallpaper.
 - **Security:** newer versions of the libraries for keys and for encrypting push messages. The old ones had published warnings: one about calculations whose duration could give away something about a key (used once per wake-up of a phone, with a new key each time), one about a kind of build that ShareZone doesn't use. Nothing else changes; devices with 0.8.0 and this version share as before.
