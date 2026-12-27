@@ -229,7 +229,7 @@ class PresenceService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val n = Notification.Builder(this, Notes.CH_ACTIVE)
-            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("ShareZone is connected")
             .setContentText("Others can get your files right away.")
             .setContentIntent(Notes.app(this))

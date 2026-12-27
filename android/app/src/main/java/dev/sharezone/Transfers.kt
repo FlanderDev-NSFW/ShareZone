@@ -140,7 +140,7 @@ object Notes {
     }
 
     private fun builder(ctx: Context, channel: String, title: String, text: String) = Notification.Builder(ctx, channel)
-        .setSmallIcon(if (channel == CH_DONE) android.R.drawable.stat_sys_download_done else android.R.drawable.ic_menu_share)
+        .setSmallIcon(if (channel == CH_DONE) android.R.drawable.stat_sys_download_done else R.drawable.ic_notification)
         .setContentTitle(title).setContentText(text)
         .setStyle(Notification.BigTextStyle().bigText(text))
 
@@ -313,7 +313,7 @@ class TransferService : Service() {
     private fun progress(now: Triple<String, Int?, Boolean>): Notification {
         val (text, percent, cancel) = now
         return Notification.Builder(this, Notes.CH_ACTIVE)
-            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("ShareZone").setContentText(text)
             .setContentIntent(Notes.app(this)).setOngoing(true)
             .apply {

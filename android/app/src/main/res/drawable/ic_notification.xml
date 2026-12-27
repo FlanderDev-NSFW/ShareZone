@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The three linked nodes alone: Android draws notification icons in one color. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <group
+        android:pivotX="64"
+        android:pivotY="64"
+        android:scaleX="0.24"
+        android:scaleY="0.24"
+        android:translateX="-51.7"
+        android:translateY="-52">
+        <path
+            android:pathData="M84.5,35.8L41,64L84.5,92.2"
+            android:strokeWidth="9"
+            android:strokeColor="#FFFFFF" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M71.7,35.8a12.8,12.8 0 1,0 25.6,0a12.8,12.8 0 1,0 -25.6,0zM28.2,64a12.8,12.8 0 1,0 25.6,0a12.8,12.8 0 1,0 -25.6,0zM71.7,92.2a12.8,12.8 0 1,0 25.6,0a12.8,12.8 0 1,0 -25.6,0z" />
+    </group>
+</vector>
