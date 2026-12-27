@@ -3,10 +3,6 @@ target/
 .gradle/
 .kotlin/
 local.properties
-spikes/.bin-*
-spikes/.endpoint.json
-spikes/android/app/src/main/jniLibs/
-spikes/android/app/src/main/java/uniffi/
 *.apk
 android/app/src/main/jniLibs/
 android/app/src/main/java/uniffi/

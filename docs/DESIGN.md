@@ -1,7 +1,7 @@
 # ShareZone — Design
 
 Status 2026-12-25: all apps and the server work without accounts. **How zones, devices, keys and the server work is in [ACCOUNTLESS.md](ACCOUNTLESS.md).** This document has the rest: goals, the apps, deployment, releases. Until 0.6 there were accounts; milestones and "as built" notes from that time still mention them, the sections about them are gone (see this file at the tag `v0.6.1`).
-Background research: [reports/Android reactive file detection.md](../reports/Android%20reactive%20file%20detection.md)
+The research and the experiments it started from were removed after 0.8.0; they are in the history: [research](https://github.com/FlanderDev-NSFW/ShareZone/blob/v0.8.0/reports/Android%20reactive%20file%20detection.md), [results of the experiments](https://github.com/FlanderDev-NSFW/ShareZone/blob/v0.8.0/docs/SPIKES.md).
 
 ShareZone moves files between your devices without you having to organise anything. Each device quietly notices the files you've just created. Every device in the same **zone** sees a list of them, and any of those devices can request a file. The file then goes straight from one device to the other, through a relay on the Pi only when a direct connection fails, and it is always end-to-end encrypted.
 
@@ -90,11 +90,10 @@ ShareZone/
 │ ├ sharezone-cli/           # commands, terminal UI and service for machines without a screen
 │ └ sharezone-update/        # updates from GitHub releases (§13)
 ├ android/                   # Gradle project (Kotlin, Compose), consumes sharezone-ffi via cargo-ndk + uniffi-bindgen
-├ tools/                     # build-android.sh (native libs, bindings, APK), build/install-desktop.sh, server build helpers
+├ tools/                     # build-android.sh (native libs, bindings, APK), test-android.sh, build/install-desktop.sh, server build helpers
 ├ desktop/                   # GPUI app, crate sharezone-desktop (M6, §12)
 ├ deploy/                    # docker compose for the Pi (server + ntfy)
-├ docs/                      # this doc, protocol spec, threat model
-├ reports/ research_notes/   # research
+└ docs/                      # this doc, ACCOUNTLESS.md
 ```
 
 ### 3.2 Why iroh
@@ -202,6 +201,7 @@ Request policy (auto in own zones · always ask · always auto) · Wi-Fi-only tr
 
 **Build environment** (Linux x86_64, no root needed). Rust stable via rustup. A per-machine `~/.sharezone-env`, not in the repo, which every build script sources, sets up the rest:
 - Android (`tools/build-android.sh [--release] [--install]`): JDK 21, Gradle 9.x, Android SDK (platform 37.1 to compile, 36 as target; build-tools 36) with NDK 30, and `cargo-ndk`; it exports `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_NDK_HOME` and `PATH`. Release builds are signed with a keystore whose path and passwords live in a properties file outside the repo (`-Psz.signing` overrides it).
+- Tests of the Android app on this computer, without a phone (`tools/test-android.sh`): its screens, drawn for real, and the whole app on the real core with a server.
 - Server (`tools/build-server.sh <arm64|amd64|all>`, which sources `tools/build-env.sh`): `cargo-zigbuild` with a Zig release unpacked in `~/opt/zig`.
 - Desktop (`tools/build-desktop.sh`, `tools/install-desktop.sh`): GPUI needs the X11/Wayland, xkbcommon and fontconfig libraries. Without the `-dev` packages it still builds with `RUST_FONTCONFIG_DLOPEN=on` (fontconfig loaded at runtime) and `LIBRARY_PATH` pointing at a folder with a `libxkbcommon-x11.so` link to the runtime library.
 - Debug builds install as `dev.sharezone.debug` ("-debug" version suffix) next to the release app. The build script deletes the extra `libiroh*.so` files cargo-ndk copies, keeping only `libsharezone_ffi.so`, and fails when Gradle fails.
@@ -211,7 +211,8 @@ Request policy (auto in own zones · always ask · always auto) · Wi-Fi-only tr
 
 GitHub Actions, only with GitHub's own actions, each pinned to a commit; downloaded tools are pinned by version or checksum.
 
-- **`ci.yml`**: all tests for every push to `main` and every pull request.
+- **`ci.yml`**: all tests for every push to `main` and every pull request: on Linux, the Android app's on the JVM, and those of the libraries and the desktop app on real Windows. It also builds the Android and Windows apps the way a release does.
+- **`audit.yml`**: published security warnings about the libraries (`cargo audit`), every Monday and whenever `Cargo.lock` changes. Apart from the tests, so that a new warning never holds up a release.
 - **`release.yml`**: a tag `v<version>` runs the tests, builds everything with the same scripts as above and publishes a GitHub release with `SHA256SUMS`, or nothing at all if one part fails: server (the image, tagged `<v>` and `latest`, and `sharezone-server-<v>.tar.gz` with the Docker setup), Android (`ShareZone-<v>.apk`), desktop (`ShareZone-<v>-linux-x86_64.tar.gz`, `ShareZone-Setup-<v>.exe`), and `THIRD-PARTY-NOTICES.txt` (`tools/third-party.py`). Started by hand it only builds. Each image is started and checked on a machine of its own processor type (`tools/test-server-image.sh`) and published right before the release; the tags `<v>-arm64` and `<v>-amd64` are its two halves.
 - **Making a release:** raise the version in `Cargo.toml` and `android/app/build.gradle.kts` (with `versionCode`), add its section to `CHANGELOG.md` (`tools/version.sh v<version>` checks all three), push, then push the tag `v<version>`. If a download fails on GitHub's side, "Re-run failed jobs" continues with what is already built. Deploy from the published files: `deploy.sh` in the server archive, `tools/install-desktop.sh` in the Linux archive, `adb install -r` for the APK.
 - **Signing key:** repository secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_SIGNING_PROPERTIES`. The APK is built unsigned; a separate job signs it with nothing but the Android SDK's tools (`tools/sign-android.sh`), so no dependency of the build ever runs next to the key. The script refuses any certificate but the one phones already know. The Windows installer isn't signed (§12.6).
@@ -223,7 +224,7 @@ GitHub Actions, only with GitHub's own actions, each pinned to a commit; downloa
 
 | # | Milestone | Done when |
 |---|---|---|
-| **M0** ✅ | **Spikes** (de-risk). Done 2026-12-12, all passed: [SPIKES.md](SPIKES.md) | (a) iroh relay on the Pi reachable through the Cloudflare tunnel; two devices on different networks connect through it. (b) A UniFFI and Gobley "hello" in an Android app calling async Rust. (c) Device test: All files access shows non-media `Download/` files in `MediaStore.Files`. (d) ntfy plus connector 3.x wakes a sleeping test app and starts a foreground service (with and without the battery exemption) |
+| **M0** ✅ | **Spikes** (de-risk). Done 2026-12-12, all passed: [results](https://github.com/FlanderDev-NSFW/ShareZone/blob/v0.8.0/docs/SPIKES.md) | (a) iroh relay on the Pi reachable through the Cloudflare tunnel; two devices on different networks connect through it. (b) A UniFFI and Gobley "hello" in an Android app calling async Rust. (c) Device test: All files access shows non-media `Download/` files in `MediaStore.Files`. (d) ntfy plus connector 3.x wakes a sleeping test app and starts a foreground service (with and without the battery exemption) |
 | **M1** ✅ | **Server core**. Done 2026-12-12: 3 integration tests plus a smoke test on the Pi through the real ntfy | Invites, accounts, sessions, devices, zones, roles, entries and requests API; WebSocket events; SQLite migrations; docker compose deployed on the Pi |
 | **M2** ✅ | **Core crate**. Done 2026-12-13: 16 crypto tests, 4 store tests and 2 end-to-end tests against a real server, all passing on the host and on the phone (arm64 Android) | Crypto (device keys, certificates, roster log, zone keys, metadata AEAD); API client; local index; tests |
 | **M3** ✅ | **Android detection and listing**. Done 2026-12-13: tested on a Pixel 10 Pro against a local server with a simulated second device (`examples/devsim.rs`): sign-in and approval by code, background detection (also after the process was killed), publish both ways with thumbnails, delete propagation, share target, auto-share toggle, admitting a second user | Workers, metadata sync, thumbnails, zone listing UI, share-sheet target, delete propagation, expiry |
