@@ -186,16 +186,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           target: x86_64-pc-windows-gnu
-      - name: Cross compiler, installer maker, Wine
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 libz-mingw-w64 nsis wine wine64
-      # Compiles GPUI's shaders at build time and isn't shipped (see tools/build-windows.sh).
-      - name: Microsoft's shader compiler
-        run: |
-          mkdir -p ~/opt/win/fxc
-          curl -fsSL --retry 3 -o ~/opt/win/fxc/d3dcompiler_47.dll https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll
-          echo "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3  $HOME/opt/win/fxc/d3dcompiler_47.dll" | sha256sum -c
+      - uses: ./.github/actions/windows-tools
       - name: Build
         env:
           SZ_WINE: wine

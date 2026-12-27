@@ -1,0 +1,37 @@
+# Published security warnings (rustsec.org) about the libraries ShareZone uses: every Monday, and
+# whenever the libraries change. Apart from the tests, so that a new warning never stops a release
+# that fixes something else.
+name: Security warnings
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Libraries with known problems
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/audit
+          key: cargo-audit-0.23.0
+      - name: cargo-audit
+        run: test -x ~/audit/bin/cargo-audit || cargo install -q --locked cargo-audit@0.23.0 --root ~/audit
+      # Fails for security problems; libraries that nobody maintains any more are only listed.
+      - name: Check
+        run: ~/audit/bin/cargo-audit audit

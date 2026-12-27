@@ -35,12 +35,7 @@ find "$APP/jniLibs/arm64-v8a" -name '*.so' ! -name 'libsharezone_ffi.so' -delete
 ls -la "$APP/jniLibs/arm64-v8a/"
 
 echo "== UniFFI Kotlin bindings"
-# Library mode reads metadata from an unstripped host build (release strips it).
-HOST_TARGET="$HOME/sz/target-host"
-CARGO_TARGET_DIR="$HOST_TARGET" cargo build -q -p sharezone-ffi --lib
-rm -rf "$APP/java/uniffi"
-CARGO_TARGET_DIR="$HOST_TARGET" cargo run -q -p sharezone-ffi --bin uniffi-bindgen -- generate \
-  --library "$HOST_TARGET/debug/libsharezone_ffi.so" --language kotlin --out-dir "$APP/java" --no-format
+tools/android-bindings.sh
 
 TASK="assemble${VARIANT^}"
 echo "== Gradle $TASK"

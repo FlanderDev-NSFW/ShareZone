@@ -130,7 +130,8 @@ async fn files_without_a_path() {
     assert_eq!(bob.hub.local(&home, one)[&f.entry], at, "found there from now on");
     let a = bob.arrived.lock().unwrap().pop().unwrap();
     assert_eq!((a.zone, a.entry, a.meta.name.as_str(), a.who.as_str(), a.by_itself), (home, f.entry, "photo.jpg", "Anna (Anna's phone)", false));
-    assert_eq!(std::fs::read_dir(bob.dir.path().join("received")).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 0);
+    let left: Vec<_> = std::fs::read_dir(bob.dir.path().join("received")).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
 
     // From now on by itself.
     bob.hub.store.set_auto_pull(&home, true).unwrap();

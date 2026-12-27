@@ -24,7 +24,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  test:
+  linux:
     name: Tests (server, zones, desktop, CLI)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -56,3 +56,86 @@ jobs:
         run: source ~/.sharezone-env && cargo check --locked -p sharezone-ffi
       - name: Versions agree
         run: tools/version.sh "v$(tools/version.sh)"
+
+  android:
+    name: Android tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/sz/target-host
+          key: android-tests-1.100.1-${{ hashFiles('Cargo.lock') }}
+      - name: Screens, and the app with the real core and a server
+        run: tools/test-android.sh
+      - name: Pictures of the screens
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-screens
+          path: |
+            android/app/build/test-screens
+            android/app/build/reports/tests
+          retention-days: 7
+
+  # On real Windows: files, updates and everything between devices behave differently there.
+  windows:
+    name: Windows tests
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: windows-tests-1.100.1-${{ hashFiles('Cargo.lock') }}
+      - name: Cryptography, core, zones, updates
+        run: cargo test --locked -p sharezone-proto -p sharezone-crypto -p sharezone-core -p sharezone-accountless -p sharezone-update
+      - name: Desktop
+        run: cargo test --locked -p sharezone-desktop
+
+  # The apps as a release builds them. For a tag, the release does it itself.
+  android-app:
+    name: Android app builds
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          target: aarch64-linux-android
+      - name: cargo-ndk
+        run: cargo install -q --locked cargo-ndk@4.1.2
+      - name: Build
+        # Twice if need be: Gradle gives up when a repository is out of reach for a moment.
+        run: tools/build-android.sh --release --unsigned || { sleep 60; tools/build-android.sh --release --unsigned; }
+
+  windows-app:
+    name: Windows app builds
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          target: x86_64-pc-windows-gnu
+      - uses: ./.github/actions/windows-tools
+      - name: Build
+        env:
+          SZ_WINE: wine
+          NSISDIR: /usr/share/nsis
+          WINEDEBUG: "-all"
+        run: tools/build-windows.sh

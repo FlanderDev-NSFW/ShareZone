@@ -1,0 +1,17 @@
+name: Tools for the Windows app
+description: What tools/build-windows.sh needs on Linux to build the Windows app and its installer.
+runs:
+  using: composite
+  steps:
+    - name: Cross compiler, installer maker, Wine
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 libz-mingw-w64 nsis wine wine64
+    # Compiles GPUI's shaders at build time and isn't shipped (see tools/build-windows.sh).
+    - name: Microsoft's shader compiler
+      shell: bash
+      run: |
+        mkdir -p ~/opt/win/fxc
+        curl -fsSL --retry 3 -o ~/opt/win/fxc/d3dcompiler_47.dll https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll
+        echo "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3  $HOME/opt/win/fxc/d3dcompiler_47.dll" | sha256sum -c

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sharezone_update::{Release, download_verified, is_newer, latest, parse_sums, replace_program, rollback_program};
+use sharezone_update::{Release, download_verified, is_newer, latest, parse_sums};
+#[cfg(unix)]
+use sharezone_update::{replace_program, rollback_program};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
