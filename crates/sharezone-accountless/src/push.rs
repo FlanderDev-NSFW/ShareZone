@@ -3,7 +3,11 @@
 
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
 use hkdf::Hkdf;
-use p256::{PublicKey, ecdh::EphemeralSecret, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{
+    PublicKey,
+    ecdh::EphemeralSecret,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
+};
 use sha2::Sha256;
 use sharezone_proto::b64;
 
@@ -18,8 +22,8 @@ pub fn encrypt(ua_public: &[u8], auth: &[u8], plaintext: &[u8]) -> Result<Vec<u8
     if plaintext.len() + 1 + 16 > RECORD_SIZE as usize {
         return Err("push payload too large");
     }
-    let secret = EphemeralSecret::random(&mut rand::rngs::OsRng);
-    let as_public = secret.public_key().to_encoded_point(false);
+    let secret = EphemeralSecret::generate();
+    let as_public = secret.public_key().to_sec1_point(false);
     let shared = secret.diffie_hellman(&ua);
 
     let mut key_info = b"WebPush: info\0".to_vec();
@@ -72,7 +76,7 @@ pub fn decrypt(ua_secret: &p256::SecretKey, auth: &[u8], body: &[u8]) -> Vec<u8>
     let idlen = body[20] as usize;
     let as_public = &body[21..21 + idlen];
     let ct = &body[21 + idlen..];
-    let ua_public = ua_secret.public_key().to_encoded_point(false);
+    let ua_public = ua_secret.public_key().to_sec1_point(false);
     let shared = p256::ecdh::diffie_hellman(
         ua_secret.to_nonzero_scalar(),
         PublicKey::from_sec1_bytes(as_public).unwrap().as_affine(),
@@ -99,11 +103,20 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let ua = SecretKey::random(&mut rand::rngs::OsRng);
-        let ua_pub = ua.public_key().to_encoded_point(false);
+        let ua = SecretKey::generate();
+        let ua_pub = ua.public_key().to_sec1_point(false);
         let auth = rand::random::<[u8; 16]>();
         let body = encrypt(ua_pub.as_bytes(), &auth, b"{\"t\":\"req\"}").unwrap();
         assert_eq!(decrypt(&ua, &auth, &body), b"{\"t\":\"req\"}");
         assert!(validate_keys(&b64::encode(ua_pub.as_bytes()), &b64::encode(&auth)).is_ok());
+    }
+
+    /// The example in RFC 8291, appendix A.
+    #[test]
+    fn the_example_of_the_standard() {
+        let ua = SecretKey::from_slice(&b64::decode("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94").unwrap()).unwrap();
+        let auth = b64::decode("BTBZMqHH6r4Tts7J_aSIgg").unwrap();
+        let body = b64::decode("DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN").unwrap();
+        assert_eq!(decrypt(&ua, &auth, &body), b"When I grow up, I want to be a watermelon");
     }
 }

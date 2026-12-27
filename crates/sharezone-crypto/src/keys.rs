@@ -3,6 +3,7 @@
 //! For sealing, the key is converted to X25519 (the standard Ed25519 → Curve25519 mapping).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use rand::RngCore;
 use sharezone_proto::DeviceId;
 use zeroize::Zeroizing;
 
@@ -12,7 +13,9 @@ pub struct DeviceKey(SigningKey);
 
 impl DeviceKey {
     pub fn generate() -> Self {
-        Self(SigningKey::generate(&mut rand::rngs::OsRng))
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(seed.as_mut());
+        Self::from_seed(&seed)
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
@@ -120,5 +123,21 @@ mod tests {
         assert_eq!(s, b.shared(&a.id(), b"x").unwrap());
         assert_ne!(s, a.shared(&b.id(), b"y").unwrap());
         assert_ne!(s, DeviceKey::generate().shared(&b.id(), b"x").unwrap());
+    }
+
+    /// Written by 0.8.0. Zones on people's devices depend on these staying the same.
+    #[test]
+    fn same_as_ever() {
+        let (a, b) = (DeviceKey::from_seed(&[1; 32]), DeviceKey::from_seed(&[2; 32]));
+        assert_eq!(a.id(), "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c");
+        assert_eq!(
+            hex::encode(a.sign(b"hello")),
+            "e1430c6ebd0d53573b5c803452174f8991ef5955e0906a09e8fdc7310459e9c8\
+             2a402526748c3431fe7f0e5faafbf7e703234789734063ee42be17af16438d08"
+        );
+        assert_eq!(hex::encode(a.shared(&b.id(), b"x").unwrap().as_slice()), "799b22adfd3070e0db7651ee6ef495671464c6dec8e167c41389b3be697bb739");
+        let sealed = "0ece4929a7cfdf65768a82a7f71609caaff8f0ba9a5139d73e4062cb5253dd0b\
+                      04675b3e0523a53b73cbbbe4934cbc26866d7d88fb26e0bda2a4067872b4c6b0fc42dd6b73ba8f1290d72e879e";
+        assert_eq!(crate::sealed::open(&b, b"x", &hex::decode(sealed).unwrap()).unwrap().as_slice(), b"hello");
     }
 }

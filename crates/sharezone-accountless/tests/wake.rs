@@ -8,7 +8,10 @@ use std::{
 };
 
 use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
-use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{
+    SecretKey,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
+};
 use sharezone_accountless::{
     disk::Disk,
     notes::{Note, Signed},
@@ -86,14 +89,14 @@ async fn anna_and_bob(h: &Host) -> (Arc<Phone>, Push, String, EntryId, Arc<Onlin
     let mut anna = Zone::create(&h.url, "Home", &user("Anna's phone", &phrase().id())).unwrap();
     let bob = person(&mut anna, Member, "Bob").await;
     let id = anna.key.id();
-    let secret = SecretKey::random(&mut rand::rngs::OsRng);
+    let secret = SecretKey::generate();
     let phone = Phone { auth: vec![7; 16], dir: tempfile::tempdir().unwrap(), zone: anna.log.zone, knocks: Default::default(), running: Default::default(), broken: Default::default(), secret };
     let phone = Arc::new(phone);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/up/SecretTopic", l.local_addr().unwrap());
     let app = Router::new().route("/up/SecretTopic", post(pushed)).with_state(phone.clone());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    let push = Push { url, p256dh: b64::encode(phone.secret.public_key().to_encoded_point(false).as_bytes()), auth: b64::encode(&phone.auth) };
+    let push = Push { url, p256dh: b64::encode(phone.secret.public_key().to_sec1_point(false).as_bytes()), auth: b64::encode(&phone.auth) };
     anna.set_push(Some(push.clone()));
     {
         phone.config().0.save(&anna).unwrap();
@@ -198,7 +201,7 @@ async fn only_someone_in_the_zone_wakes() {
 async fn a_new_address_after_a_removal() {
     let h = host().await;
     let push = |n: u8| {
-        let key = SecretKey::random(&mut rand::rngs::OsRng).public_key().to_encoded_point(false);
+        let key = SecretKey::generate().public_key().to_sec1_point(false);
         Some(Push { url: format!("https://push.example.org/{n}"), p256dh: b64::encode(key.as_bytes()), auth: b64::encode(&[n; 16]) })
     };
     let mut anna = Zone::create(&h.url, "Home", &user("Anna", &phrase().id())).unwrap();

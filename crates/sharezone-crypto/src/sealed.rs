@@ -26,7 +26,7 @@ fn kdf(shared: &x25519_dalek::SharedSecret, eph: &[u8; 32], to: &[u8; 32]) -> Re
 
 pub fn seal(recipient: &str, context: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let to = keys::x25519_public(recipient)?;
-    let eph = x25519_dalek::EphemeralSecret::random_from_rng(rand::rngs::OsRng);
+    let eph = x25519_dalek::EphemeralSecret::random();
     let eph_pub = x25519_dalek::PublicKey::from(&eph);
     let k = kdf(&eph.diffie_hellman(&to), eph_pub.as_bytes(), to.as_bytes())?;
     let mut nonce = [0u8; 24];

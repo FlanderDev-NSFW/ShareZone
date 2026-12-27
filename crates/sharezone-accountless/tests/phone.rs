@@ -11,7 +11,10 @@ use std::{
 
 use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
 use common::*;
-use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{
+    SecretKey,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
+};
 use sharezone_accountless::{
     hub::{Arrived, Hub, PERSON_VALID, Platform, Stage},
     join::Kind,
@@ -184,11 +187,11 @@ async fn asleep_until_someone_knocks() {
     bring(&anna.hub, home, &bob.hub).await;
     bring(&anna.hub, home, &eve.hub).await;
 
-    let service = Arc::new(Service { secret: SecretKey::random(&mut rand::rngs::OsRng), hub: anna.hub.clone(), zones: Default::default() });
+    let service = Arc::new(Service { secret: SecretKey::generate(), hub: anna.hub.clone(), zones: Default::default() });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let push = |n: u32| Push {
         url: format!("http://{}/up{n}", l.local_addr().unwrap()),
-        p256dh: b64::encode(service.secret.public_key().to_encoded_point(false).as_bytes()),
+        p256dh: b64::encode(service.secret.public_key().to_sec1_point(false).as_bytes()),
         auth: b64::encode(&[7; 16]),
     };
     let (first, second) = (push(1), push(2));
